@@ -1353,5 +1353,70 @@ class MergeScopeTests(unittest.TestCase):
             self.assertIn("evil.py", str(cm.exception))
 
 
+
+class SecurityFixTests(unittest.TestCase):
+    """Security review of task 14: merge-scope's merged parent and config base; acceptance TOCTOU."""
+
+    def _remote_default(self, r, sha, name="trunk"):
+        g(r.repo, "update-ref", "refs/remotes/origin/%s" % name, sha)
+        g(r.repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/%s" % name)
+
+    def _branch(self, r, name, files):
+        g(r.repo, "switch", "-q", "-c", name, r.base)
+        for path, text in files.items():
+            write(os.path.join(r.repo, path), text)
+        g(r.repo, "add", *files)
+        g(r.repo, "commit", "-q", "-m", "%s work" % name)
+        sha = g(r.repo, "rev-parse", "HEAD").strip()
+        g(r.repo, "switch", "-q", "run-branch")
+        return sha
+
+    def _merge(self, r, sha, path, text):
+        g(r.repo, "merge", "-q", "--no-ff", "--no-commit", sha)
+        write(os.path.join(r.repo, path), text)
+        g(r.repo, "add", path)
+        g(r.repo, "commit", "-q", "--no-edit")
+        return g(r.repo, "rev-parse", "HEAD").strip()
+
+    def test_after_merge_scope_config_still_comes_from_the_original_base(self):
+        toml = '[brief]\nword_budget = 111\n'
+        with Run([simple(1)], files={"temper.toml": toml}) as r:
+            default = self._branch(r, "trunk-work", {
+                "temper.toml": '[brief]\nword_budget = 999\n[reviewer]\ncommand = "python3 -c pass"\n',
+                "up.txt": "upstream\n"})
+            self._remote_default(r, default)
+            merge = self._merge(r, default, "up.txt", "upstream, resolved\n")
+            tr.dispose_review(r.repo, r.run, "merge", {"findings": []}, area=["up.txt"])
+            res = tr.merge_scope(r.repo, r.run)
+            self.assertEqual((res["base"], res["config_base"]), (merge, r.base))
+            st = tr.status(r.repo, r.run)
+            self.assertEqual((st["base"], st["config_base"]), (merge, r.base))
+            self.assertEqual(tr.config_base(r.repo, r.run), r.base)
+            cfg = tr.load_config(r.repo, base=tr.config_base(r.repo, r.run))
+            self.assertEqual(cfg["brief"]["word_budget"], 111)
+            out = tr.second_family_review(r.repo, r.run, specs=[])
+            self.assertEqual(out["status"], tr.NOT_RUN)
+            self.assertIn("not configured", out["reason"])
+            # tamper final checks spec edits from the original base, even when passed the moved one
+            with mock.patch("temper_tamper.scan", return_value={"flags": [], "spec_changes": []}) as scan:
+                tr.tamper_check(r.repo, r.run, "final", approval=merge)
+            self.assertEqual(scan.call_args.kwargs["approval"], r.base)
+
+    def test_acceptance_that_changes_the_lane_records_no_pass(self):
+        with Run([simple(1, acceptance=["python3 touch.py"])], accept_gate=True) as r:
+            lane = tr.start_task(r.repo, r.run, 1)
+            write(os.path.join(lane["path"], "touch.py"),
+                  "open('f1.txt', 'w').write('written during acceptance\\n')\n")
+            write(os.path.join(lane["path"], "f1.txt"), "one\n")
+            res = tr.run_acceptance(r.repo, r.run, 1)
+            self.assertFalse(res["ok"])
+            self.assertTrue(res.get("discarded"))
+            self.assertIn("accept %s 1" % r.run, res["note"])
+            self.assertEqual(events(r.repo, r.run, "acceptance"), [])
+            with self.assertRaises(tr.RunError) as cm:
+                tr.commit_task(r.repo, r.run, 1, "feat", "one", ["f1.txt", "touch.py"])
+            self.assertIn("accept", str(cm.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

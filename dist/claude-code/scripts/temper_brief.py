@@ -427,7 +427,7 @@ def main(argv=None):
     q.add_argument("--acceptance", action="append", default=[])
     for x in (p, q):
         x.add_argument("--repo", default=None)
-        x.add_argument("--run", default=None, help="read temper.toml from this run's base commit")
+        x.add_argument("--run", default=None, help="read temper.toml from this run's original (approved) base commit")
         x.add_argument("--base", default=None, help="read temper.toml from this commit")
         x.add_argument("--out", default=None)
         x.add_argument("--json", action="store_true", help="print the metadata as JSON")
@@ -437,7 +437,7 @@ def main(argv=None):
         base = a.base
         if a.run:
             try:
-                base = temper_run.run_base(repo, a.run)
+                base = temper_run.config_base(repo, a.run)  # the approved base, never a moved one
             except temper_run.RunError as exc:
                 raise BriefError(str(exc))
         if a.cmd == "task":

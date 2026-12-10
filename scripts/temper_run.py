@@ -455,6 +455,10 @@ def init_run(cwd, run_id, plan, lanes=3, gear=3, hotspots=(), no_worktrees=None,
     note = None
     st = {
         "run": run_id, "root": root, "checkout": checkout, "plan": rel, "branch": branch, "base": base,
+        # config_base: the approved commit the run started from. temper.toml (reviewer, health,
+        # brief settings) and `tamper final --approval` always use it, even after merge-scope
+        # moves `base`.
+        "config_base": base,
         "gear": gear, "lanes": lanes, "hotspots": list(hotspots), "timeout": timeout,
         "serial": None, "hold": False, "tasks": {}, "build_start": None, "build_end": None,
         "stops": [], "max_parallel": 0,
@@ -961,6 +965,13 @@ def _acc_record(st, snap, total, failed, now=None):
         return {"task": n, "ok": False, "discarded": True, "exit": None, "command": None, "output": "",
                 "blocker": None, "note": "a commit landed while acceptance ran; the result is stale and was "
                                          "discarded; run `temper_run.py accept %s %d` again" % (st["run"], n)}
+    if _tree_hash(snap["cwd"]) != snap["tree"]:
+        # the tree changed while the commands ran: the result is for no single tree, so no pass
+        lane["acc_ok"], lane["acc_tree"] = False, None
+        return {"task": n, "ok": False, "discarded": True, "exit": None, "command": None, "output": "",
+                "blocker": None, "note": "the lane's files changed while acceptance ran (a command or another "
+                                         "process edited them); the result was discarded; leave the lane alone "
+                                         "and run `temper_run.py accept %s %d` again" % (st["run"], n)}
     code = failed[1] if failed else 0
     _ev(st, {"ev": "acceptance", "task": n, "exit": code, "duration": round(total, 3),
              "env_failure": code in (126, 127)}, now)
@@ -1510,7 +1521,7 @@ def end_run(cwd, run_id, outcome, pr=None, now=None):
 def status(cwd, run_id):
     st = _load(_root(cwd), run_id)
     return {"run": run_id, "checkout": st["checkout"], "branch": st["branch"], "base": st["base"],
-            "plan": st["plan"], "gear": st.get("gear"), "lanes": effective_lanes(st),
+            "config_base": _config_base(st), "plan": st["plan"], "gear": st.get("gear"), "lanes": effective_lanes(st),
             "serial": st.get("serial"), "hold": st.get("hold"),
             "tasks": {k: {"status": v["status"], "path": v.get("path"), "branch": v.get("branch"),
                           "attempt": v["attempt"], "rounds": v["rounds"], "acc_fails": len(v["acc_fails"]),
@@ -1677,8 +1688,18 @@ def start_run(cwd, run_id, gear, klass, harness, source=None, specs=(), harness_
 
 
 def run_base(cwd, run_id):
-    """The run's base commit (from its state)."""
+    """The run's base commit (from its state); merge-scope can move it."""
     return _load(_root(cwd), run_id)["base"]
+
+
+def _config_base(st):
+    """The approved commit the run started from: where temper.toml is read, never moved."""
+    return st.get("config_base") or st["base"]
+
+
+def config_base(cwd, run_id):
+    """The commit a run reads temper.toml from (its original, approved base)."""
+    return _config_base(_load(_root(cwd), run_id))
 
 
 def pinned_models(cwd, run_id):
@@ -1784,6 +1805,12 @@ def tamper_check(cwd, run_id, task, allow=(), approval=None, now=None, ruling=No
         tag, where, start, _base = _review_target(st, task)
         root = st["root"]
         head = _out(where, "rev-parse", "HEAD")
+        if tag == "final":
+            # spec edits are checked from the original approved base, never from a base
+            # merge-scope moved: an approval later than it is clamped back to it.
+            orig = _config_base(st)
+            if approval is None or not _is_ancestor(where, approval, orig):
+                approval = orig
     try:
         amend = temper_tamper.load_amendments(run_id, root)
         res = temper_tamper.scan(where, start, head, approval=approval, amendments=amend, allow=list(allow))
@@ -2023,11 +2050,12 @@ def merge_scope(cwd, run_id, merge=None, now=None):
                            "those files too (dispose the merge again with an --area for each)"
                            % (sha[:12], ", ".join(extra[:5])))
         old = st["base"]
+        st.setdefault("config_base", old)  # temper.toml stays read from the approved base
         st["base"] = sha
         _ev(st, {"ev": "ruling", "ruling": _clip("run base moved to merge %s" % sha[:12]),
                  "summary": _clip("final review covers only this run's work since the merge (was %s)"
                                   % old[:12])}, now)
-        return {"run": run_id, "base": sha, "previous_base": old}
+        return {"run": run_id, "base": sha, "previous_base": old, "config_base": _config_base(st)}
 
 
 # --- second-family reviewer (RV10) -------------------------------------------
@@ -2075,7 +2103,7 @@ def _run_group(argv, cwd, env, timeout):
 
 def run_specs(st):
     """The spec files the run's plan delivers ([spec#section] refs), as repo paths."""
-    cfg = load_config(st["checkout"], base=st["base"])
+    cfg = load_config(st["checkout"], base=_config_base(st))
     out = []
     for t in _plan(st):
         for ref in t["spec_refs"]:
@@ -2107,7 +2135,7 @@ def second_family_review(cwd, run_id, specs=(), base=None, head="HEAD", task="fi
         if st is None:
             raise RunError("no base for the second-family review; pass --base <sha> (the run's base commit)")
         base = st["base"]
-    cfg = load_config(cwd, base=st["base"] if st else base)
+    cfg = load_config(cwd, base=_config_base(st) if st else base)
     top = cfg["root"]
     rec = {"run": run_id, "root": root}
     task_field = {} if str(task) == "final" else {"task": int(task)}
