@@ -1,6 +1,6 @@
 # flow
 
-**Owns:** intake, gears, design stage, gates, stop list, rulings, alerts, redirects, spike, bug path, PR follow-up, issues, PR body. **Paths:** `src/skills/**`, `!src/skills/setup/**`, `!src/skills/export/**`.
+**Owns:** intake, gears, design stage, gates, stop list, rulings, alerts, redirects, spike, bug path, PR follow-up, issues, PR body. **Paths:** `src/skills/**`, `!src/skills/setup/**`, `!src/skills/export/**`, `src/agents/gap-finder*`, `scripts/temper_pr.py`.
 **Links:** [build](build.md), [review](review.md), [docs-model](docs-model.md), [records](records.md), [harness](harness.md), [index](index.md) (X1–X5).
 
 ## FL1. Intake

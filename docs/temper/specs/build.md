@@ -1,6 +1,6 @@
 # build
 
-**Owns:** plan format, task loop, parallel lanes, landing, warm resume, commits and trailers. **Paths:** `scripts/temper_run.py`, `scripts/temper_plan.py`.
+**Owns:** plan format, task loop, parallel lanes, landing, warm resume, commits and trailers. **Paths:** `scripts/temper_run.py`, `scripts/temper_plan.py`, `scripts/temper_brief.py`, `src/agents/worker*`.
 **Links:** [flow](flow.md) (stop list FL7, rulings FL8), [review](review.md), [records](records.md), [harness](harness.md) (tiers, preflight), [index](index.md) (X1–X5).
 
 ## BU0. No test harness
@@ -71,8 +71,8 @@ For each task, when it is scheduled (BU5):
 1. One commit per task (`<type>: <task goal> (task N)`), plus separate commits for fix rounds, final-review fixes and doc-sync.
 2. Every commit carries trailers `Temper-Run: <run id>` and `Temper-Task: <n|final|docs>`. A later commit that fixes a temper run's code carries `Fixes-Run: <run id>`.
 3. The orchestrator never edits implementation files itself; changes come from workers.
-5. The orchestrator stages explicit paths, never `git add -A`.
-4. The working tree must be clean at run start and after every commit (preflight checks it).
+4. The orchestrator stages explicit paths, never `git add -A`.
+5. The working tree must be clean at run start and after every commit (preflight checks it).
 
 ## BU8. Warm resume
 

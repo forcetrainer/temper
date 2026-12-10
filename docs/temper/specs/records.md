@@ -1,6 +1,6 @@
 # records
 
-**Owns:** live log, compact run record, event schema, export. **Paths:** `scripts/temper_record.py`, `schemas/event.json`, `src/skills/export/**`.
+**Owns:** live log, compact run record, event schema, export. **Paths:** `scripts/temper_record.py`, `scripts/temper_audit.py`, `schemas/event.json`, `src/skills/export/**`.
 **Links:** [build](build.md), [review](review.md), [flow](flow.md), [index](index.md) (X1–X5).
 
 ## RC1. Purpose
@@ -23,7 +23,7 @@ Answer later, without transcripts: where time and tokens went, what stopped and 
 ## RC4. Live-log events
 
 Each: `t` (seconds since run start), `ev`, and `task` where relevant.
-`explain` (where) · `grill` · `run.start` (gear, class, source, specs, plan, base, harness and version, resolved models, preflight) · `gapfinder` · `question` (phase, recommended, answer, matched, wait) · `playback` (assumptions, corrected) · `gate` (which, wait, outcome) · `dispatch` (role, tier, model, effort, attempt, resumed, session id, duration, tokens in/out when reported, outcome) · `acceptance` (exit, duration, env failure) · `tamper` · `verdict` (findings: id, location, evidence ok, where, effect, severity, outcome, summary) · `ruling` · `stop` (condition, recommended, answer, matched, wait) · `alert` · `plan.amend` · `spec.change` · `commit` (sha, task) · `land` (lane, patch-id match, re-review) · `defer` (issue or staged) · `blocker` · `escalate` · `redirect` (classification) · `resume` (warm or cold, from) · `run.end` (outcome, PR number, merge-base, wall, machine, tokens, stops, rulings, deferrals, speedup).
+`explain` (where) · `grill` · `run.start` (gear, class, source, specs, base, harness and version, resolved models, preflight) · `plan` (path, tasks, lanes) · `gapfinder` · `question` (phase, recommended, answer, matched, wait) · `playback` (assumptions, corrected) · `gate` (which, wait, outcome) · `dispatch` (role, tier, model, effort, attempt, resumed, session id, duration, tokens in/out when reported, outcome) · `acceptance` (exit, duration, env failure) · `tamper` · `verdict` (findings: id, location, evidence ok, where, effect, severity, outcome, summary) · `ruling` · `stop` (condition, recommended, answer, matched, wait) · `alert` · `plan.amend` · `spec.change` · `commit` (sha, task) · `land` (lane, patch-id match, re-review) · `defer` (issue or staged) · `blocker` · `escalate` · `redirect` (classification) · `resume` (warm or cold, from) · `run.end` (outcome, PR number, merge-base, wall, machine, tokens, stops, rulings, deferrals, speedup).
 
 ## RC5. Compact record
 

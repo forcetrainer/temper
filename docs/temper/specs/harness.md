@@ -1,11 +1,11 @@
 # harness
 
-**Owns:** packaging, model routing, setup, preflight, per-harness differences. **Paths:** `src/**`, `!src/skills/**`, `!src/agents/**`, `src/skills/setup/**`, `build/`, `scripts/temper_models.py`, `scripts/temper_preflight.py`.
+**Owns:** packaging, model routing, setup, preflight, per-harness differences. **Paths:** `src/**`, `!src/skills/**`, `!src/agents/**`, `src/skills/setup/**`, `build/`, `scripts/temper_models.py`, `scripts/temper_preflight.py`, `scripts/temper_setup.py`, `dist/**`.
 **Links:** [build](build.md), [docs-model](docs-model.md) (adoption, security file), [records](records.md), [index](index.md) (X1–X5).
 
 ## HA1. Packaging
 
-1. One source tree (`src/`) holds skills, agent definitions and prompts (each owned by the spec for its behaviour, see the [index](index.md)), with per-harness variables (tool names, invocation syntax). `build/` generates the Claude Code plugin and the Codex plugin from it. A check fails if a generated tree is edited by hand or is stale.
+1. One source tree (`src/`) holds skills, agent definitions and prompts (each owned by the spec for its behaviour, see the [index](index.md)), with per-harness variables (tool names, invocation syntax). `build/generate.py` generates the Claude Code plugin (`dist/claude-code/`) and the Codex plugin (`dist/codex/`) from it; `dist/` is a scheduling hotspot. A check fails if a generated tree is edited by hand or is stale.
 2. Shared scripts (`scripts/`) are identical for both harnesses.
 3. Both harnesses are first-class: every flow step works on each, or the difference is listed in HA6.
 

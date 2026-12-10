@@ -1,6 +1,6 @@
 # review
 
-**Owns:** reviewer contracts, evidence gate, disposition, caps, spec review, plan review, final review, security pass, second-family reviewer, tamper scan. **Paths:** `scripts/temper_dispose.py`, `scripts/temper_tamper.py`, `src/agents/**`, `schemas/verdict.json`.
+**Owns:** reviewer contracts, evidence gate, disposition, caps, spec review, plan review, final review, security pass, second-family reviewer, tamper scan. **Paths:** `scripts/temper_dispose.py`, `scripts/temper_tamper.py`, `src/agents/**`, `!src/agents/worker*`, `!src/agents/gap-finder*`, `schemas/verdict.json`.
 **Links:** [build](build.md) (task loop BU3, limits BU4), [flow](flow.md) (rulings, alerts, issues), [docs-model](docs-model.md) (security file, approval classes), [records](records.md), [index](index.md) (X1–X5).
 
 ## RV1. Independence
@@ -26,13 +26,13 @@ No agent reviews work it wrote. Every reviewer is a fresh agent at the reviewed 
 | Finding | Location | Outcome |
 |---|---|---|
 | Fails the evidence gate | any | advisory |
+| `human_action` | any | alert ([flow](flow.md) FL8), then the rows below |
+| `security` and `breaks_relied_behaviour` | any | real fork → stop |
+| `security` | any | fix; outside the plan → listed under "Security fixes outside the plan" |
 | Effect `test-quality`, `style` or `rule` | any | advisory |
 | Effect `behaviour` | a file created or changed on this branch | **fix** (never deferred) |
-| `security` | any | fix; outside the plan → listed under "Security fixes outside the plan" |
-| `security` and `breaks_relied_behaviour` | any | real fork → stop |
 | Effect `behaviour` | older code, inside the plan's area | fix, as a ruling |
 | Effect `behaviour` | older code, outside the plan's area | defer: issue filed ([flow](flow.md) FL12) |
-| `human_action` | any | alert ([flow](flow.md) FL8), then the rows above |
 
 Deferrals per run are recorded. A deferral of a finding located on the branch is a script error, not an outcome.
 

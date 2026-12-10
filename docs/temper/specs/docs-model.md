@@ -27,7 +27,7 @@ Map each touched or expected file to the spec whose `Owns:` paths match it, then
 
 ## DM4. Spec lint (`temper_lint.py`, deterministic)
 
-Errors: broken links; a spec missing from the index; overlapping path ownership; a rule stated in two specs (normalised sentence match); a missing `Owns:` header. Warnings: code paths no spec owns; a spec over about 500 lines (suggests a split along ownership lines; never blocks); glossary terms used but undefined. Runs before spec review, at doc-sync, and on demand.
+Errors: broken links; a spec missing from the index; overlapping path ownership; a rule stated in two specs (normalised sentence match); a missing `Owns:` header (except `index.md` and `GLOSSARY.md`). Warnings: code paths no spec owns; a spec over about 500 lines (suggests a split along ownership lines; never blocks); glossary terms used but undefined. Runs before spec review, at doc-sync, and on demand.
 
 ## DM5. Index and glossary
 
