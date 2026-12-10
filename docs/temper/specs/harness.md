@@ -5,7 +5,7 @@
 
 ## HA1. Packaging
 
-1. One source tree (`src/`) holds skills, agent definitions and prompts (each owned by the spec for its behaviour, see the [index](index.md)), with per-harness variables (tool names, invocation syntax). `build/generate.py` generates the Claude Code plugin (`dist/claude-code/`) and the Codex plugin (`dist/codex/`) from it; `dist/` is a scheduling hotspot. A check fails if a generated tree is edited by hand or is stale.
+1. One source tree (`src/`) holds skills, agent definitions and prompts (each owned by the spec for its behaviour, see the [index](index.md)), with per-harness variables (tool names, invocation syntax). `build/generate.py` generates the Claude Code plugin (`dist/claude-code/`) and the Codex plugin (`dist/codex/`) from it. A check fails if a generated tree is edited by hand or is stale.
 2. Shared scripts (`scripts/`) are identical for both harnesses. Both plugins ship temper's `scripts/*.py`, `schemas/*.json` and `models.toml`; skills reach them through per-harness command paths (Claude Code `${CLAUDE_PLUGIN_ROOT}/scripts`; Codex `"$SKILL_DIR/../../scripts"`). Codex agents install as `temper-<name>`.
 3. Both harnesses are first-class: every flow step works on each, or the difference is listed in HA6.
 4. **Codex agents and rules are not plugin components** (HA6): `build/generate.py` emits them as TOML agent files and `.rules` files under `dist/codex/`, and `setup` installs them into the project's `.codex/agents/` and rules location, after showing the user what it will add.
@@ -47,7 +47,7 @@ On a failure, first try to resolve it: request elevation **for that specific com
 | Still failing | Behaviour |
 |---|---|
 | `.git` not writable or tree not clean | stop before any work (FL7.4) with the exact fix |
-| worktrees | serial lanes; noted in the run summary |
+| worktrees | no side-by-side workers ([build](build.md) BU5); recorded in `run.start` |
 | `gh` or push | alert; work continues locally; issues staged; at the end, the exact push and PR commands |
 | fetch | noted as "possibly stale base" |
 | second-family reviewer | recorded "not run" |
