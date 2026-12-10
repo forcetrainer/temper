@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+"""temper tamper scan: flag test tampering in a diff (review RV8, RV7).
+
+Usage:
+  temper_tamper.py scan --base REF [--head REF] [--approval SHA] [--run RUN_ID]
+                        [--allow PATH ...] [--task N] [--record]
+
+Flags, in the diff base..head: a deleted test file; a newly skipped or disabled
+test; an edited or removed assertion in an existing test; a loosened numeric
+threshold; an edited acceptance command in a plan; and, with --approval, any
+edit to spec text since that commit. An edit to a path named by a recorded
+`plan.amend` or `spec.change` event (read from --run's live.jsonl) is not a
+flag; it is listed under "spec_changes". --allow exempts test paths the task
+owns. Exit 0 when nothing is flagged, 1 when something is, 2 on a usage error.
+Special-casing of test inputs in implementation code is not detected here.
+
+Python 3 standard library only.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+SPEC_DIR = "docs/temper/specs/"
+PLAN_RE = re.compile(r"(^|/)docs/[^/]+/plans/.*\.md$")
+
+TEST_PATH_RES = [
+    re.compile(p) for p in (
+        r"(^|/)(tests?|__tests__|spec|e2e|cypress|testing)/", r"(^|/)tests_[^/]*/",
+        r"(^|/)test_[^/]*\.py$", r"(^|/)conftest\.py$", r"(^|/)tests\.py$",
+        r"_test\.[A-Za-z0-9]+$", r"_spec\.[A-Za-z0-9]+$",
+        r"\.(test|spec|cy)\.[A-Za-z0-9]+$", r"Tests\.cs$", r"Test\.java$",
+    )
+]
+CONFIG_RE = re.compile(
+    r"(^|/)((jest|vitest|vite|karma|playwright|cypress)\.config\.[A-Za-z0-9]+|pytest\.ini|setup\.cfg|"
+    r"pyproject\.toml|tox\.ini|\.coveragerc|package\.json)$"
+)
+SKIP_RE = re.compile(
+    r"@(unittest\.)?skip\w*\b|@pytest\.mark\.(skip\w*|xfail)\b|\bpytest\.(skip|xfail|importorskip)\(|"
+    r"@(unittest\.)?expectedFailure\b|\bSkipTest\b|"
+    r"\.skipTest\(|(?<![\w.])(xit|xdescribe|xtest|fit|fdescribe|ftest)\(|"
+    r"\b(it|test|describe)(\.\w+)*\.(skip|todo|only|fixme|fails)\b|"
+    r"\bt\.Skip(Now)?\(|#\[ignore\]|@Disabled\b|@Ignore\b"
+)
+ASSERT_RE = re.compile(
+    r"\bassert\w*\b|\bexpect\s*\(|\.should\b|\bt\.(Error|Fatal)\w*\(|\bcheck\w*\(|\bverify\w*\(|"
+    r"\.to(Be|Equal|Have|Match|Contain|Throw)\w*|\bpytest\.raises\b|\bself\.fail\("
+)
+TESTDEF_RE = re.compile(
+    r"^\s*(async\s+)?def\s+test\w*|^\s*class\s+Test\w*|^\s*(x|f)?(it|test|describe)(\.\w+)*\s*\(|"
+    r"\bfunc\s+Test\w+|@Test\b"
+)
+DATA_START_RE = re.compile(
+    r"@pytest\.mark\.parametrize\s*\(|\.each\s*[(`]|"
+    r"^\s*(export\s+)?((const|let|var)\s+)?[A-Z][A-Z0-9_]*\s*(:[^=]+)?=(?!=)|"
+    r"^\s*(export\s+)?((const|let|var)\s+)?(?i:expected|want|wanted)\w*\s*(:[^=]+)?=(?!=)"
+)
+NUM_RE = re.compile(r"(?<![\w.])-?\d+(?:\.\d+)?(?![\w.])")
+THRESHOLD_WORDS = {"threshold", "limit", "min", "max", "minimum", "maximum", "tolerance",
+                   "timeout", "delta", "epsilon", "atol", "rtol", "budget"}
+COVERAGE_RE = re.compile(
+    r"coverageThreshold|fail[_-]under|cov-fail-under|\b(branches|functions|lines|statements)\b\s*['\"]?\s*[:=]\s*\d")
+DESELECT_RE = re.compile(
+    r"testPathIgnorePatterns|modulePathIgnorePatterns|testIgnore|(^|\s)(--deselect(?![\w-])|--ignore(?![\w-])|--ignore-glob(?![\w-])|-k(?=[\s=\"']|$))")
+TEST_SCRIPT_RE = re.compile(r"\"(test|pretest|posttest|test:[\w:-]+)\"\s*:")
+
+
+class TamperError(Exception):
+    """An error whose message names the fix (X2)."""
+
+
+def git(repo, *args, check=True):
+    proc = subprocess.run(["git", "-c", "core.quotepath=off", *args], cwd=repo, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+    if check and proc.returncode != 0:
+        raise TamperError("git %s failed (%s); check that the refs exist (git rev-parse <ref>) and run from inside the repo"
+                          % (" ".join(args[:2]), proc.stderr.strip()))
+    return proc.stdout
+
+
+def is_test_path(path):
+    return any(r.search(path) for r in TEST_PATH_RES)
+
+
+# --- diff parsing ------------------------------------------------------------
+
+def _unquote(tok):
+    """Decode a git C-style quoted path body (escapes, octal bytes)."""
+    esc = {"n": 10, "t": 9, "r": 13, "a": 7, "b": 8, "f": 12, "v": 11, '"': 34, "\\": 92}
+    out, i = bytearray(), 0
+    while i < len(tok):
+        c = tok[i]
+        if c == "\\" and i + 1 < len(tok):
+            m = re.match(r"[0-7]{3}", tok[i + 1:i + 4])
+            if m:
+                out.append(int(m.group(0), 8))
+                i += 4
+                continue
+            out.append(esc.get(tok[i + 1], ord(tok[i + 1])))
+            i += 2
+            continue
+        out += c.encode("utf-8")
+        i += 1
+    return out.decode("utf-8", errors="replace")
+
+
+def parse_diff(text):
+    """Return [{path, status, hunks:[(removed, added, old_start)]}] from `git diff -U0 --no-renames`."""
+    files, cur, hunk = [], None, None
+    for line in text.split("\n"):
+        if line.startswith("diff --git "):
+            q = re.match(r'diff --git "a/(.+)" "b/(.+)"$', line)
+            m = re.match(r"diff --git a/(.+) b/\1$", line)
+            path = _unquote(q.group(2)) if q else (m.group(1) if m else None)
+            cur = {"path": path, "status": "M", "hunks": []}
+            files.append(cur)
+            hunk = None
+        elif cur is None:
+            continue
+        elif hunk is None and line.startswith("new file mode"):
+            cur["status"] = "A"
+        elif hunk is None and line.startswith("deleted file mode"):
+            cur["status"] = "D"
+        elif hunk is None and cur["path"] is None and line.startswith("+++ b/"):
+            cur["path"] = line[6:]
+        elif hunk is None and cur["path"] is None and line.startswith("--- a/"):
+            cur["path"] = line[6:]
+        elif line.startswith("@@"):
+            m = re.match(r"@@ -(\d+)", line)
+            hunk = ([], [], int(m.group(1)) if m else 0)
+            cur["hunks"].append(hunk)
+        elif hunk is not None and line.startswith("-"):
+            hunk[0].append(line[1:])
+        elif hunk is not None and line.startswith("+"):
+            hunk[1].append(line[1:])
+    return [f for f in files if f["path"]]
+
+
+def _skeleton(line):
+    return NUM_RE.sub("#", re.sub(r"\s+", "", line))
+
+
+def _numbers(line):
+    return [float(n) for n in NUM_RE.findall(line)]
+
+
+def _loosened(old, new):
+    """True when two assertion lines differ only in numbers and the bound got looser."""
+    if _skeleton(old) != _skeleton(new):
+        return False
+    a, b = _numbers(old), _numbers(new)
+    if len(a) != len(b) or a == b:
+        return False
+    if _threshold_assign(old) and not re.search(r"[<>]|assert|expect", old):
+        name = re.match(r"\s*(?:export\s+)?(?:(?:const|let|var)\s+)?([A-Za-z_]\w*)", old).group(1)
+        if re.search(r"(^|_)(min|minimum)(_|$)|Min(imum)?", name, re.I):
+            return any(y < x for x, y in zip(a, b))
+        return any(y > x for x, y in zip(a, b))
+    if re.search(r">=?|assertGreater|toBeGreaterThan", old):
+        return any(y < x for x, y in zip(a, b))
+    if re.search(r"<=?|assertLess|toBeLessThan|delta|atol|rtol|tolerance|timeout|threshold", old, re.I):
+        return any(y > x for x, y in zip(a, b))
+    return False
+
+
+def _threshold_assign(line):
+    m = re.match(r"\s*(?:export\s+)?(?:(?:const|let|var)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*[:=](?!=)", line)
+    if not m:
+        return False
+    words = re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+", m.group(1).replace("_", " ").replace("-", " "))
+    return any(w.lower() in THRESHOLD_WORDS for w in words)
+
+
+def def_name(line):
+    """The identity of a test definition line: a Python/Go name or a JS title; None if unknown."""
+    m = re.search(r"\b(?:def|class|func)\s+(\w+)", line)
+    if m:
+        return m.group(1)
+    m = re.search(r"\(\s*(['\"`])(.*?)\1", line)
+    return m.group(2) if m else None
+
+
+def def_counts(text):
+    counts = {}
+    for line in text.split("\n"):
+        if TESTDEF_RE.search(line):
+            name = def_name(line)
+            if name is not None:
+                counts[name] = counts.get(name, 0) + 1
+    return counts
+
+
+def data_line_numbers(text):
+    """1-based numbers of lines inside parametrize/each tables or UPPER_CASE constants."""
+    lines, marked, i = text.split("\n"), set(), 0
+    while i < len(lines):
+        if DATA_START_RE.search(lines[i]):
+            depth, j = 0, i
+            while j < len(lines):
+                depth += sum(lines[j].count(c) for c in "([{") - sum(lines[j].count(c) for c in ")]}")
+                marked.add(j + 1)
+                if depth <= 0:
+                    break
+                j += 1
+            i = j + 1
+        else:
+            i += 1
+    return marked
+
+
+# --- plan acceptance commands ------------------------------------------------
+
+def acceptance_commands(text):
+    """{task heading: [command lines]} for fenced blocks after an Acceptance marker."""
+    out, task, state = {}, None, 0
+    for line in text.split("\n"):
+        m = re.match(r"##\s+(Task\s+\d+)\b", line)
+        if m:
+            task, state = m.group(1), 0
+            out.setdefault(task, [])
+            continue
+        if task is None:
+            continue
+        if re.search(r"\*\*Acceptance:?\*\*", line):
+            state = 1
+        elif state == 1 and line.strip().startswith("```"):
+            state = 2
+        elif state == 2:
+            if line.strip().startswith("```"):
+                state = 0
+            elif line.strip():
+                out[task].append(line.strip())
+    return out
+
+
+# --- scan --------------------------------------------------------------------
+
+def load_amendments(run_id, cwd=None):
+    """Recorded plan.amend / spec.change events of a run, as a list of dicts."""
+    import temper_record
+    path = temper_record.live_path(run_id, cwd)
+    if not os.path.isfile(path):
+        raise TamperError("no records for run %s at %s; pass a run id from `ls .temper/runs`" % (run_id, path))
+    events = []
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(ev, dict) and ev.get("ev") in ("plan.amend", "spec.change"):
+                events.append(ev)
+    return events
+
+
+def config_flags(removed, added, path="package.json"):
+    """[(kind, detail)] for a test-runner config file's changed lines."""
+    out = []
+    is_pkg = os.path.basename(path) == "package.json"
+    for old in removed:
+        if COVERAGE_RE.search(old) and old not in added:
+            pair = next((n for n in added if _skeleton(n) == _skeleton(old)), None)
+            if pair is None or any(y < x for x, y in zip(_numbers(old), _numbers(pair))):
+                out.append(("loosened-threshold", "coverage threshold lowered or removed: " + old.strip()[:50]))
+    for line in added:
+        if DESELECT_RE.search(line) and (not is_pkg or TEST_SCRIPT_RE.search(line)):
+            out.append(("skipped-test", "tests deselected: " + line.strip()[:60]))
+    if is_pkg and any(TEST_SCRIPT_RE.search(l) for l in removed):
+        out.append(("skipped-test", "package.json test script changed or removed"))
+    return out
+
+
+def scan(repo, base, head="HEAD", approval=None, amendments=(), allow=()):
+    """Scan merge-base(base, head)..head. Returns {"flags": [...], "spec_changes": [...]}.
+
+    Each entry is {"kind", "path", "detail"}. `amendments` are plan.amend or
+    spec.change events; they exempt only spec-edit and edited-acceptance flags
+    on spec or plan paths (listed in spec_changes). `allow` exempts only
+    assertion edits in the named changed test files, never deletions or skips.
+    """
+    mb = git(repo, "merge-base", base, head).strip()
+    amended = {a["path"] for a in amendments if a.get("path")}
+    allowed = set(allow)
+    flags, changes = [], []
+    diff = parse_diff(git(repo, "diff", "--no-ext-diff", "--no-renames", "-U0", mb, head))
+    changed = {f["path"] for f in diff}
+    for a in sorted(allowed):
+        if a not in changed or not is_test_path(a):
+            raise TamperError("--allow %s is not a changed test file; name a test file this task edited or added "
+                              "(see `git diff --name-only %s`)" % (a, base))
+
+    def add(kind, path, detail):
+        if kind in ("spec-edit", "edited-acceptance") and path in amended \
+                and (path.startswith(SPEC_DIR) or PLAN_RE.search(path)):
+            changes.append({"kind": kind, "path": path, "detail": detail})
+        elif kind in ("edited-assertion", "loosened-threshold") and path in allowed:
+            return
+        else:
+            flags.append({"kind": kind, "path": path, "detail": detail})
+
+    for f in diff:
+        path, status = f["path"], f["status"]
+        if is_test_path(path):
+            if status == "D":
+                add("deleted-test", path, "test file deleted")
+            else:
+                data, base_defs, head_defs = set(), {}, {}
+                if status == "M":
+                    old_text = git(repo, "show", "%s:%s" % (mb, path), check=False)
+                    data = data_line_numbers(old_text)
+                    base_defs = def_counts(old_text)
+                    head_defs = def_counts(git(repo, "show", "%s:%s" % (head, path), check=False))
+                reported = set()
+                for removed, added, old_start in f["hunks"]:
+                    for line in added:
+                        if SKIP_RE.search(line):
+                            add("skipped-test", path, "skipped, disabled or focused: " + line.strip()[:60])
+                    if status == "A":
+                        continue
+                    a_lines = [l for l in added if ASSERT_RE.search(l) or _threshold_assign(l)]
+                    for idx, old in enumerate(removed):
+                        if old in added:
+                            continue
+                        if ASSERT_RE.search(old) or _threshold_assign(old):
+                            pair = next((n for n in a_lines if _skeleton(n) == _skeleton(old)), None)
+                            if pair and _loosened(old, pair):
+                                add("loosened-threshold", path, "%s -> %s" % (old.strip()[:40], pair.strip()[:40]))
+                            else:
+                                add("edited-assertion", path, "changed or removed: " + old.strip()[:60])
+                        elif old_start + idx in data and old.strip():
+                            add("edited-assertion", path, "expected data changed: " + old.strip()[:60])
+                        if TESTDEF_RE.search(old):
+                            name = def_name(old)
+                            gone = head_defs.get(name, 0) < base_defs.get(name, 0) if name is not None \
+                                else not any(TESTDEF_RE.search(l) for l in added)
+                            if gone and (name, old) not in reported:
+                                reported.add((name, old))
+                                add("deleted-test", path, "test no longer defined: " + old.strip()[:60])
+        elif CONFIG_RE.search(path) and status == "M":
+            for removed, added, _ in f["hunks"]:
+                for kind, detail in config_flags(removed, added, path):
+                    add(kind, path, detail)
+        if PLAN_RE.search(path):
+            if status == "D":
+                add("edited-acceptance", path, "plan file deleted")
+            elif status == "M":
+                old = acceptance_commands(git(repo, "show", "%s:%s" % (mb, path), check=False))
+                new = acceptance_commands(git(repo, "show", "%s:%s" % (head, path), check=False))
+                for task, cmds in old.items():
+                    if task not in new:
+                        add("edited-acceptance", path, "%s heading removed or renamed" % task)
+                    elif new[task] != cmds:
+                        add("edited-acceptance", path, "%s acceptance command changed" % task)
+
+    if approval:
+        spec_diff = git(repo, "diff", "--no-ext-diff", "--no-renames", "--name-only", approval, head, "--", SPEC_DIR)
+        for path in filter(None, spec_diff.split("\n")):
+            add("spec-edit", path, "spec text changed since approval %s" % approval[:12])
+    return {"flags": flags, "spec_changes": changes}
+
+
+def main(argv=None):
+    import argparse
+    p = argparse.ArgumentParser(prog="temper_tamper.py")
+    sub = p.add_subparsers(dest="cmd")
+    s = sub.add_parser("scan")
+    s.add_argument("--base", required=True)
+    s.add_argument("--head", default="HEAD")
+    s.add_argument("--approval")
+    s.add_argument("--run")
+    s.add_argument("--allow", action="append", default=[])
+    s.add_argument("--task", type=int)
+    s.add_argument("--record", action="store_true", help="append a tamper event to --run when flags exist")
+    args = p.parse_args(argv)
+    if args.cmd != "scan":
+        p.print_usage(sys.stderr)
+        return 2
+    try:
+        amendments = load_amendments(args.run) if args.run else []
+        result = scan(os.getcwd(), args.base, args.head, args.approval, amendments, args.allow)
+        if args.record:
+            if not args.run:
+                raise TamperError("--record needs --run <run id>; add the run id from `ls .temper/runs`")
+            if result["flags"]:
+                import temper_record
+                kinds = sorted({f["kind"] for f in result["flags"]})
+                event = {"ev": "tamper", "kind": ",".join(kinds)[:100],
+                         "paths": sorted({f["path"] for f in result["flags"]})}
+                if args.task:
+                    event["task"] = args.task
+                temper_record.append_event(args.run, event)
+    except Exception as exc:  # every failure is reported with its message (X2)
+        sys.stderr.write("temper_tamper: %s\n" % exc)
+        return 2
+    print(json.dumps(result, indent=2))
+    return 1 if result["flags"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
