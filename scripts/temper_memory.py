@@ -1,0 +1,570 @@
+#!/usr/bin/env python3
+"""temper_memory: the project constraints file (docs/temper/constraints.md).
+
+Constraints are durable rules that, if broken, produce a defect. The file is
+edited only through this script's add / edit / remove commands, which apply
+the authoring tests and write an approval marker for every change. The check
+command validates the file's format and detects a direct edit that has no
+marker.
+
+Authoring tests (DM7). Two are mechanical and checked here:
+  has-reason   the 'because' field states a reason (at least 4 words);
+  not-in-spec  the rule's text does not already appear verbatim in a spec.
+Four are judgment calls and need the user's approval, passed explicitly with
+--user-approved (a comma list of the names): specific, checkable, durable,
+not-obvious. Every refusal names the test that failed.
+
+Other refusals: the cap of 12 constraints, per-field word budgets, a duplicate
+id or a duplicate rule, and a malformed field.
+
+Markers: each approved change writes one JSON file into the marker directory
+(default: constraints.approved/ beside the constraints file, committed with the
+repo so a fresh clone still checks clean). The file name is a hash of the change
+(action, id, content hash before and after). check accepts the current file
+only if its content hash equals the 'after' hash of some marker.
+
+Python 3 standard library only. Every error names its fix.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+import tempfile
+from dataclasses import dataclass, replace
+
+CAP = 12
+FIELDS = ("id", "rule", "scope", "because", "source")
+LABELS = {"rule": "Rule", "scope": "Scope", "because": "Because", "source": "Source"}
+WORD_BUDGETS = {"rule": 30, "scope": 12, "because": 60, "source": 25}
+ID_MAX = 40
+ID_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+MIN_REASON_WORDS = 4
+JUDGMENT_TESTS = ("specific", "checkable", "durable", "not-obvious")
+MECHANICAL_TESTS = ("has-reason", "not-in-spec")
+DEFAULT_FILE = "docs/temper/constraints.md"
+MARKER_DIR_NAME = "constraints.approved"  # sits beside the constraints file, committed with the repo
+DEFAULT_SPECS_DIR = "docs/temper/specs"
+
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_HEADING_RE = re.compile(r"^## (.+)$")
+_FIELD_RE = re.compile(r"^\*\*(Rule|Scope|Because|Source):\*\* ?(.*)$")
+
+
+class ConstraintError(Exception):
+    """A refusal or a format failure. The message names the cause and the fix.
+    ``tests`` lists the authoring test names (or other check names) that failed."""
+
+    def __init__(self, message, tests=()):
+        super().__init__(message)
+        self.tests = tuple(tests)
+
+
+@dataclass(frozen=True)
+class Constraint:
+    id: str
+    rule: str
+    scope: str
+    because: str
+    source: str
+
+
+def _norm(text):
+    return " ".join(text.lower().split()).rstrip(".")
+
+
+def _sha(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------- format
+
+
+def render_constraints(records):
+    """The canonical file text: one '## id' block per constraint, blocks
+    separated by a blank line. parse_constraints is its exact inverse."""
+    blocks = []
+    for r in records:
+        lines = ["## {}".format(r.id)]
+        for f in FIELDS[1:]:
+            lines.append("**{}:** {}".format(LABELS[f], getattr(r, f)))
+        blocks.append("\n".join(lines) + "\n")
+    return "\n".join(blocks)
+
+
+def parse_constraints(text):
+    """Strict parse. Fails loud on the first line it cannot read, naming the
+    line number and the fix. Field values are not budget-checked here; that is
+    validate_records' job, so every defect is reported in one pass."""
+    records = []
+    current = None
+    start = 0
+    seen_ids = {}
+
+    def flush():
+        if current is None:
+            return
+        missing = [f for f in FIELDS if f not in current]
+        if missing:
+            raise ConstraintError(
+                "line {}: constraint '{}' is missing {}. Add the missing "
+                "'**Label:** value' line(s) under its heading, or remove the "
+                "whole record with: temper_memory.py remove {}".format(
+                    start, current["id"], ", ".join(missing), current["id"]),
+                tests=("format",),
+            )
+        records.append(Constraint(**{f: current[f] for f in FIELDS}))
+
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if line.strip() == "":
+            continue
+        m = _HEADING_RE.match(line)
+        if m:
+            flush()
+            cid = m.group(1)
+            if cid in seen_ids:
+                raise ConstraintError(
+                    "line {}: duplicate constraint id '{}' (first at line {}). "
+                    "Rename one heading, or remove one with: temper_memory.py "
+                    "remove {}".format(lineno, cid, seen_ids[cid], cid),
+                    tests=("format",),
+                )
+            seen_ids[cid] = lineno
+            current = {"id": cid}
+            start = lineno
+            continue
+        m = _FIELD_RE.match(line)
+        if m and current is not None:
+            name = m.group(1).lower()
+            if name in current:
+                raise ConstraintError(
+                    "line {}: duplicate '{}' field in constraint '{}'. Keep one "
+                    "'**{}:**' line and delete the other.".format(
+                        lineno, name, current["id"], LABELS[name]),
+                    tests=("format",),
+                )
+            current[name] = m.group(2)
+            continue
+        raise ConstraintError(
+            "line {}: unreadable line {!r}. Expected '## <id>' or "
+            "'**Rule|Scope|Because|Source:** <value>' under a heading. Restore "
+            "the line to that form, or make the change with temper_memory.py "
+            "instead of editing the file by hand.".format(lineno, line),
+            tests=("format",),
+        )
+    flush()
+    return records
+
+
+def validate_records(records):
+    """Every defect in the set, in one pass: the cap, id form and length,
+    required fields, control characters, word budgets, duplicate ids and
+    duplicate rules. Returns a list of messages (empty when clean)."""
+    defects = []
+    if len(records) > CAP:
+        defects.append(
+            "[cap] constraints.md holds {} constraints, over the cap of {}. "
+            "Retire one with: temper_memory.py remove <id>, then add this "
+            "rule again.".format(len(records), CAP)
+        )
+    seen_ids = set()
+    seen_rules = {}
+    for r in records:
+        where = "constraint '{}'".format(r.id)
+        if not ID_RE.match(r.id) or len(r.id) > ID_MAX:
+            defects.append(
+                "[format] {}: id must be kebab-case, lowercase letters, digits "
+                "and single hyphens, at most {} characters. Rename it with "
+                "temper_memory.py remove and add.".format(where, ID_MAX)
+            )
+        if r.id in seen_ids:
+            defects.append("[format] {}: duplicate id.".format(where))
+        seen_ids.add(r.id)
+        for f in FIELDS:
+            value = getattr(r, f)
+            if not value.strip():
+                defects.append(
+                    "[format] {}: field '{}' is empty. Fill it in with: "
+                    "temper_memory.py edit {} --{} <value>".format(where, f, r.id, f)
+                )
+            elif _CONTROL_RE.search(value):
+                defects.append(
+                    "[format] {}: field '{}' contains a control character; "
+                    "each field must be one line. Remove it with "
+                    "temper_memory.py edit {} --{} <value>.".format(where, f, r.id, f)
+                )
+        for f, budget in WORD_BUDGETS.items():
+            words = len(getattr(r, f).split())
+            if words > budget:
+                defects.append(
+                    "[word-budget] {}: field '{}' has {} words, over its {}-word "
+                    "budget. Shorten it with: temper_memory.py edit {} --{} "
+                    "<value>.".format(where, f, words, budget, r.id, f)
+                )
+        key = _norm(r.rule)
+        if key in seen_rules:
+            defects.append(
+                "[not-duplicate] {}: its rule repeats constraint '{}'. Remove "
+                "one with temper_memory.py remove.".format(where, seen_rules[key])
+            )
+        else:
+            seen_rules[key] = r.id
+    return defects
+
+
+# ---------------------------------------------------------------- authoring
+
+
+def _spec_text(specs_dir):
+    if not specs_dir or not os.path.isdir(specs_dir):
+        return ""
+    chunks = []
+    for root, _dirs, files in os.walk(specs_dir):
+        for name in sorted(files):
+            if name.endswith(".md"):
+                with open(os.path.join(root, name), encoding="utf-8") as fh:
+                    chunks.append(fh.read())
+    return _norm("\n".join(chunks))
+
+
+def authoring_failures(candidate, existing, approved, specs_dir, editing=False):
+    """Run the six authoring tests and the format rules on a candidate that
+    would sit beside ``existing``. Returns a list of (test, message); empty
+    means the candidate passes. ``approved`` is a set of judgment-test names
+    the user has approved. ``editing`` means the candidate replaces the
+    existing record with the same id, so that id is not a collision."""
+    failures = []
+    others = [r for r in existing if r.id != candidate.id]
+
+    for defect in validate_records([candidate]):
+        tag, msg = defect[1:].split("] ", 1)
+        failures.append((tag, msg))
+    if not editing and any(r.id == candidate.id for r in existing):
+        failures.append(("format", "constraint '{}' already exists. Use "
+                         "temper_memory.py edit {} to change it.".format(
+                             candidate.id, candidate.id)))
+    for other in others:
+        if _norm(other.rule) == _norm(candidate.rule):
+            failures.append(("not-duplicate", "its rule repeats constraint "
+                             "'{}'. Edit that one instead, or drop this "
+                             "rule.".format(other.id)))
+            break
+
+    # has-reason (mechanical)
+    if len(candidate.because.split()) < MIN_REASON_WORDS:
+        failures.append(("has-reason", "test 'has-reason' failed: 'because' "
+                         "must state a reason of at least {} words. Say why "
+                         "breaking this rule is a defect.".format(MIN_REASON_WORDS)))
+
+    # not-in-spec (mechanical): the rule's text is not already written in a spec
+    rule_key = _norm(candidate.rule)
+    if rule_key and rule_key in _spec_text(specs_dir):
+        failures.append(("not-in-spec", "test 'not-in-spec' failed: this rule "
+                         "already appears in the specs under {}. The spec is "
+                         "the source; drop this constraint.".format(specs_dir)))
+
+    # judgment tests: the user must approve each one explicitly
+    for test in JUDGMENT_TESTS:
+        if test not in approved:
+            failures.append((test, "test '{}' is a judgment test and needs the "
+                             "user's approval. Ask the user at the approval gate "
+                             "whether the rule passes it, then re-run with "
+                             "--user-approved {}.".format(test, test)))
+    return failures
+
+
+def _refuse(candidate_id, failures):
+    tests = []
+    lines = []
+    for test, msg in failures:
+        if test not in tests:
+            tests.append(test)
+        lines.append("  - [{}] {}".format(test, msg))
+    raise ConstraintError(
+        "refused constraint '{}': failed authoring test(s): {}.\n{}".format(
+            candidate_id, ", ".join(tests), "\n".join(lines)),
+        tests=tests,
+    )
+
+
+def parse_approval(value):
+    """Parse --user-approved. Only judgment tests can be approved."""
+    if not value:
+        return frozenset()
+    names = [n.strip() for n in value.split(",") if n.strip()]
+    for n in names:
+        if n in MECHANICAL_TESTS:
+            raise ConstraintError(
+                "--user-approved names '{}', which the script checks itself and "
+                "needs no approval. Approve only: {}.".format(n, ", ".join(JUDGMENT_TESTS)),
+                tests=(n,),
+            )
+        if n not in JUDGMENT_TESTS:
+            raise ConstraintError(
+                "--user-approved names unknown test '{}'. Valid judgment tests: "
+                "{}.".format(n, ", ".join(JUDGMENT_TESTS)),
+                tests=(n,),
+            )
+    return frozenset(names)
+
+
+# ---------------------------------------------------------------- files and markers
+
+
+def marker_dir_for(path):
+    """The default marker directory: beside the constraints file."""
+    return os.path.join(os.path.dirname(os.path.abspath(path)), MARKER_DIR_NAME)
+
+
+def _read(path):
+    if not os.path.exists(path):
+        return ""
+    with open(path, encoding="utf-8", newline="") as fh:
+        return fh.read()
+
+
+def _write_atomic(path, text):
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".constraints-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+
+
+def load_constraints(path):
+    return parse_constraints(_read(path))
+
+
+def _save(path, records):
+    text = render_constraints(records)
+    if not records:
+        if os.path.exists(path):
+            os.remove(path)
+        return ""
+    _write_atomic(path, text)
+    return text
+
+
+def write_marker(marker_dir, action, cid, before_text, after_text, approved):
+    """Record one approved change. The file name is the hash of the change."""
+    body = {
+        "action": action,
+        "id": cid,
+        "before": _sha(before_text),
+        "after": _sha(after_text),
+    }
+    key = _sha(json.dumps(body, sort_keys=True))
+    body["approved_tests"] = sorted(approved)
+    body["key"] = key
+    os.makedirs(marker_dir, exist_ok=True)
+    path = os.path.join(marker_dir, key + ".json")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(body, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    return path
+
+
+def _marker_afters(marker_dir):
+    afters = set()
+    if not os.path.isdir(marker_dir):
+        return afters
+    for name in os.listdir(marker_dir):
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(marker_dir, name), encoding="utf-8") as fh:
+                afters.add(json.load(fh)["after"])
+        except (OSError, ValueError, KeyError):
+            continue
+    return afters
+
+
+# ---------------------------------------------------------------- operations
+
+
+def add_constraint(path, candidate, approved, marker_dir=None, specs_dir=DEFAULT_SPECS_DIR):
+    marker_dir = marker_dir or marker_dir_for(path)
+    before = _read(path)
+    existing = parse_constraints(before)
+    if len(existing) >= CAP:
+        raise ConstraintError(
+            "refused constraint '{}': constraints.md already holds {} constraints, "
+            "the cap. Retire one first with: temper_memory.py remove <id> "
+            "(current ids: {}).".format(candidate.id, CAP,
+                                        ", ".join(r.id for r in existing)),
+            tests=("cap",),
+        )
+    failures = authoring_failures(candidate, existing, approved, specs_dir)
+    if failures:
+        _refuse(candidate.id, failures)
+    updated = existing + [candidate]
+    after_text = render_constraints(updated)
+    write_marker(marker_dir, "add", candidate.id, before, after_text, approved)
+    _save(path, updated)
+    return candidate
+
+
+def edit_constraint(path, cid, changes, approved, marker_dir=None, specs_dir=DEFAULT_SPECS_DIR):
+    marker_dir = marker_dir or marker_dir_for(path)
+    before = _read(path)
+    existing = parse_constraints(before)
+    current = _find(existing, cid, path)
+    changes = {k: v for k, v in changes.items() if v is not None}
+    if not changes:
+        raise ConstraintError(
+            "nothing to edit for constraint '{}': pass at least one of --rule, "
+            "--scope, --because, --source.".format(cid),
+            tests=("format",),
+        )
+    candidate = replace(current, **changes)
+    failures = authoring_failures(candidate, existing, approved, specs_dir, editing=True)
+    if failures:
+        _refuse(cid, failures)
+    updated = [candidate if r.id == cid else r for r in existing]
+    after_text = render_constraints(updated)
+    write_marker(marker_dir, "edit", cid, before, after_text, approved)
+    _save(path, updated)
+    return candidate
+
+
+def remove_constraint(path, cid, marker_dir=None):
+    marker_dir = marker_dir or marker_dir_for(path)
+    before = _read(path)
+    existing = parse_constraints(before)
+    _find(existing, cid, path)
+    updated = [r for r in existing if r.id != cid]
+    after_text = render_constraints(updated)
+    write_marker(marker_dir, "remove", cid, before, after_text, frozenset())
+    _save(path, updated)
+
+
+def _find(records, cid, path):
+    for r in records:
+        if r.id == cid:
+            return r
+    raise ConstraintError(
+        "no constraint with id '{}' in {}. List the ids with: grep '^## ' {}".format(
+            cid, path, path),
+        tests=("format",),
+    )
+
+
+def check_constraints(path, marker_dir=None):
+    """Format check plus direct-edit detection. Returns a list of problems;
+    empty means the file is valid and every change has a marker."""
+    marker_dir = marker_dir or marker_dir_for(path)
+    text = _read(path)
+    if text == "":
+        return []
+    try:
+        records = parse_constraints(text)
+    except ConstraintError as exc:
+        return ["[format] " + str(exc)]
+    problems = list(validate_records(records))
+    if _sha(text) not in _marker_afters(marker_dir):
+        problems.append(
+            "[direct-edit] {} changed with no approval marker in {}. Someone "
+            "edited the file by hand. Revert that edit, or make the change with "
+            "temper_memory.py add, edit or remove, which writes the marker. If "
+            "the markers were never written on this machine (the directory is "
+            "git-ignored), re-run the change through the script.".format(path, marker_dir)
+        )
+    return problems
+
+
+# ---------------------------------------------------------------- CLI
+
+
+def _common_parser(suppress_defaults):
+    # Subparsers suppress their defaults so that an option given before the
+    # subcommand (temper_memory.py --file X add ...) is not overwritten by the
+    # subparser's own default.
+    d = (lambda value: argparse.SUPPRESS) if suppress_defaults else (lambda value: value)
+    p = argparse.ArgumentParser(add_help=False)
+    p.add_argument("--file", default=d(DEFAULT_FILE),
+                   help="constraints file (default: docs/temper/constraints.md)")
+    p.add_argument("--marker-dir", default=d(None),
+                   help="approval marker directory (default: constraints.approved/ beside --file)")
+    p.add_argument("--specs-dir", default=d(DEFAULT_SPECS_DIR),
+                   help="spec directory for the not-in-spec test (default: docs/temper/specs)")
+    return p
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="temper_memory.py",
+                                     parents=[_common_parser(False)],
+                                     description=__doc__.split("\n")[1])
+    sub = parser.add_subparsers(dest="command", required=True)
+    common = _common_parser(True)
+
+    add = sub.add_parser("add", parents=[common], help="add a constraint (needs approval)")
+    add.add_argument("--id", required=True)
+    add.add_argument("--rule", required=True)
+    add.add_argument("--because", required=True)
+    add.add_argument("--source", required=True)
+    add.add_argument("--scope", default="repo")
+    add.add_argument("--user-approved", default="",
+                     help="comma list of judgment tests the user approved: "
+                          + ",".join(JUDGMENT_TESTS))
+
+    edit = sub.add_parser("edit", parents=[common], help="change fields of a constraint (needs approval)")
+    edit.add_argument("id")
+    edit.add_argument("--rule")
+    edit.add_argument("--scope")
+    edit.add_argument("--because")
+    edit.add_argument("--source")
+    edit.add_argument("--user-approved", default="",
+                      help="comma list of judgment tests the user approved: "
+                           + ",".join(JUDGMENT_TESTS))
+
+    remove = sub.add_parser("remove", parents=[common], help="remove a constraint")
+    remove.add_argument("id")
+
+    sub.add_parser("check", parents=[common], help="format check and direct-edit detection")
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        if args.command == "add":
+            approved = parse_approval(args.user_approved)
+            rec = Constraint(id=args.id, rule=args.rule, scope=args.scope,
+                             because=args.because, source=args.source)
+            add_constraint(args.file, rec, approved, args.marker_dir, args.specs_dir)
+            print("added constraint '{}' to {}".format(args.id, args.file))
+            return 0
+        if args.command == "edit":
+            approved = parse_approval(args.user_approved)
+            changes = {"rule": args.rule, "scope": args.scope,
+                       "because": args.because, "source": args.source}
+            edit_constraint(args.file, args.id, changes, approved,
+                            args.marker_dir, args.specs_dir)
+            print("edited constraint '{}' in {}".format(args.id, args.file))
+            return 0
+        if args.command == "remove":
+            remove_constraint(args.file, args.id, args.marker_dir)
+            print("removed constraint '{}' from {}".format(args.id, args.file))
+            return 0
+        problems = check_constraints(args.file, args.marker_dir)
+        if problems:
+            for p in problems:
+                print(p, file=sys.stderr)
+            return 1
+        count = len(load_constraints(args.file))
+        print("{} ok: {} constraint(s)".format(args.file, count))
+        return 0
+    except ConstraintError as exc:
+        print("temper_memory: " + str(exc), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
