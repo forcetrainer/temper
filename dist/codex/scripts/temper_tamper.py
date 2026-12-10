@@ -365,12 +365,17 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), allow=(), docs_r
                               "(see `git diff --name-only %s`)" % (a, base))
 
     head_blobs = {}
+    warned = set()
 
     def amendment_covers(path):
         if path not in amended:
             return False
         blob = amended[path]
-        if blob is None:  # an amendment recorded without a blob covers the path
+        if blob is None:  # an amendment recorded without a blob covers the path (older temper)
+            if path not in warned:
+                warned.add(path)
+                sys.stderr.write("temper_tamper: warning: amendment for %s has no blob; recorded by an older temper "
+                                 "— re-record it with temper_record.py append\n" % path)
             return True
         if path not in head_blobs:
             head_blobs[path] = _blob(repo, head, path)

@@ -293,5 +293,40 @@ class AmendmentBlobTest(unittest.TestCase):
             self.assertNotIn("blob", ev)
 
 
+
+class AmendmentBlobComputedTest(unittest.TestCase):
+    """Security review: the amendment blob is always computed by append_event, never taken from the caller."""
+
+    def test_caller_supplied_blob_is_overwritten(self):
+        import temper_record
+        from tests.helpers import temp_git_repo
+        with temp_git_repo() as repo:
+            os.makedirs(os.path.join(repo, "docs", "temper", "specs"))
+            with open(os.path.join(repo, "docs", "temper", "specs", "s.md"), "w", encoding="utf-8") as fh:
+                fh.write("# S\n")
+            want = subprocess.run(["git", "hash-object", "docs/temper/specs/s.md"], cwd=repo,
+                                  stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
+            run = temper_record.new_run("t", cwd=repo)
+            forged = "f" * 40
+            ev = temper_record.append_event(
+                run, {"ev": "spec.change", "path": "docs/temper/specs/s.md", "blob": forged}, cwd=repo)
+            self.assertEqual(ev["blob"], want)
+            ev = temper_record.append_event(
+                run, {"ev": "plan.amend", "path": "docs/temper/plans/gone.md", "blob": forged}, cwd=repo)
+            self.assertEqual(ev["blob"], "0" * 40)
+
+    def test_appended_amendment_always_carries_a_blob(self):
+        import temper_record
+        from tests.helpers import temp_git_repo
+        with temp_git_repo() as repo:
+            run = temper_record.new_run("t", cwd=repo)
+            for ev_name in ("plan.amend", "spec.change"):
+                for path in ("docs/temper/plans/p.md", "docs/temper/specs/missing.md"):
+                    for extra in ({}, {"blob": ""}, {"blob": None}):
+                        event = dict({"ev": ev_name, "path": path}, **extra)
+                        ev = temper_record.append_event(run, event, cwd=repo)
+                        self.assertRegex(ev.get("blob") or "", r"^[0-9a-f]{40}$")
+
+
 if __name__ == "__main__":
     unittest.main()

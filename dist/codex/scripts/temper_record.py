@@ -338,7 +338,9 @@ def append_event(run_id, event, cwd=None, now=None):
 
     `v` defaults to the current schema version and `t` to seconds since the
     run started when the caller leaves them out. A plan.amend or spec.change
-    with a path gets `blob`, the amended file's git blob sha (amended_blob).
+    with a path gets `blob`, the amended file's git blob sha (amended_blob),
+    always computed here: any `blob` the caller passes is replaced. When it
+    cannot be computed, `blob` is NULL_BLOB, which exempts no existing file.
     """
     path = run_dir(run_id, cwd)
     if not os.path.isdir(path):
@@ -347,10 +349,12 @@ def append_event(run_id, event, cwd=None, now=None):
         raise RecordError("event must be a JSON object; pass {\"ev\": ..., \"t\": ...}")
     event = dict(event)
     event.setdefault("v", SCHEMA_VERSION)
-    if event.get("ev") in AMEND_EVENTS and isinstance(event.get("path"), str) and "blob" not in event:
-        blob = amended_blob(run_id, event["path"], cwd)
-        if blob:
-            event["blob"] = blob
+    if event.get("ev") in AMEND_EVENTS:
+        # The blob is always computed here; a caller-supplied one is ignored, so an
+        # amendment can never exempt a version of the file other than the one on disk.
+        event.pop("blob", None)
+        if isinstance(event.get("path"), str):
+            event["blob"] = amended_blob(run_id, event["path"], cwd) or NULL_BLOB
     if "t" not in event:
         event["t"] = _elapsed(path, now)
     errors = validate_event(event)
