@@ -2,11 +2,42 @@
 
 A lighter agent workflow for Claude Code and Codex: from request to reviewed PR, with two human gates
 
-## Status
+## What temper is
 
-Existing project, brought under `new-project` after it was started. This file
-is a stub: fill it in from the README and the code (how to run it, how to test
-it, and conventions an agent should follow).
+temper is a Claude Code and Codex CLI plugin. It takes a request to a reviewed
+pull request, and needs the user at two points: approving the spec and approving
+the PR. Everything between those gates (planning, building, reviewing, recording)
+is done by temper's skills, agents and scripts.
+
+## Where things live
+
+- Specs (the source of truth for behaviour): `docs/temper/specs/`, starting with
+  `docs/temper/specs/index.md`.
+- Plans: `docs/temper/plans/`.
+- Design record: `docs/design/successor-design.md`.
+- User guide: `docs/guide/`.
+- Source: `src/` (skills and agent prompts); `scripts/` (shared Python scripts);
+  `schemas/` (JSON schemas); `build/` (the generator, `build/generate.py`); `dist/` (generated plugin trees, never hand-edited; run `python3 build/generate.py`);
+  `tests/`.
+
+## How to test
+
+```
+python3 -m unittest discover -s tests
+```
+
+Run this from the repo root. It must exit 0 before any change is considered done.
+
+## Conventions
+
+- Python 3 standard library only. Nothing to install beyond the plugin.
+- Every script error names its fix: the command, file or setting to change.
+  Nothing fails silently.
+- Scripts never merge PRs and never edit harness settings or permissions.
+- Tests never read the real Codex catalog or the user's config. Use the helpers
+  in `tests/helpers.py` (for example `temp_git_repo()`) for throwaway git repos.
+- Don't edit or delete existing tests to make them pass. If a spec or plan looks
+  wrong, stop and report it.
 
 ## Setup notes
 

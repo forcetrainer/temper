@@ -8,6 +8,12 @@ You're needed at two points: **agreeing what to build** and **checking the resul
  you ask ─► sized ─► (design) ─► ✋ approve the spec ─► plan ─► build ─► final check ─► ✋ approve the PR
 ```
 
+## 0. Set up (once per project)
+
+Run `setup` first. It adds temper's folders and settings to your project, and checks that your machine can do what a run needs. It shows you what it will add before it adds it, and it never merges anything.
+
+**Before your first run, commit and push setup's changes.** Setup offers to do this for you on a branch and open a pull request. You merge that pull request. A run starts from the main branch on GitHub, so until setup's changes are there, the first check fails and the run stops.
+
 ## 1. You ask
 
 Describe what you want in your own words, or point at a GitHub issue ("work on #123"). It doesn't need to be precise. Working out what's unclear is temper's job.
@@ -48,6 +54,8 @@ Don't want to read the whole spec? Ask **"explain this simply"** at any point.
 The agent splits the spec into small tasks and chooses how much model power each needs. A separate check confirms the breakdown doesn't contradict the spec. You aren't asked to approve the plan.
 
 A quick **preflight** check runs right away, while you're still there: can it save work and reach GitHub? If it needs a permission, it asks now rather than at 2 a.m.
+
+Temper does the building on its own branch, named `temper/pr-<run id>`, so your own work is never touched. The run id is the short name temper gives that run.
 
 Then, for each task:
 - **One agent builds it** and writes tests that prove it works.
@@ -99,3 +107,20 @@ The PR is ordered so you can tell within seconds whether it needs a close look:
 7. **Run summary:** models used, time, cost, stops, and a link to the local run record.
 
 Ask **"explain this simply"** about any part of it.
+
+## Sharing your run records: `/export`
+
+Every run leaves a short record on your machine. `/export` (on Codex, `temper-export`) packs finished records into one file, so you can send them to someone if you choose to.
+
+- It asks which runs to include, and shows you what the file will hold before it writes anything.
+- The file holds counts, timings, which checks ran, finding details, and the numbers and ids that tie each run to GitHub (pull request numbers, issue numbers and commit ids). It does not hold your code.
+- You can strip the written summaries of findings, and swap file paths for scrambled stand-ins. Even then, the pull request, issue and commit numbers still point back to your project.
+- It never uploads anything. The file stays on your machine until you send it yourself.
+
+## Known limits
+
+Temper is honest about what it can't guarantee yet.
+
+- **Reviewers are told not to change your files, but nothing forces them.** On Codex, an agent can't set its own safety limits. On Claude Code, reviewers are allowed to run commands. So "read-only" depends on the reviewer's instructions alone.
+- **Agents can write to temper's run files.** The files that track a run's state sit in your project folder, where an agent could change them. Temper checks the records afterwards, but it can't stop the change.
+- **A clean merge can't shrink a follow-up's review.** When you ask for follow-up work on an open pull request and the latest main merges in with no conflicts, temper still can't tell which parts of the merge need less checking. It reviews the whole change again.

@@ -24,8 +24,6 @@ __pycache__/
 *.pyc
 .next/
 out/
-dist/
-build/
 .vercel/
 .turbo/
 coverage/

@@ -1,0 +1,31 @@
+# Mirrored tier table (harness spec HA3). One file, tested on both harnesses.
+# Each tier maps to a model family and an effort.
+#   claude-code: family is a documented alias (sonnet, opus, haiku, fable).
+#   codex: family is the suffix of a catalog slug (gpt-<version>-<family>);
+#          the newest version in the local model catalog is used.
+# Effort values: low, medium, high, xhigh. "max" is allowed only in a user
+# override; "ultra" is never allowed.
+
+[claude-code.trivial]
+family = "haiku"
+effort = "low"
+
+[claude-code.standard]
+family = "sonnet"
+effort = "medium"
+
+[claude-code.complex]
+family = "opus"
+effort = "high"
+
+[codex.trivial]
+family = "luna"
+effort = "high"
+
+[codex.standard]
+family = "sol"
+effort = "medium"
+
+[codex.complex]
+family = "sol"
+effort = "high"

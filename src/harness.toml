@@ -1,0 +1,78 @@
+# Per-harness variables for build/generate.py. Format: see the top of that file.
+
+[plugin]
+name = "temper"
+version = "0.1.0"
+description = "A lighter agent workflow for Claude Code and Codex: from request to reviewed PR, with two human gates."
+
+[vars]
+
+[claude-code.vars]
+invoke_prefix = "/temper:"
+setup_cmd = 'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_setup.py"'
+export_cmd = 'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_record.py" export'
+path_intro = ""
+build_path_intro = ""
+run_cmd = 'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_run.py"'
+brief_cmd = 'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_brief.py"'
+dispose_cmd = 'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_dispose.py"'
+pr_cmd = 'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_pr.py"'
+plan_cmd = 'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_plan.py"'
+lint_cmd = 'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_lint.py"'
+memory_cmd = 'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_memory.py"'
+record_cmd = 'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_record.py"'
+preflight_cmd = 'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_preflight.py"'
+verdict_schema = '${CLAUDE_PLUGIN_ROOT}/schemas/verdict.json'
+agent_prefix = "temper:"
+dispatch_how = 'Start an agent with the Agent tool, subagent type `temper:<agent>` (for example `temper:worker`). Pass the model pinned for its tier at run start as the Agent tool `model` (the alias, such as `opus`); the effort comes from the agent file. To resume an agent, send it a message by its agent id; if that is not possible, start a fresh one with the record so far.'
+
+[claude-code.skills]
+setup = "setup"
+export = "export"
+temper = "temper"
+# Skills whose names differ per harness go here (dir = name), e.g.
+# setup = "setup" (Claude Code), setup = "temper-setup" (Codex). Each key must
+# be an existing src/skills/<dir>.
+
+[claude-code.tools]
+read = "Read"
+grep = "Grep"
+glob = "Glob"
+bash = "Bash"
+edit = "Edit"
+write = "Write"
+
+[claude-code.manifest]
+
+[codex.vars]
+invoke_prefix = "$"
+setup_cmd = 'python3 "$SKILL_DIR/../../scripts/temper_setup.py"'
+export_cmd = 'python3 "$SKILL_DIR/../../scripts/temper_record.py" export'
+path_intro = "Let SKILL_DIR be the folder containing this SKILL.md."
+build_path_intro = "Let SKILL_DIR be the folder containing this file (the temper skill's folder, beside its SKILL.md)."
+run_cmd = 'python3 "$SKILL_DIR/../../scripts/temper_run.py"'
+brief_cmd = 'python3 "$SKILL_DIR/../../scripts/temper_brief.py"'
+dispose_cmd = 'python3 "$SKILL_DIR/../../scripts/temper_dispose.py"'
+pr_cmd = 'python3 "$SKILL_DIR/../../scripts/temper_pr.py"'
+plan_cmd = 'python3 "$SKILL_DIR/../../scripts/temper_plan.py"'
+lint_cmd = 'python3 "$SKILL_DIR/../../scripts/temper_lint.py"'
+memory_cmd = 'python3 "$SKILL_DIR/../../scripts/temper_memory.py"'
+record_cmd = 'python3 "$SKILL_DIR/../../scripts/temper_record.py"'
+preflight_cmd = 'python3 "$SKILL_DIR/../../scripts/temper_preflight.py"'
+verdict_schema = '$SKILL_DIR/../../schemas/verdict.json'
+agent_prefix = "temper-"
+dispatch_how = 'Spawn a subagent by its name from `.codex/agents/` (for example `temper-worker`); `$temper-setup` installed them with the model and effort for their tier. When the run pinned a different model for the tier, ask for that model when you spawn it, if your Codex version lets you. To resume an agent, send it a follow-up message in its thread; if that is not possible, spawn a fresh one with the record so far.'
+
+[codex.skills]
+setup = "temper-setup"
+export = "temper-export"
+temper = "temper"
+
+[codex.tools]
+
+[codex.agents]
+# Codex agents install into the project's .codex/agents/, so they carry the
+# plugin name themselves: temper-worker, temper-task-reviewer, ...
+prefix = "temper-"
+
+[codex.manifest]

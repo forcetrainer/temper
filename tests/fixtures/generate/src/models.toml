@@ -1,0 +1,7 @@
+[claude-code.standard]
+family = "sonnet"
+effort = "medium"
+
+[codex.standard]
+family = "sol"
+effort = "medium"

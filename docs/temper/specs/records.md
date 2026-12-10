@@ -1,6 +1,6 @@
 # records
 
-**Owns:** live log, compact run record, event schema, export. **Paths:** `scripts/temper_record.py`, `schemas/event.json`, `src/skills/export/**`.
+**Owns:** live log, compact run record, event schema, export. **Paths:** `scripts/temper_record.py`, `scripts/temper_audit.py`, `schemas/event.json`, `src/skills/export/**`.
 **Links:** [build](build.md), [review](review.md), [flow](flow.md), [index](index.md) (X1–X5).
 
 ## RC1. Purpose
@@ -11,19 +11,19 @@ Answer later, without transcripts: where time and tokens went, what stopped and 
 
 1. Everything is under `.temper/runs/<run id>/` at the **main checkout root** (resolved from `git rev-parse --git-common-dir`, never inside a run or lane worktree), so removing worktrees never removes records. Gitignored: `setup` adds the rule, and preflight stops (FL7.4) if it is missing. Never committed.
 2. **Live log** `live.jsonl`: every event as it happens. Used for warm resume and crash recovery. Deleted when the run ends with a written compact record.
-3. **Compact record** `run.jsonl`: written at run end (also on stop, so a stopped run has one). Kept permanently.
+3. **Compact record** `run.jsonl`: written when the run ends: a PR opened, a spike complete, unfinished (no PR could be opened), or abandoned by the user. A stop leaves the live log in place so the run can resume ([build](build.md) BU8); it is compacted only when the run ends. Kept permanently.
 4. Run id: `<yyyymmdd>-<slug>-<4 hex>`.
 
 ## RC3. Writing
 
-1. Only through `temper_record.py append <event-json>`, which validates against `schemas/event.json` and exits non-zero with the reason on an invalid event (X2).
+1. Only through `temper_record.py append <run-id> <event-json | ->` (`-` reads the event from stdin), which validates against `schemas/event.json` and exits non-zero with the reason on an invalid event (X2).
 2. Never recorded: command output, environment values, file contents, briefs, prompts, transcripts. Allowed: ids, counts, durations, paths, enum values, and short summaries (≤ 100 characters).
 3. Every line carries `v` (schema version).
 
 ## RC4. Live-log events
 
 Each: `t` (seconds since run start), `ev`, and `task` where relevant.
-`explain` (where) · `grill` · `run.start` (gear, class, source, specs, plan, base, harness and version, resolved models, preflight) · `gapfinder` · `question` (phase, recommended, answer, matched, wait) · `playback` (assumptions, corrected) · `gate` (which, wait, outcome) · `dispatch` (role, tier, model, effort, attempt, resumed, session id, duration, tokens in/out when reported, outcome) · `acceptance` (exit, duration, env failure) · `tamper` · `verdict` (findings: id, location, evidence ok, where, effect, severity, outcome, summary) · `ruling` · `stop` (condition, recommended, answer, matched, wait) · `alert` · `plan.amend` · `spec.change` · `commit` (sha, task) · `land` (lane, patch-id match, re-review) · `defer` (issue or staged) · `blocker` · `escalate` · `redirect` (classification) · `resume` (warm or cold, from) · `run.end` (outcome, PR number, merge-base, wall, machine, tokens, stops, rulings, deferrals, speedup).
+`explain` (where) · `grill` · `run.start` (gear, class, source, specs, base, harness and version, resolved models, preflight) · `plan` (path, tasks, lanes) · `gapfinder` · `question` (phase, recommended, answer, matched, wait) · `playback` (assumptions, corrected) · `gate` (which, wait, outcome) · `dispatch` (role, tier, model, effort, attempt, resumed, session id, duration, tokens in/out when reported, outcome) · `acceptance` (exit, duration, env failure) · `tamper` · `verdict` (findings: id, location, evidence ok, where, effect, severity, outcome, summary) · `ruling` · `stop` (condition, recommended, answer, matched, wait) · `alert` · `plan.amend` · `spec.change` · `commit` (sha, task) · `land` (lane, patch-id match, re-review) · `defer` (issue or staged) · `blocker` · `escalate` · `redirect` (classification) · `resume` (warm or cold, from) · `run.end` (outcome, PR number, merge-base, wall, machine, tokens, stops, rulings, deferrals, speedup).
 
 ## RC5. Compact record
 

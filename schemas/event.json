@@ -1,0 +1,963 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "temper/event.json",
+  "title": "temper live-log event",
+  "description": "One line of .temper/runs/<run id>/live.jsonl (records RC3, RC4). Validated by scripts/temper_record.py's own stdlib validator. oneOf is discriminated by 'ev'. By design no field can carry command output, environment values, file contents, briefs, prompts or transcripts: every string is short and single-line, and additionalProperties is false.",
+  "$defs": {
+    "short": {
+      "type": "string",
+      "maxLength": 100,
+      "pattern": "^[^\\n\\r]*$"
+    },
+    "summary": {
+      "type": "string",
+      "maxLength": 100,
+      "pattern": "^[^\\n\\r]*$"
+    },
+    "path": {
+      "type": "string",
+      "maxLength": 300,
+      "pattern": "^[^\\n\\r]*$"
+    },
+    "count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "seconds": {
+      "type": "number",
+      "minimum": 0
+    },
+    "task": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "blob": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$"
+    }
+  },
+  "oneOf": [
+    {
+      "title": "explain",
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "t": {
+          "$ref": "#/$defs/seconds"
+        },
+        "task": {
+          "$ref": "#/$defs/task"
+        },
+        "ev": {
+          "const": "explain"
+        },
+        "where": {
+          "$ref": "#/$defs/short"
+        }
+      },
+      "required": [
+        "v",
+        "t",
+        "ev"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "title": "grill",
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "t": {
+          "$ref": "#/$defs/seconds"
+        },
+        "task": {
+          "$ref": "#/$defs/task"
+        },
+        "ev": {
+          "const": "grill"
+        },
+        "questions": {
+          "$ref": "#/$defs/count"
+        }
+      },
+      "required": [
+        "v",
+        "t",
+        "ev"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "title": "run.start",
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "t": {
+          "$ref": "#/$defs/seconds"
+        },
+        "task": {
+          "$ref": "#/$defs/task"
+        },
+        "ev": {
+          "const": "run.start"
+        },
+        "gear": {
+          "enum": [
+            1,
+            2,
+            3
+          ]
+        },
+        "class": {
+          "enum": [
+            "feature",
+            "bug",
+            "follow-up",
+            "spike"
+          ]
+        },
+        "source": {
+          "$ref": "#/$defs/short"
+        },
+        "specs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/path"
+          }
+        },
+        "base": {
+          "$ref": "#/$defs/short"
+        },
+        "harness": {
+          "enum": [
+            "claude",
+            "codex"
+          ]
+        },
+        "harness_version": {
+          "$ref": "#/$defs/short"
+        },
+        "models": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/short"
+          }
+        },
+        "preflight": {
+          "$ref": "#/$defs/short"
+        }
+      },
+      "required": [
+        "v",
+        "t",
+        "ev",
+        "gear",
+        "class",
+        "harness"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "title": "plan",
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "t": {
+          "$ref": "#/$defs/seconds"
+        },
+        "task": {
+          "$ref": "#/$defs/task"
+        },
+        "ev": {
+          "const": "plan"
+        },
+        "path": {
+          "$ref": "#/$defs/path"
+        },
+        "tasks": {
+          "$ref": "#/$defs/count"
+        },
+        "lanes": {
+          "$ref": "#/$defs/count"
+        }
+      },
+      "required": [
+        "v",
+        "t",
+        "ev",
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "title": "gapfinder",
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "t": {
+          "$ref": "#/$defs/seconds"
+        },
+        "task": {
+          "$ref": "#/$defs/task"
+        },
+        "ev": {
+          "const": "gapfinder"
+        },
+        "findings": {
+          "$ref": "#/$defs/count"
+        }
+      },
+      "required": [
+        "v",
+        "t",
+        "ev"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "title": "question",
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "t": {
+          "$ref": "#/$defs/seconds"
+        },
+        "task": {
+          "$ref": "#/$defs/task"
+        },
+        "ev": {
+          "const": "question"
+        },
+        "phase": {
+          "$ref": "#/$defs/short"
+        },
+        "recommended": {
+          "$ref": "#/$defs/short"
+        },
+        "answer": {
+          "$ref": "#/$defs/short"
+        },
+        "matched": {
+          "type": "boolean"
+        },
+        "wait": {
+          "$ref": "#/$defs/seconds"
+        }
+      },
+      "required": [
+        "v",
+        "t",
+        "ev"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "title": "playback",
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "t": {
+          "$ref": "#/$defs/seconds"
+        },
+        "task": {
+          "$ref": "#/$defs/task"
+        },
+        "ev": {
+          "const": "playback"
+        },
+        "assumptions": {
+          "$ref": "#/$defs/count"
+        },
+        "corrected": {
+          "$ref": "#/$defs/count"
+        }
+      },
+      "required": [
+        "v",
+        "t",
+        "ev"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "title": "gate",
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "t": {
+          "$ref": "#/$defs/seconds"
+        },
+        "task": {
+          "$ref": "#/$defs/task"
+        },
+        "ev": {
+          "const": "gate"
+        },
+        "which": {
+          "$ref": "#/$defs/short"
+        },
+        "wait": {
+          "$ref": "#/$defs/seconds"
+        },
+        "outcome": {
+          "$ref": "#/$defs/short"
+        }
+      },
+      "required": [
+        "v",
+        "t",
+        "ev",
+        "which"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "title": "dispatch",
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "t": {
+          "$ref": "#/$defs/seconds"
+        },
+        "task": {
+          "$ref": "#/$defs/task"
+        },
+        "ev": {
+          "const": "dispatch"
+        },
+        "role": {
+          "$ref": "#/$defs/short"
+        },
+        "tier": {
+          "$ref": "#/$defs/short"
+        },
+        "model": {
+          "$ref": "#/$defs/short"
+        },
+        "effort": {
+          "$ref": "#/$defs/short"
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "resumed": {
+          "type": "boolean"
+        },
+        "session": {
+          "$ref": "#/$defs/short"
+        },
+        "duration": {
+          "$ref": "#/$defs/seconds"
+        },
+        "tokens_in": {
+          "$ref": "#/$defs/count"
+        },
+        "tokens_out": {
+          "$ref": "#/$defs/count"
+        },
+        "outcome": {
+          "$ref": "#/$defs/short"
+        }
+      },
+      "required": [
+        "v",
+        "t",
+        "ev",
+        "role"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "title": "acceptance",
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "t": {
+          "$ref": "#/$defs/seconds"
+        },
+        "task": {
+          "$ref": "#/$defs/task"
+        },
+        "ev": {
+          "const": "acceptance"
+        },
+        "exit": {
+          "type": "integer"
+        },
+        "duration": {
+          "$ref": "#/$defs/seconds"
+        },
+        "env_failure": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "v",
+        "t",
+        "ev",
+        "exit"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "title": "tamper",
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "t": {
+          "$ref": "#/$defs/seconds"
+        },
+        "task": {
+          "$ref": "#/$defs/task"
+        },
+        "ev": {
+          "const": "tamper"
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/path"
+          }
+        },
+        "kind": {
+          "$ref": "#/$defs/short"
+        }
+      },
+      "required": [
+        "v",
+        "t",
+        "ev"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "title": "verdict",
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "t": {
+          "$ref": "#/$defs/seconds"
+        },
+        "task": {
+          "$ref": "#/$defs/task"
+        },
+        "ev": {
+          "const": "verdict"
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/short"
+              },
+              "location": {
+                "$ref": "#/$defs/path"
+              },
+              "evidence_ok": {
+                "type": "boolean"
+              },
+              "where": {
+                "$ref": "#/$defs/short"
+              },
+              "effect": {
+                "$ref": "#/$defs/short"
+              },
+              "severity": {
+                "$ref": "#/$defs/short"
+              },
+              "outcome": {
+                "$ref": "#/$defs/short"
+              },
+              "summary": {
+                "$ref": "#/$defs/summary"
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "v",
+        "t",
+        "ev",
+        "findings"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "title": "ruling",
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "t": {
+          "$ref": "#/$defs/seconds"
+        },
+        "task": {
+          "$ref": "#/$defs/task"
+        },
+        "ev": {
+          "const": "ruling"
+        },
+        "ruling": {
+          "$ref": "#/$defs/short"
+        },
+        "summary": {
+          "$ref": "#/$defs/summary"
+        }
+      },
+      "required": [
+        "v",
+        "t",
+        "ev"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "title": "stop",
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "t": {
+          "$ref": "#/$defs/seconds"
+        },
+        "task": {
+          "$ref": "#/$defs/task"
+        },
+        "ev": {
+          "const": "stop"
+        },
+        "condition": {
+          "$ref": "#/$defs/short"
+        },
+        "recommended": {
+          "$ref": "#/$defs/short"
+        },
+        "answer": {
+          "$ref": "#/$defs/short"
+        },
+        "matched": {
+          "type": "boolean"
+        },
+        "wait": {
+          "$ref": "#/$defs/seconds"
+        }
+      },
+      "required": [
+        "v",
+        "t",
+        "ev",
+        "condition"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "title": "alert",
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "t": {
+          "$ref": "#/$defs/seconds"
+        },
+        "task": {
+          "$ref": "#/$defs/task"
+        },
+        "ev": {
+          "const": "alert"
+        },
+        "kind": {
+          "$ref": "#/$defs/short"
+        },
+        "summary": {
+          "$ref": "#/$defs/summary"
+        }
+      },
+      "required": [
+        "v",
+        "t",
+        "ev"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "title": "plan.amend",
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "t": {
+          "$ref": "#/$defs/seconds"
+        },
+        "task": {
+          "$ref": "#/$defs/task"
+        },
+        "ev": {
+          "const": "plan.amend"
+        },
+        "path": {
+          "$ref": "#/$defs/path"
+        },
+        "blob": {
+          "$ref": "#/$defs/blob"
+        },
+        "summary": {
+          "$ref": "#/$defs/summary"
+        }
+      },
+      "required": [
+        "v",
+        "t",
+        "ev"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "title": "spec.change",
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "t": {
+          "$ref": "#/$defs/seconds"
+        },
+        "task": {
+          "$ref": "#/$defs/task"
+        },
+        "ev": {
+          "const": "spec.change"
+        },
+        "path": {
+          "$ref": "#/$defs/path"
+        },
+        "blob": {
+          "$ref": "#/$defs/blob"
+        },
+        "summary": {
+          "$ref": "#/$defs/summary"
+        }
+      },
+      "required": [
+        "v",
+        "t",
+        "ev"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "title": "commit",
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "t": {
+          "$ref": "#/$defs/seconds"
+        },
+        "task": {
+          "$ref": "#/$defs/task"
+        },
+        "ev": {
+          "const": "commit"
+        },
+        "sha": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{7,40}$"
+        }
+      },
+      "required": [
+        "v",
+        "t",
+        "ev",
+        "sha"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "title": "land",
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "t": {
+          "$ref": "#/$defs/seconds"
+        },
+        "task": {
+          "$ref": "#/$defs/task"
+        },
+        "ev": {
+          "const": "land"
+        },
+        "lane": {
+          "$ref": "#/$defs/short"
+        },
+        "patch_id_match": {
+          "type": "boolean"
+        },
+        "re_review": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "v",
+        "t",
+        "ev"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "title": "defer",
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "t": {
+          "$ref": "#/$defs/seconds"
+        },
+        "task": {
+          "$ref": "#/$defs/task"
+        },
+        "ev": {
+          "const": "defer"
+        },
+        "kind": {
+          "enum": [
+            "issue",
+            "staged"
+          ]
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "summary": {
+          "$ref": "#/$defs/summary"
+        }
+      },
+      "required": [
+        "v",
+        "t",
+        "ev",
+        "kind"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "title": "blocker",
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "t": {
+          "$ref": "#/$defs/seconds"
+        },
+        "task": {
+          "$ref": "#/$defs/task"
+        },
+        "ev": {
+          "const": "blocker"
+        },
+        "summary": {
+          "$ref": "#/$defs/summary"
+        }
+      },
+      "required": [
+        "v",
+        "t",
+        "ev",
+        "summary"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "title": "escalate",
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "t": {
+          "$ref": "#/$defs/seconds"
+        },
+        "task": {
+          "$ref": "#/$defs/task"
+        },
+        "ev": {
+          "const": "escalate"
+        },
+        "from": {
+          "$ref": "#/$defs/short"
+        },
+        "to": {
+          "$ref": "#/$defs/short"
+        },
+        "reason": {
+          "$ref": "#/$defs/short"
+        }
+      },
+      "required": [
+        "v",
+        "t",
+        "ev"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "title": "redirect",
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "t": {
+          "$ref": "#/$defs/seconds"
+        },
+        "task": {
+          "$ref": "#/$defs/task"
+        },
+        "ev": {
+          "const": "redirect"
+        },
+        "classification": {
+          "$ref": "#/$defs/short"
+        }
+      },
+      "required": [
+        "v",
+        "t",
+        "ev",
+        "classification"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "title": "resume",
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "t": {
+          "$ref": "#/$defs/seconds"
+        },
+        "task": {
+          "$ref": "#/$defs/task"
+        },
+        "ev": {
+          "const": "resume"
+        },
+        "mode": {
+          "enum": [
+            "warm",
+            "cold"
+          ]
+        },
+        "from": {
+          "$ref": "#/$defs/short"
+        }
+      },
+      "required": [
+        "v",
+        "t",
+        "ev",
+        "mode"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "title": "run.end",
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "t": {
+          "$ref": "#/$defs/seconds"
+        },
+        "task": {
+          "$ref": "#/$defs/task"
+        },
+        "ev": {
+          "const": "run.end"
+        },
+        "outcome": {
+          "$ref": "#/$defs/short"
+        },
+        "pr": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "merge_base": {
+          "$ref": "#/$defs/short"
+        },
+        "wall": {
+          "$ref": "#/$defs/seconds"
+        },
+        "machine": {
+          "$ref": "#/$defs/seconds"
+        },
+        "tokens": {
+          "$ref": "#/$defs/count"
+        },
+        "stops": {
+          "$ref": "#/$defs/count"
+        },
+        "rulings": {
+          "$ref": "#/$defs/count"
+        },
+        "deferrals": {
+          "$ref": "#/$defs/count"
+        },
+        "speedup": {
+          "$ref": "#/$defs/seconds"
+        }
+      },
+      "required": [
+        "v",
+        "t",
+        "ev",
+        "outcome"
+      ],
+      "additionalProperties": false
+    }
+  ]
+}

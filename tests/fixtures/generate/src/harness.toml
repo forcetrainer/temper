@@ -1,0 +1,26 @@
+[plugin]
+name = "demo"
+version = "1.2.3"
+description = "Demo plugin."
+
+[vars]
+shared = "both"
+
+[claude-code.vars]
+ask_tool = "AskUserQuestion"
+invoke_prefix = "/demo:"
+
+[claude-code.skills]
+setup = "setup"
+
+[claude-code.tools]
+read = "Read"
+shell = "Bash"
+
+[codex.vars]
+ask_tool = "ask the user in chat"
+invoke_prefix = "$"
+
+[codex.skills]
+setup = "demo-setup"
+
