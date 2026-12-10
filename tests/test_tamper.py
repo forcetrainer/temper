@@ -378,5 +378,13 @@ class TamperFollowOnTests(TamperFixRoundTests):
         self.assertEqual(kinds(self.scan()), ["skipped-test"])
 
 
+    def test_f_added_package_json_deselecting_script(self):
+        write(self.repo, "a/package.json", '{"scripts": {"test": "jest --testPathIgnorePatterns=x"}}\n')
+        write(self.repo, "b/package.json", '{"scripts": {"test": "pytest -k foo"}}\n')
+        write(self.repo, "c/package.json", '{"scripts": {"test": "jest"}}\n')
+        commit(self.repo)
+        self.assertEqual(sorted(f["path"] for f in self.scan()["flags"]), ["a/package.json", "b/package.json"])
+
+
 if __name__ == "__main__":
     unittest.main()

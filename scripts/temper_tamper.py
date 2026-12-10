@@ -346,7 +346,7 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), allow=()):
         elif CONFIG_RE.search(path):
             if status == "D":
                 add("skipped-test", path, "test runner config deleted")
-            elif not (status == "A" and os.path.basename(path) == "package.json"):
+            else:
                 for removed, added, _ in f["hunks"]:
                     if status == "A":  # nothing to compare with: only deselection counts
                         kinds_ = [k for k in config_flags([], added, path)]
