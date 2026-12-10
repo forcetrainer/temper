@@ -128,11 +128,7 @@ The PR body contains, in order:
 
 ## Verify at build time
 
-- Codex plugin skill namespacing and collisions.
-- Exact current syntax for Codex rules files and permissions profiles, and for Claude Code `excludedCommands` and `allowedDomains`.
-- Claude Code `git worktree` under the sandbox; worktree `baseRef`.
-- Forge's spec lint tolerates the ownership headers and the index added at adoption.
-- The `temper` name is free on GitHub and in the plugin marketplaces.
+Done in task 2; the verified facts, with sources and dates, are in [harness#HA6](../temper/specs/harness.md). Items still marked "Unverified" there remain open.
 
 ## Supersedes in the audit
 
