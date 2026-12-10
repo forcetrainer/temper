@@ -1,0 +1,74 @@
+# review
+
+**Owns:** reviewer contracts, evidence gate, disposition, caps, spec review, plan review, final review, security pass, second-family reviewer, tamper scan. **Paths:** `scripts/temper_dispose.py`, `scripts/temper_tamper.py`, `src/agents/**`, `schemas/verdict.json`.
+**Links:** [build](build.md) (task loop BU3, limits BU4), [flow](flow.md) (rulings, alerts, issues), [docs-model](docs-model.md) (security file, approval classes), [records](records.md), [index](index.md) (X1–X5).
+
+## RV1. Independence
+
+No agent reviews work it wrote. Every reviewer is a fresh agent at the reviewed work's tier (final review: the plan's highest tier). A reviewer may be resumed for verification laps of the same review.
+
+## RV2. Task reviewer
+
+1. Input: the task diff against its start commit, including new and untracked files; the task's spec sections; the acceptance results.
+2. Checks: the change does what the task's spec sections promise; real bugs; each new test fails without the change (by reverting or mutating the change in a scratch copy, never in the lane).
+3. Output: a verdict in the schema `schemas/verdict.json`. Every finding is reported, none filtered. Each finding has: location, evidence (glossary), effect (`behaviour`, `test-quality`, `style`, `rule`), severity (high, medium, low), a summary of at most 100 characters, and three flags: `security` (a security problem), `human_action` (needs an action only a human can take), `breaks_relied_behaviour` (the fix would change behaviour users rely on). The schema `schemas/verdict.json` is owned here.
+4. The reviewer writes nothing to the repo.
+5. An invalid verdict gets one retry, by resuming the reviewer with the validation error.
+
+## RV3. Evidence gate
+
+`temper_dispose.py` checks each finding's evidence: the file exists, the line is in range, and the quoted snippet matches the file on disk. A finding that fails is advisory and marked "unverified evidence".
+
+## RV4. Disposition
+
+`temper_dispose.py` decides; the reviewer's labels don't. Rows apply in this order, first match wins: evidence gate; `human_action` (alert, and the finding is also dispositioned by the rows below); `security` (fix, or a real fork when `breaks_relied_behaviour`); then effect × location. The script owns finding identity across rounds (location plus summary hash) and refuses to mark a finding resolved without a new review that no longer reports it.
+
+| Finding | Location | Outcome |
+|---|---|---|
+| Fails the evidence gate | any | advisory |
+| Effect `test-quality`, `style` or `rule` | any | advisory |
+| Effect `behaviour` | a file created or changed on this branch | **fix** (never deferred) |
+| `security` | any | fix; outside the plan → listed under "Security fixes outside the plan" |
+| `security` and `breaks_relied_behaviour` | any | real fork → stop |
+| Effect `behaviour` | older code, inside the plan's area | fix, as a ruling |
+| Effect `behaviour` | older code, outside the plan's area | defer: issue filed ([flow](flow.md) FL12) |
+| `human_action` | any | alert ([flow](flow.md) FL8), then the rows above |
+
+Deferrals per run are recorded. A deferral of a finding located on the branch is a script error, not an outcome.
+
+## RV5. Spec review (gear 2 amendments and gear 3 specs)
+
+1. One cold discovery pass. It walks each requirement through: what if it fails, hangs, half-completes, meets existing state, is changed later, or is reached another way.
+2. Each finding becomes: **fix now** (spec edited), **test case** (sent downstream into the plan's Tests, or for gear 2 the generated brief's Tests), or **user's call** (waits for the gate; no stop).
+3. Fixes get a **resumed** verification lap that checks only the fixes; at most 2 laps.
+4. If no reviewer can start: stop (FL7.3).
+
+## RV6. Plan review
+
+One contradiction-only pass by a cold reviewer: does the plan contradict the spec, or itself? A contradiction fixes the plan. If the spec is wrong, it is amended, shown in Spec changes, and the fix is verified by resuming the reviewer. No stop unless the fix is a real fork.
+
+## RV7. Final review
+
+Runs after the last task lands. In parallel, all read-only:
+1. **Main reviewer** at the plan's highest tier: the whole change against its specs, focused on the seams between tasks, seeded with every finding from the task reviews. Its prompt includes the security line (RV9.1).
+2. **Security pass** (RV9.2), when triggered.
+3. **Second-family reviewer** (RV10), when configured and responding.
+4. **Dependency audit** (the ecosystem's own tool) when package files changed.
+5. **Tamper scan** over the whole change (RV8), including edits to spec text or acceptance criteria since approval.
+6. **The full test suite,** plus the project's CI commands if `setup` found them.
+
+Findings go through RV3–RV4 and the same fix loop, at most 2 rounds: fixes go to a fresh worker at the plan's highest tier (a task's worker is resumed only when the fixes fall within that task and its session still exists); the final reviewers are resumed to verify. Real defects still open become PR blockers. Things that couldn't be verified go on the PR's unverified list. Then doc-sync ([docs-model](docs-model.md) DM6).
+
+## RV8. Tamper scan
+
+`temper_tamper.py` flags, in a diff: deleted, skipped or disabled tests; edits to existing tests outside the task's spec sections; loosened assertions or thresholds; edits to acceptance commands; special-casing of test inputs in implementation code (best effort). Edits that match a recorded `plan.amend` or `spec.change` event are not flags; they are listed in Spec changes. Other flags in the task loop are findings with effect `behaviour`; flags at final review lead the PR.
+
+## RV9. Security
+
+1. **Always:** this line in the final reviewer's prompt: *"Before this change merges, review our code for ways it could be abused or fail unsafely: who could do something they shouldn't, what could leak, and what happens when it errors, races or is overloaded. For each issue, say why it matters and how to fix it."*
+2. **Triggered pass:** a separate fresh agent with the same line, plus the security file's precedents and: "compare against this codebase's existing security patterns; report only issues introduced by this change." Triggered when the change touches a sensitive path ([docs-model](docs-model.md) DM8).
+3. No checklist skill, no build-time security reminders, no integration with `/security-review`.
+
+## RV10. Second-family reviewer
+
+Optional. Configured as a command that takes the diff and specs and returns a verdict in the schema. Probed at preflight. Off unless configured and responding; its absence is recorded as "not run", never as a pass.
