@@ -1,0 +1,35 @@
+# Private: the controls audit is built from run records that include confidential work repos
+docs/audit/
+
+# Local harness state
+.claude/
+
+# temper run records (local only)
+.temper/
+
+# --- new-project defaults ---
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+.env
+.env.*
+!.env.example
+*.pem
+node_modules/
+.venv/
+venv/
+__pycache__/
+*.pyc
+.next/
+out/
+dist/
+build/
+.vercel/
+.turbo/
+coverage/
+*.tsbuildinfo
+*.log
+npm-debug.log*
+.claude/settings.local.json
