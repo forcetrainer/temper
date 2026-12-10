@@ -10,10 +10,12 @@ description = "A lighter agent workflow for Claude Code and Codex: from request 
 [claude-code.vars]
 invoke_prefix = "/temper:"
 setup_cmd = 'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_setup.py"'
+export_cmd = 'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_record.py" export'
 path_intro = ""
 
 [claude-code.skills]
 setup = "setup"
+export = "export"
 # Skills whose names differ per harness go here (dir = name), e.g.
 # setup = "setup" (Claude Code), setup = "temper-setup" (Codex). Each key must
 # be an existing src/skills/<dir>.
@@ -25,10 +27,12 @@ setup = "setup"
 [codex.vars]
 invoke_prefix = "$"
 setup_cmd = 'python3 "$SKILL_DIR/../../scripts/temper_setup.py"'
+export_cmd = 'python3 "$SKILL_DIR/../../scripts/temper_record.py" export'
 path_intro = "Let SKILL_DIR be the folder containing this SKILL.md."
 
 [codex.skills]
 setup = "temper-setup"
+export = "temper-export"
 
 [codex.tools]
 

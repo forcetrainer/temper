@@ -16,6 +16,7 @@ claude-code/scripts/temper_record.py
 claude-code/scripts/temper_run.py
 claude-code/scripts/temper_setup.py
 claude-code/scripts/temper_tamper.py
+claude-code/skills/export/SKILL.md
 claude-code/skills/setup/SKILL.md
 codex/.codex-plugin/plugin.json
 codex/models.toml
@@ -35,4 +36,5 @@ codex/scripts/temper_record.py
 codex/scripts/temper_run.py
 codex/scripts/temper_setup.py
 codex/scripts/temper_tamper.py
+codex/skills/temper-export/SKILL.md
 codex/skills/temper-setup/SKILL.md
