@@ -6,7 +6,7 @@
 ## HA1. Packaging
 
 1. One source tree (`src/`) holds skills, agent definitions and prompts (each owned by the spec for its behaviour, see the [index](index.md)), with per-harness variables (tool names, invocation syntax). `build/generate.py` generates the Claude Code plugin (`dist/claude-code/`) and the Codex plugin (`dist/codex/`) from it; `dist/` is a scheduling hotspot. A check fails if a generated tree is edited by hand or is stale.
-2. Shared scripts (`scripts/`) are identical for both harnesses.
+2. Shared scripts (`scripts/`) are identical for both harnesses. Both plugins ship temper's `scripts/*.py`, `schemas/*.json` and `models.toml`; skills reach them through per-harness command paths (Claude Code `${CLAUDE_PLUGIN_ROOT}/scripts`; Codex `"$SKILL_DIR/../../scripts"`). Codex agents install as `temper-<name>`.
 3. Both harnesses are first-class: every flow step works on each, or the difference is listed in HA6.
 4. **Codex agents and rules are not plugin components** (HA6): `build/generate.py` emits them as TOML agent files and `.rules` files under `dist/codex/`, and `setup` installs them into the project's `.codex/agents/` and rules location, after showing the user what it will add.
 
@@ -38,9 +38,9 @@ Probes, each a few seconds, none touching real branches:
 - network to the remote: `git ls-remote origin`;
 - push: `git push --dry-run` of the run branch;
 - the `.temper/` ignore rule exists;
-- `gh`: `gh auth status` and `gh api user`;
+- `gh`: `gh api user`, not `gh auth status`, which fails when any secondary account's token is stale even though the active account works;
 - clean working tree;
-- second-family reviewer, if configured.
+- second-family reviewer, if configured: its binary is found, and its health command, if one is configured, succeeds. With no health command it is reported as "found, not checked", never as "responding".
 
 On a failure, first try to resolve it: request elevation **for that specific command** through the harness's own approval mechanism, never by bypassing it. Then:
 

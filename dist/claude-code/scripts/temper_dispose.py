@@ -175,10 +175,15 @@ def finding_id(location, summary):
 # --------------------------------------------------------------------------
 
 
+# User git config must not change what git reports here (color, prefixes, relative paths).
+GIT_SAFE_CONFIG = ("-c", "color.ui=never", "-c", "diff.noprefix=false", "-c", "diff.relative=false",
+                   "-c", "core.quotepath=off")
+
+
 def _git(repo, *args):
     try:
         proc = subprocess.run(
-            ["git", *args], cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            ["git", *GIT_SAFE_CONFIG, *args], cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE
         )
     except OSError as exc:
         raise DisposeError("cannot run git (%s); install git and make sure it is on PATH" % exc)
@@ -216,7 +221,7 @@ class RepoView:
                 "--base %s is not an ancestor of HEAD in %s; pass the branch's merge base "
                 "(git -C %s merge-base <default-branch> HEAD)" % (base, self.top, self.top)
             )
-        self.diff = _names(_git(self.top, "diff", "--name-only", "--no-renames", "-z", base, "--"))
+        self.diff = _names(_git(self.top, "diff", "--no-color", "--no-ext-diff", "--no-relative", "--name-only", "--no-renames", "-z", base, "--"))
         self.untracked = _names(_git(self.top, "ls-files", "--others", "--exclude-standard", "-z"))
         self.at_base = _names(_git(self.top, "ls-tree", "-r", "--name-only", "-z", base))
         self.tracked = _names(_git(self.top, "ls-files", "-z"))

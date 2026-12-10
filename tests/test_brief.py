@@ -668,5 +668,68 @@ class GearOneBriefTests(unittest.TestCase):
             self.assertIn("--gear 1", proc.stderr)
 
 
+class TextFileOptionTests(unittest.TestCase):
+    """Untrusted text reaches a brief through a file, never a quoted shell argument."""
+
+    def _cli(self, repo, *args):
+        return subprocess.run([sys.executable, os.path.join(REPO, "scripts", "temper_brief.py"), "adhoc",
+                               "--repo", repo, *args],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+
+    def test_goal_request_and_tests_files_are_quoted_as_data(self):
+        with Fixture() as f:
+            hostile = "Fix it\"; rm -rf ~; echo \"$(whoami)` and 'more'"
+            paths = {}
+            for name, text in (("goal", "fix the typo"), ("request", hostile), ("tests", "- one.txt:1 " + hostile)):
+                paths[name] = os.path.join(f.repo, ".temper", "%s.txt" % name)
+                write(paths[name], text)
+            out = os.path.join(f.repo, ".temper", "brief.md")
+            proc = self._cli(f.repo, "--gear", "1", "--goal-file", paths["goal"], "--request-file",
+                             paths["request"], "--tests-file", paths["tests"], "--out", out)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            with open(out, encoding="utf-8") as fh:
+                text = fh.read()
+            self.assertIn('<temper-data source="plan: goal">\nfix the typo', text)
+            self.assertIn('<temper-data source="request">\n' + hostile, text)
+            self.assertIn('<temper-data source="plan: tests">\n- one.txt:1 ' + hostile, text)
+
+    def test_inline_and_file_together_or_a_missing_file_name_the_fix(self):
+        with Fixture() as f:
+            goal = os.path.join(f.repo, ".temper", "goal.txt")
+            write(goal, "g")
+            proc = self._cli(f.repo, "--goal", "g", "--goal-file", goal, "--spec", "alpha#AL2")
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("--goal or --goal-file, not both", proc.stderr)
+            proc = self._cli(f.repo, "--gear", "1", "--goal", "g", "--request-file", goal + ".missing")
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("cannot read --request-file", proc.stderr)
+            proc = self._cli(f.repo, "--spec", "alpha#AL2")
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("--goal-file", proc.stderr)
+
+
+
+class PinnedPlanBriefTests(unittest.TestCase):
+    def test_task_brief_with_run_reads_the_pinned_plan(self):
+        with Fixture() as f:
+            g(f.repo, "switch", "-q", "-c", "run-branch")
+            run = temper_record.new_run("pin", cwd=f.repo)
+            tr.init_run(f.repo, run, "docs/temper/plans/plan.md", lanes=1)
+            plan = os.path.join(f.repo, "docs/temper/plans/plan.md")
+            with open(plan, encoding="utf-8") as fh:
+                text = fh.read()
+            write(plan, text.replace("**Goal:**", "**Goal:** UNSEEN-EDIT", 1))
+            script = os.path.join(REPO, "scripts", "temper_brief.py")
+            cli = [sys.executable, script, "task", plan, "1", "--run", run, "--repo", f.repo]
+            proc = subprocess.run(cli, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertNotIn("UNSEEN-EDIT", proc.stdout)
+            with open(os.path.join(temper_record.run_dir(run, f.repo), "plan.md"), "a", encoding="utf-8") as fh:
+                fh.write("\n")
+            proc = subprocess.run(cli, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("amend-plan", proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

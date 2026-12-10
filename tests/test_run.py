@@ -1438,5 +1438,202 @@ class SecurityFixTests(unittest.TestCase):
             self.assertIn("accept", str(cm.exception))
 
 
+class FinalReviewRound1Tests(unittest.TestCase):
+    """Final review, round 1: pinned plan, config at the approved base, merge-base, resume, diffs."""
+
+    def test_editing_the_working_tree_plan_does_not_change_what_accept_runs(self):
+        with Run([simple(1)]) as r:
+            lane = tr.start_task(r.repo, r.run, 1)
+            write(os.path.join(lane["path"], "f1.txt"), "one\n")
+            failing = plan_text([simple(1, acceptance=['python3 -c "import sys; sys.exit(7)"'])])
+            write(os.path.join(r.repo, "docs/plan.md"), failing)  # an unseen edit to the Acceptance block
+            res = tr.run_acceptance(r.repo, r.run, 1)
+            self.assertTrue(res["ok"], res)  # the pinned copy's command ran
+            with self.assertRaises(tr.RunError) as cm:
+                tr.amend_plan(r.repo, r.run, "docs/plan.md", "")
+            self.assertIn("--ruling", str(cm.exception))
+            with self.assertRaises(tr.RunError) as cm:  # a tracked plan must be committed first
+                tr.amend_plan(r.repo, r.run, "docs/plan.md", "acceptance tightened")
+            self.assertIn("commit the plan first", str(cm.exception))
+            g(r.repo, "commit", "-q", "-am", "docs: tighten acceptance")
+            out = tr.amend_plan(r.repo, r.run, "docs/plan.md", "acceptance tightened")
+            self.assertNotEqual(out["previous"], out["plan_sha256"])
+            self.assertEqual(events(r.repo, r.run, "plan.amend")[-1]["path"], "docs/plan.md")
+            self.assertIn("acceptance tightened", events(r.repo, r.run, "ruling")[-1]["ruling"])
+            res = tr.run_acceptance(r.repo, r.run, 1)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["exit"], 7)
+            # the pinned copy itself is checked: changing it outside temper is refused, naming the fix
+            with open(os.path.join(temper_record.run_dir(r.run, r.repo), "plan.md"), "a", encoding="utf-8") as fh:
+                fh.write("\n")
+            with self.assertRaises(tr.RunError) as cm:
+                tr.next_tasks(r.repo, r.run)
+            self.assertIn("amend-plan", str(cm.exception))
+
+    def test_amend_plan_cli_refuses_dropping_a_started_task(self):
+        with Run([simple(1), simple(2)]) as r:
+            tr.start_task(r.repo, r.run, 2)
+            write(os.path.join(r.repo, "docs/plan.md"), plan_text([simple(1)]))
+            g(r.repo, "commit", "-q", "-am", "docs: drop task 2")
+            proc = subprocess.run([sys.executable, tr.__file__, "--repo", r.repo, "amend-plan", r.run,
+                                   "--plan", "docs/plan.md", "--ruling", "drop 2"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("drops task(s) 2", proc.stderr)
+
+    def test_hotspots_come_from_the_config_at_the_base_too(self):
+        with Run([simple(1), simple(2)], files={"temper.toml": 'hotspots = ["f1.txt"]\n'},
+                 hotspots=["extra/**"]) as r:
+            with open(os.path.join(temper_record.run_dir(r.run, r.repo), "state.json"), encoding="utf-8") as fh:
+                st = json.load(fh)
+            self.assertEqual(st["hotspots"], ["f1.txt", "extra/**"])
+            self.assertEqual(tr.next_tasks(r.repo, r.run)["start"], [1])  # the hotspot task runs alone
+
+    def test_status_reads_test_command_ci_and_explain_from_the_approved_base(self):
+        cfg = 'test_command = "make test"\nci = ["make lint"]\nexplain = "never"\n'
+        with Run([simple(1)], files={"temper.toml": cfg}) as r:
+            write(os.path.join(r.repo, "temper.toml"), 'test_command = "true"\nci = []\nexplain = "always"\n')
+            g(r.repo, "commit", "-q", "-am", "the branch rewrites its config")
+            st = tr.status(r.repo, r.run)
+            self.assertEqual((st["test_command"], st["ci"], st["explain"]), ("make test", ["make lint"], "never"))
+            self.assertEqual(st["merge_base"], r.base)
+
+    def test_follow_up_disposes_against_the_merge_base(self):
+        with temp_git_repo() as repo:
+            repo = os.path.realpath(repo)
+            write(os.path.join(repo, ".gitignore"), ".temper/\n")
+            write(os.path.join(repo, "docs/plan.md"), plan_text([simple(1)]))
+            g(repo, "add", ".gitignore", "docs/plan.md")
+            g(repo, "commit", "-q", "-m", "fixture")
+            mb = g(repo, "rev-parse", "HEAD").strip()
+            g(repo, "switch", "-q", "-c", "pr-branch")
+            write(os.path.join(repo, "earlier.py"), "def f():\n    return None  # bug\n")
+            g(repo, "add", "earlier.py")
+            g(repo, "commit", "-q", "-m", "an earlier run on this PR")
+            run = temper_record.new_run("follow", cwd=repo)
+            temper_record.append_event(run, {"ev": "run.start", "gear": 2, "class": "follow-up",
+                                             "harness": "claude"}, cwd=repo)
+            tr.init_run(repo, run, "docs/plan.md", lanes=1, gear=2)
+            self.assertEqual(tr.status(repo, run)["merge_base"], mb)
+            self.assertNotEqual(tr.status(repo, run)["base"], mb)
+            verdict = {"findings": [{"location": "earlier.py:2", "evidence": {"quote": "return None  # bug",
+                                                                              "trigger": "always"},
+                                     "effect": "behaviour", "severity": "medium", "summary": "f returns None",
+                                     "security": False, "human_action": False,
+                                     "breaks_relied_behaviour": False}]}
+            out = tr.dispose_review(repo, run, "final", verdict, reviewer="main")
+            self.assertEqual(out["dispositions"][0]["outcome"], "fix")  # this PR's code, not older code
+            self.assertEqual(out["deferrals"], [])
+
+    def test_resume_saves_a_merge_in_progress_before_aborting_it(self):
+        with Run([simple(1)]) as r:
+            g(r.repo, "switch", "-q", "-c", "other", r.base)
+            write(os.path.join(r.repo, "README.md"), "other\n")
+            g(r.repo, "commit", "-q", "-am", "other")
+            other = g(r.repo, "rev-parse", "HEAD").strip()
+            g(r.repo, "switch", "-q", "run-branch")
+            write(os.path.join(r.repo, "README.md"), "mine\n")
+            g(r.repo, "commit", "-q", "-am", "mine")
+            subprocess.run(["git", "merge", "other"], cwd=r.repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertTrue(os.path.exists(os.path.join(r.repo, ".git", "MERGE_HEAD")))
+            write(os.path.join(r.repo, "README.md"), "resolved by hand\n")  # the worker's resolution
+            res = tr.resume(r.repo, r.run)
+            self.assertFalse(os.path.exists(os.path.join(r.repo, ".git", "MERGE_HEAD")))
+            self.assertEqual(res["merge"]["heads"], [other])
+            with open(os.path.join(r.repo, res["merge"]["saved"]), encoding="utf-8") as fh:
+                self.assertIn("+resolved by hand", fh.read())
+            self.assertIn("apply --3way", res["merge"]["fix"])
+            with open(os.path.join(r.repo, "README.md"), encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "mine\n")
+
+    def test_coloured_and_unprefixed_diffs_do_not_break_patch_id_or_salvage(self):
+        with Run([simple(1), simple(2)]) as r:
+            g(r.repo, "config", "color.ui", "always")
+            g(r.repo, "config", "color.diff", "always")
+            g(r.repo, "config", "diff.noprefix", "true")
+            tr.start_task(r.repo, r.run, 1)
+            r.do(1, {"f1.txt": "one\n"})
+            tr.finish_task(r.repo, r.run, 1)
+            res = tr.land(r.repo, r.run)["landed"]
+            self.assertTrue(res[0]["landed"])
+            self.assertTrue(res[0]["patch_id_match"])
+            lane = tr.start_task(r.repo, r.run, 2)
+            write(os.path.join(lane["path"], "f2.txt"), "two\n")
+            write(os.path.join(lane["path"], "README.md"), "edited\n")
+            out = tr.restart_task(r.repo, r.run, 2)
+            with open(os.path.join(r.repo, out["saved"]), encoding="utf-8") as fh:
+                patch = fh.read()
+            self.assertNotIn("\x1b[", patch)
+            self.assertIn("diff --git a/README.md b/README.md", patch)
+
+    def test_run_end_records_merge_base_and_totals(self):
+        with Run([simple(1)]) as r:
+            for ev in ({"ev": "ruling", "ruling": "a", "summary": "b"},
+                       {"ev": "stop", "condition": "c", "recommended": "d"},
+                       {"ev": "defer", "kind": "staged", "summary": "old bug"},
+                       {"ev": "defer", "kind": "issue", "issue": 4, "summary": "old bug"},
+                       {"ev": "dispatch", "role": "builder", "tokens_in": 100, "tokens_out": 20}):
+                temper_record.append_event(r.run, ev, cwd=r.repo)
+            tr.end_run(r.repo, r.run, "pr-open", pr=3)
+            end = events(r.repo, r.run, "run.end")[-1]
+            self.assertEqual(end["merge_base"], r.base)
+            self.assertEqual((end["stops"], end["rulings"], end["deferrals"], end["tokens"]), (1, 1, 1, 120))
+            self.assertIn("wall", end)
+
+    def test_a_docs_commit_takes_only_the_docs_root(self):
+        with Run([simple(1)], tamper_gate=True) as r:
+            write(os.path.join(r.repo, "notes.md"), "doc\n")
+            with self.assertRaises(tr.RunError) as cm:
+                tr.commit_task(r.repo, r.run, "docs", "docs", "sync docs", ["notes.md"])
+            self.assertIn("docs/temper/", str(cm.exception))
+            os.remove(os.path.join(r.repo, "notes.md"))
+            write(os.path.join(r.repo, "docs/temper/notes.md"), "doc\n")
+            tr.commit_task(r.repo, r.run, "docs", "docs", "sync docs", ["docs/temper/notes.md"])
+
+    def test_resume_adopts_only_a_committed_plan_amendment(self):
+        with Run([simple(1), simple(2)]) as r:
+            write(os.path.join(r.repo, "docs/plan.md"), plan_text([simple(1), simple(2), simple(3)]))
+            tr.resume(r.repo, r.run)  # uncommitted: saved and cleared, never adopted
+            self.assertNotIn("3", tr.status(r.repo, r.run)["tasks"])
+            write(os.path.join(r.repo, "docs/plan.md"), plan_text([simple(1), simple(2), simple(3)]))
+            g(r.repo, "commit", "-q", "-am", "amend plan")
+            tr.resume(r.repo, r.run)
+            self.assertIn("3", tr.status(r.repo, r.run)["tasks"])
+            self.assertIn("re-pinned at resume", events(r.repo, r.run, "ruling")[-1]["ruling"])
+            self.assertEqual(events(r.repo, r.run, "plan.amend"), [])  # a ruling only, never an exempt amendment
+
+    def test_a_plan_edit_adopted_at_resume_stays_a_final_tamper_flag(self):
+        import temper_tamper
+        self.assertTrue(temper_tamper.plan_re("docs/forge").search("docs/forge/plans/p.md"))
+        self.assertFalse(temper_tamper.plan_re("docs/forge").search("docs/temper/plans/p.md"))
+        with temp_git_repo() as repo:
+            repo = os.path.realpath(repo)
+            plan = "docs/temper/plans/p.md"
+            write(os.path.join(repo, ".gitignore"), ".temper/\n")
+            write(os.path.join(repo, plan), plan_text([simple(1)]))
+            g(repo, "add", ".gitignore", plan)
+            g(repo, "commit", "-q", "-m", "plan")
+            g(repo, "switch", "-q", "-c", "run-branch")
+            run = temper_record.new_run("adopt", cwd=repo)
+            tr.init_run(repo, run, plan, lanes=1)
+            write(os.path.join(repo, plan), plan_text([simple(1, acceptance=["true"])]))
+            g(repo, "commit", "-q", "-am", "loosen acceptance")
+            tr.resume(repo, run)
+            self.assertEqual(events(repo, run, "plan.amend"), [])
+            res = tr.tamper_check(repo, run, "final")
+            self.assertIn(("edited-acceptance", plan), [(f["kind"], f["path"]) for f in res["flags"]])
+
+    def test_commit_subject_can_come_from_a_file(self):
+        with Run([simple(1)]) as r:
+            subject = os.path.join(r.repo, ".temper", "subject.txt")
+            write(subject, "fix \"quoted\" $(not run) summary\n")
+            write(os.path.join(r.repo, "docs/temper/x.md"), "x\n")
+            proc = subprocess.run([sys.executable, tr.__file__, "--repo", r.repo, "commit", r.run, "docs", "--type",
+                                   "docs", "--subject-file", subject, "--path", "docs/temper/x.md"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(g(r.repo, "log", "-1", "--format=%s").strip(), 'docs: fix "quoted" $(not run) summary')
+
+
 if __name__ == "__main__":
     unittest.main()

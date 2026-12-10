@@ -271,5 +271,27 @@ class FixRoundTest(unittest.TestCase):
             subprocess.run(["rm", "-rf", d])
 
 
+
+class AmendmentBlobTest(unittest.TestCase):
+    """Final review round 1: plan.amend / spec.change record the amended file's blob."""
+
+    def test_blob_added_for_existing_and_missing_files(self):
+        import temper_record
+        from tests.helpers import temp_git_repo
+        with temp_git_repo() as repo:
+            os.makedirs(os.path.join(repo, "docs", "temper", "specs"))
+            with open(os.path.join(repo, "docs", "temper", "specs", "s.md"), "w", encoding="utf-8") as fh:
+                fh.write("# S\n")
+            want = subprocess.run(["git", "hash-object", "docs/temper/specs/s.md"], cwd=repo,
+                                  stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
+            run = temper_record.new_run("t", cwd=repo)
+            ev = temper_record.append_event(run, {"ev": "spec.change", "path": "docs/temper/specs/s.md"}, cwd=repo)
+            self.assertEqual(ev["blob"], want)
+            ev = temper_record.append_event(run, {"ev": "plan.amend", "path": "docs/temper/plans/gone.md"}, cwd=repo)
+            self.assertEqual(ev["blob"], "0" * 40)
+            ev = temper_record.append_event(run, {"ev": "ruling", "ruling": "x", "summary": "y"}, cwd=repo)
+            self.assertNotIn("blob", ev)
+
+
 if __name__ == "__main__":
     unittest.main()

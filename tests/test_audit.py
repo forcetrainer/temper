@@ -410,5 +410,30 @@ class RealBundleTests(unittest.TestCase):
             self.assertEqual(res["runs"][0]["merged"], "beef0002")
 
 
+
+class RetryMeasuresTest(unittest.TestCase):
+    """Final review round 1: acceptance_retries (renamed) and verdict_retries."""
+
+    def test_acceptance_and_verdict_retries(self):
+        events = [{"ev": "run.start", "t": 0, "gear": 3, "harness": "claude"},
+                  {"ev": "acceptance", "t": 1, "task": 1, "exit": 1},
+                  {"ev": "dispatch", "t": 2, "task": 1, "role": "reviewer", "resumed": True,
+                   "outcome": "invalid-verdict"},
+                  {"ev": "dispatch", "t": 3, "task": 2, "role": "reviewer", "resumed": True,
+                   "outcome": "invalid-verdict"},
+                  {"ev": "dispatch", "t": 4, "task": 2, "role": "reviewer", "outcome": "ok"},
+                  {"ev": "dispatch", "t": 4, "task": 2, "role": "builder", "outcome": "invalid-verdict"},
+                  {"ev": "run.end", "t": 5, "outcome": "pr-open"}]
+        lines = rec.compact_events(events, "20261205-retry-cccc")
+        facts = audit.run_facts(lines)
+        self.assertEqual(facts["verdict_retries"], 2)
+        self.assertIn("acceptance_retries", facts)
+        self.assertNotIn("validation_retries", facts)
+        s = audit.summarize([facts])
+        self.assertEqual(s["verdict_retries"], 2)
+        self.assertEqual(s["acceptance_retries"], facts["acceptance_retries"])
+        self.assertIn("verdict_retries=1", rec.render_lines(lines)[0] + "\n".join(rec.render_lines(lines)))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -303,11 +303,42 @@ def _closed_error(run_id):
         % (run_id, run_id))
 
 
+AMEND_EVENTS = ("plan.amend", "spec.change")
+NULL_BLOB = "0" * 40  # the amended file did not exist when it was recorded
+
+
+def amended_blob(run_id, rel_path, cwd=None):
+    """The git blob sha of an amended file as it is now, so the tamper scan
+    exempts only this version of it (RV8). Looked up in the run's checkout
+    (<root>/.temper/worktrees/<run id>) when there is one, else in cwd's
+    checkout. NULL_BLOB when the file does not exist; None when git cannot say."""
+    if os.path.isabs(rel_path) or ".." in rel_path.replace("\\", "/").split("/"):
+        return None
+    cwd = os.path.abspath(cwd or os.getcwd())
+    checkouts = [os.path.join(main_root(cwd), ".temper", "worktrees", run_id)]
+    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=cwd, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True)
+    if top.returncode == 0 and top.stdout.strip():
+        checkouts.append(top.stdout.strip())
+    for checkout in checkouts:
+        if not os.path.isdir(checkout):
+            continue
+        full = os.path.join(checkout, rel_path)
+        if not os.path.isfile(full):
+            return NULL_BLOB
+        proc = subprocess.run(["git", "hash-object", "--", rel_path], cwd=checkout, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True)
+        sha = proc.stdout.strip()
+        return sha if proc.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", sha) else None
+    return None
+
+
 def append_event(run_id, event, cwd=None, now=None):
     """Validate and append one event; returns the event as written.
 
     `v` defaults to the current schema version and `t` to seconds since the
-    run started when the caller leaves them out.
+    run started when the caller leaves them out. A plan.amend or spec.change
+    with a path gets `blob`, the amended file's git blob sha (amended_blob).
     """
     path = run_dir(run_id, cwd)
     if not os.path.isdir(path):
@@ -316,6 +347,10 @@ def append_event(run_id, event, cwd=None, now=None):
         raise RecordError("event must be a JSON object; pass {\"ev\": ..., \"t\": ...}")
     event = dict(event)
     event.setdefault("v", SCHEMA_VERSION)
+    if event.get("ev") in AMEND_EVENTS and isinstance(event.get("path"), str) and "blob" not in event:
+        blob = amended_blob(run_id, event["path"], cwd)
+        if blob:
+            event["blob"] = blob
     if "t" not in event:
         event["t"] = _elapsed(path, now)
     errors = validate_event(event)
@@ -540,6 +575,8 @@ def compact_events(events, run_id, skipped=0):
                     elif row[dst] != v:
                         a["tr" if dst == "tier" else dst] = v
             row["_a"].append(a)
+            if ev.get("role") == "reviewer" and ev.get("outcome") == VERDICT_RETRY:
+                row["vretry"] = row.get("vretry", 0) + 1  # a reviewer resumed after an invalid verdict (RV2.5)
             totals["dispatches"] += 1
             totals["tin"] += _num(ev.get("tokens_in")) or 0
             totals["tout"] += _num(ev.get("tokens_out")) or 0
@@ -844,7 +881,9 @@ def render_lines(lines):
                 if key in l:
                     head += " %s=%s" % (label, l[key])
             if l.get("retry"):
-                head += " validation_retries=%s" % l["retry"]
+                head += " acceptance_retries=%s" % l["retry"]
+            if l.get("vretry"):
+                head += " verdict_retries=%s" % l["vretry"]
             if l.get("env"):
                 head += " env_failures=%s" % l["env"]
             out.append(head)
@@ -916,7 +955,8 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")  # as temper_models.py
 HARNESSES = ("claude", "claude-code", "codex")
 OUTCOMES_RUN = ("pr-open", "merged", "stopped", "blocked", "failed", "abandoned", "unfinished", "complete")
 OUTCOMES_ATTEMPT = ("ok", "fail", "failed", "pass", "passed", "blocked", "stopped", "timeout", "stall", "error",
-                    "escalated", "cancelled")
+                    "escalated", "cancelled", "invalid-verdict")
+VERDICT_RETRY = "invalid-verdict"  # dispatch outcome: a reviewer resumed after an invalid verdict
 ROLES = ("builder", "reviewer", "gap-finder", "gapfinder", "planner", "orchestrator", "fixer", "second-family")
 DISPOSITIONS = ("fix", "fix-ruling", "advisory", "alert", "defer", "fork", "stop", "resolved", "unverified")
 MODEL_RE = re.compile(r"^(?:sonnet|opus|haiku|fable|gpt-\d+(?:\.\d+)*-[a-z]+|claude-[a-z0-9.-]{1,40})$")
@@ -925,7 +965,7 @@ VERSION_RE = re.compile(r"^[0-9][0-9.]{0,20}$")
 SALT_RE = re.compile(r"^[0-9a-f]{16}$")
 EVENT_NAMES = EVENT_KINDS
 GATE_WHICH = ("spec", "plan", "pr", "design")
-# The gate outcomes the skill records. Not yet kept by --strip-summaries: an existing export test
+# The gate outcomes the skill records. Unused on purpose: not kept by --strip-summaries: an existing export test
 # (test_strip_summaries_scrubs_short_free_form_fields) requires "approved" to be scrubbed.
 GATE_OUTCOMES = ("approved", "redirected", "opened", "unfinished")
 FINDING_WHERE = ("branch", "plan-area", "outside")
@@ -1052,7 +1092,7 @@ KEEP_RULES = {
         "k": _enum("t"), "task": _count, "tier": _enum(*TIERS), "m": _model, "eff": _enum(*EFFORTS),
         "a": _list_of(_dict_of(r=_enum(*ROLES), d=_count, i=_count, o=_count, x=_count, y=_attempt_outcome,
                                n=_count, tr=_enum(*TIERS), m=_model, eff=_enum(*EFFORTS))),
-        "a_n": _count, "retry": _count, "env": _count, "commits": _list_of(_sha), "c_n": _count,
+        "a_n": _count, "retry": _count, "vretry": _count, "env": _count, "commits": _list_of(_sha), "c_n": _count,
         "tamper": _list_of(_dict_of(kind=_enum(), paths=_list_of(_path), n=_count)),
         "land": _dict_of(lane=_hashed, match=_flag, rereview=_flag),
     },
@@ -1063,6 +1103,8 @@ KEEP_RULES = {
     },
     "e": {
         "k": _enum("e"), "ev": _enum(*EVENT_NAMES), "t": _count, "task": _count, "match": _flag, "wait": _count,
+        # `out` stays on the finding allowlist (DISPOSITIONS), not GATE_OUTCOMES: an existing export test
+        # (test_strip_summaries_scrubs_short_free_form_fields) requires a gate's "approved" to be scrubbed.
         "assumed": _count, "corrected": _count, "which": _enum(*GATE_WHICH), "out": _enum(*DISPOSITIONS),
         "kind": _enum(*ALERT_KINDS), "class": _enum(*REDIRECT_CLASSES), "path": _path, "issue": _count,
         "phase": _drop, "rec": _drop, "ans": _drop, "cond": _drop, "reason": _drop, "from": _drop, "to": _drop,

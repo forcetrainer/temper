@@ -255,8 +255,9 @@ def probe_clean_tree(repo, git):
 
 def probe_reviewer(repo, reviewer_cmd, which, cmd, reviewer_health=None):
     """Missing binary: not run. Present: run the configured health command, if
-    one is named; with none configured, treat it as available. The reviewer is
-    never called with guessed arguments."""
+    one is named; with none configured, report it as "found, not checked" (it is
+    available, but nothing showed it responds). The reviewer is never called
+    with guessed arguments."""
     if not reviewer_cmd:
         return _result("reviewer", False, "not configured", status=SKIPPED)
     try:
@@ -274,7 +275,8 @@ def probe_reviewer(repo, reviewer_cmd, which, cmd, reviewer_health=None):
             return _result("reviewer", False, "configured but not responding: %s" % (_first_line(err) or "exit %d" % rc),
                            "make `%s` succeed or fix the reviewer health command; recorded as not run" % reviewer_health)
         return _result("reviewer", True, "%s responds" % parts[0])
-    return _result("reviewer", True, "%s found (no health command configured)" % parts[0])
+    return _result("reviewer", True, "%s found, not checked (no health command configured; "
+                   "set --reviewer-health to check it responds)" % parts[0])
 
 
 # --- orchestration -----------------------------------------------------------
@@ -293,6 +295,7 @@ def run_preflight(repo, branch=None, remote="origin", reviewer_cmd=None,
       alerts: list of probe names (gh, push) to alert on; work continues locally
       stale_base: True if fetching from the remote failed
       reviewer_run: False when the second-family reviewer is "not run"
+      reviewer_checked: True only when a health command showed it responds
       summary: short string for the run.start `preflight` field
     `git`, `gh` and `which` are injectable so tests never touch the network."""
     if not os.path.isdir(repo):
@@ -319,6 +322,7 @@ def run_preflight(repo, branch=None, remote="origin", reviewer_cmd=None,
         "alerts": [n for n in ("gh", "push") if failed(n)],
         "stale_base": failed("network"),
         "reviewer_run": by_name["reviewer"]["status"] == PASS,
+        "reviewer_checked": by_name["reviewer"]["status"] == PASS and bool(reviewer_health),
         "summary": summarize(probes),
     }
 

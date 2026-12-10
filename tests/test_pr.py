@@ -567,5 +567,172 @@ class SecondFamilyTests(unittest.TestCase):
             self.assertIn("could not start", res["reason"])
 
 
+class GatedRunRepo(RunRepo):
+    """RunRepo with the tamper gate on, as for a run started with run-start."""
+
+    def __enter__(self):
+        self.cm = temp_git_repo()
+        self.repo = os.path.realpath(self.cm.__enter__())
+        write(os.path.join(self.repo, ".gitignore"), ".temper/\n")
+        write(os.path.join(self.repo, "docs/temper/plans/plan.md"), PLAN)
+        write(os.path.join(self.repo, "docs/temper/specs/alpha.md"), SPEC)
+        g(self.repo, "add", "-A")
+        g(self.repo, "commit", "-q", "-m", "fixture")
+        g(self.repo, "switch", "-q", "-c", "temper/fixture")
+        self.run = temper_record.new_run("fixture", cwd=self.repo)
+        tr.init_run(self.repo, self.run, "docs/temper/plans/plan.md", lanes=1, tamper_gate=True)
+        return self
+
+    def land_one(self):
+        lane = tr.start_task(self.repo, self.run, 1)
+        write(os.path.join(lane["path"], "one.txt"), "one\n")
+        tr.commit_task(self.repo, self.run, 1, "feat", "do one", ["one.txt"])
+        tr.tamper_check(self.repo, self.run, 1)
+        tr.finish_task(self.repo, self.run, 1)
+        tr.land(self.repo, self.run)
+
+
+class FinalCoverageTests(unittest.TestCase):
+    """FL13: what is pushed is what the final review covered; only docs-only docs commits may follow."""
+
+    def final_review(self, r):
+        tr.tamper_check(r.repo, r.run, "final")
+        tr.dispose_review(r.repo, r.run, "final", VALID, reviewer="main")
+
+    def test_render_refuses_until_the_final_review_covers_head(self):
+        with GatedRunRepo() as r:
+            r.land_one()
+            with self.assertRaises(tp.PRError) as cm:
+                r.body()
+            self.assertIn("tamper %s final" % r.run, str(cm.exception))
+            self.final_review(r)
+            r.body()
+            # doc-sync after the final review: allowed
+            write(os.path.join(r.repo, "docs/temper/specs/alpha.md"), SPEC + "\nSettled: empty input.\n")
+            tr.commit_task(r.repo, r.run, "docs", "docs", "doc-sync", ["docs/temper/specs/alpha.md"])
+            r.body()
+            # a code fix after it: refused until the final review runs again
+            write(os.path.join(r.repo, "one.txt"), "one, fixed\n")
+            tr.commit_task(r.repo, r.run, "final", "fix", "late fix", ["one.txt"])
+            with self.assertRaises(tp.PRError) as cm:
+                r.body()
+            self.assertIn("not a docs commit", str(cm.exception))
+            self.final_review(r)
+            r.body()
+
+    def test_a_docs_tagged_commit_outside_the_docs_root_is_refused(self):
+        with GatedRunRepo() as r:
+            r.land_one()
+            self.final_review(r)
+            write(os.path.join(r.repo, "one.txt"), "sneaky\n")
+            g(r.repo, "commit", "-q", "-am", "docs: x", "--trailer", "Temper-Run: %s" % r.run,
+              "--trailer", "Temper-Task: docs")
+            with self.assertRaises(tp.PRError) as cm:
+                r.body()
+            self.assertIn("outside docs/temper/", str(cm.exception))
+
+    def test_a_reviewer_that_disposed_before_head_moved_is_refused(self):
+        with GatedRunRepo() as r:
+            r.land_one()
+            tr.dispose_review(r.repo, r.run, "final", VALID, reviewer="security")
+            write(os.path.join(r.repo, "one.txt"), "fixed\n")
+            tr.commit_task(r.repo, r.run, "final", "fix", "fix", ["one.txt"])
+            self.final_review(r)  # main and the tamper scan cover HEAD; security does not
+            with self.assertRaises(tp.PRError) as cm:
+                r.body()
+            self.assertIn("security final reviewer", str(cm.exception))
+
+    def test_gears_2_and_3_need_the_main_final_reviewer(self):
+        with GatedRunRepo() as r:  # gear 3
+            r.land_one()
+            tr.tamper_check(r.repo, r.run, "final")
+            tr.dispose_review(r.repo, r.run, "final", VALID, reviewer="second-family")
+            with self.assertRaises(tp.PRError) as cm:
+                r.body()
+            self.assertIn("--reviewer main", str(cm.exception))
+            tr.dispose_review(r.repo, r.run, "final", VALID, reviewer="main")
+            r.body()
+        with GatedRunRepo() as r:
+            with tr._locked(r.repo, r.run) as st:  # a gear 1 run has no main final reviewer (FL2)
+                st["gear"] = 1
+            r.land_one()
+            tr.tamper_check(r.repo, r.run, "final")
+            r.body()
+
+
+class Round1AttentionTests(unittest.TestCase):
+    def test_blockers_with_no_task_or_no_blocked_lane_are_listed(self):
+        with RunRepo() as r:
+            r.ev({"ev": "blocker", "summary": "final review: open defect in the parser"})
+            r.ev({"ev": "blocker", "task": 1, "summary": "a blocker no lane backs"})
+            att = section(r.body(), 2)
+            self.assertIn("**Blocker:** final review: open defect in the parser", att)
+            self.assertIn("**Blocker (task 1):** a blocker no lane backs", att)
+            tr.start_task(r.repo, r.run, 1)
+            tr.block_task(r.repo, r.run, 1, "review cap")
+            att = section(r.body(), 2)
+            self.assertEqual(att.count("Blocker (task 1)"), 1)  # the blocked lane backs task 1's blocker
+            self.assertIn("final review: open defect", att)
+
+    def test_a_blocker_cleared_by_a_restart_leaves_the_pr(self):
+        with RunRepo() as r:
+            tr.start_task(r.repo, r.run, 1)
+            tr.block_task(r.repo, r.run, 1, "worker timeout twice")
+            self.assertIn("Blocker (task 1)", section(r.body(), 2))
+            tr.restart_task(r.repo, r.run, 1, reset_limits=True, ruling="the user fixed the environment")
+            self.assertNotIn("Blocker (task 1)", section(r.body(), 2))
+            tr.start_task(r.repo, r.run, 1)
+            tr.block_task(r.repo, r.run, 1, "worker timeout twice")  # blocked again: shown again
+            self.assertEqual(section(r.body(), 2).count("Blocker (task 1)"), 1)
+            tr.restart_task(r.repo, r.run, 1)
+            self.assertNotIn("Blocker (task 1)", section(r.body(), 2))
+
+    def test_sensitive_paths_and_approval_classes_come_from_the_merge_base(self):
+        security = ("# Security\n\n## Sensitive paths\n\n- `**/auth/**`\n\n## Approval classes\n\n"
+                    "- migrations\n- new dependencies\n- ops changes: `ops/**`\n- CI files\n")
+        with RunRepo() as r:
+            default = [b for b in g(r.repo, "branch", "--format=%(refname:short)").split() if b != "temper/fixture"][0]
+            g(r.repo, "switch", "-q", default)
+            write(os.path.join(r.repo, "docs/temper/security.md"), security)
+            g(r.repo, "add", "docs/temper/security.md")
+            g(r.repo, "commit", "-q", "-m", "security file")
+            g(r.repo, "switch", "-q", "temper/fixture")
+            g(r.repo, "merge", "-q", "--ff-only", default)
+            self.assertEqual(section(r.body(), 2), tp.NOTHING)
+            for f in ("src/auth/login.py", "db/migrations/001.sql", "package.json", "ops/deploy.sh", "x.py"):
+                write(os.path.join(r.repo, f), "x\n")
+            # the branch relaxes its own security file: render still reads the merge-base's
+            write(os.path.join(r.repo, "docs/temper/security.md"), "# Security\n")
+            g(r.repo, "add", "-A")
+            g(r.repo, "commit", "-q", "-m", "change")
+            att = section(r.body(), 2)
+            self.assertIn("**Sensitive paths touched** (security file at the merge-base): `src/auth/login.py`", att)
+            self.assertIn("**Approval class (migrations):** `db/migrations/001.sql`", att)
+            self.assertIn("**Approval class (new dependencies):** `package.json`", att)
+            self.assertIn("**Approval class (ops changes):** `ops/deploy.sh`", att)
+            self.assertNotIn("CI files", att)
+            self.assertNotIn("x.py", att)
+
+
+class SecondFamilySpecPathTests(unittest.TestCase):
+    def test_spec_paths_outside_the_checkout_or_through_symlinks_are_refused(self):
+        with RunRepo(config=reviewer_config(".temper/stub.py")) as r:
+            write(os.path.join(r.repo, ".temper", "stub.py"), STUB % ("valid", json.dumps(VALID)))
+            r.land_one()
+            outside = os.path.join(os.path.dirname(r.repo), "secret-%s.md" % r.run)
+            write(outside, "secret\n")
+            self.addCleanup(os.remove, outside)
+            os.symlink(outside, os.path.join(r.repo, "docs", "link.md"))
+            os.symlink(os.path.join(r.repo, "docs", "temper"), os.path.join(r.repo, "dlink"))
+            for spec, why in ((outside, "outside"), ("../secret-%s.md" % r.run, "outside"),
+                              ("docs/link.md", "symlink"), ("dlink/specs/alpha.md", "symlink")):
+                with self.subTest(spec=spec):
+                    with self.assertRaises(tr.RunError) as cm:
+                        tr.second_family_review(r.repo, r.run, specs=[spec])
+                    self.assertIn(why, str(cm.exception))
+            res = tr.second_family_review(r.repo, r.run, specs=["docs/temper/specs/alpha.md"])
+            self.assertEqual(res["status"], "ran", res["reason"])
+
+
 if __name__ == "__main__":
     unittest.main()

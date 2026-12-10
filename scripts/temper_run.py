@@ -19,7 +19,7 @@ CLI (run from inside the run checkout; every command prints JSON):
                 `accept` on exactly that tree, BU3.3)
   temper_run.py next <run>                    tasks that may start now, or a stop
   temper_run.py start <run> <task>            create the lane (worktree from the run tip)
-  temper_run.py commit <run> <task|final|docs> --type T --subject S --path P ...
+  temper_run.py commit <run> <task|final|docs> --type T (--subject S | --subject-file F) --path P ...
                 [--round R] [--fixes-run RUN]
   temper_run.py accept <run> <task>           run the task's acceptance commands
   temper_run.py reviewed <run> <task> --round R --open K
@@ -37,7 +37,7 @@ CLI (run from inside the run checkout; every command prints JSON):
   temper_run.py status <run>
   temper_run.py lanes-on                      turn lanes back on after the speedup rule
   temper_run.py lanes-announced               the PR body has told the user
-  temper_run.py run-start <run> --gear G --class C --harness H [--source S] [--spec P ...]
+  temper_run.py run-start <run> --gear G --class C --harness H [--source S | --source-file F] [--spec P ...]
                 [--harness-version V] [--catalog FILE]
                                               preflight, pin models, record run.start (BU2)
   temper_run.py test-harness [--run R --answer setup|acceptance-only [--wait SECS]]
@@ -47,12 +47,18 @@ CLI (run from inside the run checkout; every command prints JSON):
                                               accept open tamper flags (a ruling); else they block landing
   temper_run.py dispose <run> <task|final|merge> --verdict FILE [--area GLOB ...] [--defer ID ...]
                 [--reviewer main|security|second-family] [--merge SHA]
+  temper_run.py amend-plan <run> --plan P --ruling TEXT [--summary TEXT]
+                                              re-pin the run's plan (the copy accept and the
+                                              scheduler read) and record plan.amend and the ruling
   temper_run.py merge-scope <run> [--merge SHA]   after a follow-up's merge is reviewed: the run base
                                               moves to the merge commit (a ruling)
   temper_run.py second-family <run> [--spec P ...] [--base SHA] [--timeout SECS]
                                               the second-family reviewer (RV10); "not run" is never a pass
 
-Config: temper.toml at the checkout root (docs_root, test_command, ci,
+The plan is pinned: init copies it into the run record (plan.md, with its
+sha256 in state.json), and acceptance and scheduling read only that copy.
+
+Config: temper.toml at the checkout root (docs_root, test_command, ci, explain, hotspots,
 [models.<harness>.<tier>], [reviewer] command/health/timeout, [brief]
 word_budget/anti_patterns); see load_config.
 
@@ -162,9 +168,14 @@ def _is_clean(cwd):
     return not _status(cwd)
 
 
+# Every diff a script reads or saves: plain, with a/ and b/ prefixes, whatever the
+# user's config says (color.ui=always, diff.noprefix, an external diff driver).
+DIFF_FLAGS = ("--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/")
+
+
 def _patch_id(cwd, a, b):
     """git patch-id --stable of the diff a..b ('' for an empty diff)."""
-    diff = _git(cwd, "diff", "--binary", a, b).stdout
+    diff = _git(cwd, "diff", *DIFF_FLAGS, "--binary", a, b).stdout
     if not diff.strip():
         return ""
     out = _text(_git(cwd, "patch-id", "--stable", input_bytes=diff).stdout).split()
@@ -297,11 +308,70 @@ def _clip(text, n=100):
     return text if len(text) <= n else text[: n - 1] + "…"
 
 
+PLAN_PIN = "plan.md"  # the run's pinned copy of its plan, in the run record
+
+
+def _sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _pin_path(st):
+    return os.path.join(_run_dir(st["root"], st["run"]), PLAN_PIN)
+
+
 def _plan(st):
+    """The run's plan: the copy pinned at init (or by amend-plan), never the
+    working-tree file, which a worker or a stray edit could change unseen."""
+    path = os.path.join(st["checkout"], st["plan"])
+    if st.get("plan_sha256"):
+        path = _pin_path(st)
+        fix = ("re-pin the approved plan with `temper_run.py amend-plan %s --plan %s --ruling <why>`"
+               % (st["run"], st["plan"]))
+        try:
+            with open(path, "rb") as fh:
+                data = fh.read()
+        except OSError as exc:
+            raise RunError("the run's pinned plan %s cannot be read (%s); %s" % (path, exc.strerror or exc, fix))
+        if _sha256(data) != st["plan_sha256"]:
+            raise RunError("the run's pinned plan %s was changed outside temper (its sha256 no longer matches); %s"
+                           % (path, fix))
     try:
-        return temper_plan.parse(os.path.join(st["checkout"], st["plan"]))
+        return temper_plan.parse(path)
     except temper_plan.PlanError as exc:
         raise RunError(str(exc))
+
+
+def _read_plan(path, gear, rel):
+    """(tasks, bytes) of a plan file that parses and lints (gear 1 may name no spec section)."""
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+        tasks = temper_plan.parse(path)
+        errors, _ = temper_plan.lint(tasks, data.decode("utf-8"))
+    except (temper_plan.PlanError, OSError, UnicodeDecodeError) as exc:
+        raise RunError(str(exc))
+    if gear == 1:  # FL2: a gear 1 change delivers no spec section; its one-task plan may name none
+        errors = [e for e in errors if not GEAR1_NO_SPEC_RE.match(e)]
+    if errors:
+        raise RunError("plan %s does not lint: %s; run `temper_plan.py lint %s` and fix it" % (rel, errors[0], rel))
+    return tasks, data
+
+
+def _pin_plan(st, data):
+    """Copy the plan into the run record and remember its sha256."""
+    path = _pin_path(st)
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as fh:
+        fh.write(data)
+    os.replace(tmp, path)
+    st["plan_sha256"] = _sha256(data)
+    return st["plan_sha256"]
+
+
+def _dropped_tasks(st, tasks):
+    """Tasks already under way or done that a new plan no longer holds."""
+    ids = {t["id"] for t in tasks}
+    return sorted(int(k) for k, v in st["tasks"].items() if v["status"] != PENDING and int(k) not in ids)
 
 
 def _task(st, n):
@@ -439,16 +509,7 @@ def init_run(cwd, run_id, plan, lanes=3, gear=3, hotspots=(), no_worktrees=None,
     rel = os.path.relpath(plan_abs, checkout)
     if rel.startswith(".."):
         raise RunError("plan %s is outside the run checkout %s; pass a plan under docs/temper/plans/" % (plan, checkout))
-    try:
-        tasks = temper_plan.parse(plan_abs)
-        with open(plan_abs, encoding="utf-8") as fh:
-            errors, _ = temper_plan.lint(tasks, fh.read())
-    except (temper_plan.PlanError, OSError) as exc:
-        raise RunError(str(exc))
-    if gear == 1:  # FL2: a gear 1 change delivers no spec section; its one-task plan may name none
-        errors = [e for e in errors if not GEAR1_NO_SPEC_RE.match(e)]
-    if errors:
-        raise RunError("plan %s does not lint: %s; run `temper_plan.py lint %s` and fix it" % (rel, errors[0], rel))
+    tasks, plan_data = _read_plan(plan_abs, gear, rel)
     if lanes < 1:
         raise RunError("lanes must be at least 1; pass --lanes 1 for serial")
     if _git(root, "check-ignore", "-q", ".temper/", check=False,
@@ -459,6 +520,8 @@ def init_run(cwd, run_id, plan, lanes=3, gear=3, hotspots=(), no_worktrees=None,
     if not _is_clean(checkout):
         raise RunError("the working tree at %s is not clean; commit or stash the changes, then re-run (BU7.5)" % checkout)
     base = _out(checkout, "rev-parse", "HEAD")
+    cfg = load_config(checkout, base=base)  # hotspots from the committed config at the run's start
+    hotspots = list(dict.fromkeys(list(cfg["hotspots"]) + list(hotspots)))
     setting = lane_setting(root)
     note = None
     st = {
@@ -473,7 +536,9 @@ def init_run(cwd, run_id, plan, lanes=3, gear=3, hotspots=(), no_worktrees=None,
         "tamper_gate": (os.path.exists(os.path.join(d, "models.json")) if tamper_gate is None
                         else bool(tamper_gate)),
         "accept_gate": bool(accept_gate),
+        "klass": _run_class(root, run_id),
     }
+    _pin_plan(st, plan_data)
     for t in tasks:
         st["tasks"][str(t["id"])] = _new_lane()
     if setting.get("lanes") == 1 and lanes > 1:
@@ -490,7 +555,88 @@ def init_run(cwd, run_id, plan, lanes=3, gear=3, hotspots=(), no_worktrees=None,
         _go_serial(st, no_worktrees, now)
         _save(st)
     return {"run": run_id, "checkout": checkout, "branch": branch, "base": base,
-            "lanes": effective_lanes(st), "serial": st["serial"], "note": note}
+            "lanes": effective_lanes(st), "serial": st["serial"], "note": note,
+            "plan_sha256": st["plan_sha256"], "hotspots": st["hotspots"]}
+
+
+def _run_class(root, run_id):
+    """The run's class (feature, bug, follow-up, spike) from its run.start event, if any."""
+    try:
+        with open(temper_record.live_path(run_id, root), encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(ev, dict) and ev.get("ev") == "run.start":
+                    return ev.get("class")
+    except (OSError, temper_record.RecordError):
+        pass
+    return None
+
+
+def amend_plan(cwd, run_id, plan, ruling, summary=None, now=None):
+    """A plan amendment (BU3.7, FL9.2): re-pin the run's plan from `plan` and record
+    `plan.amend` and the ruling. Until this runs, edits to the plan file change nothing."""
+    if not (ruling or "").strip():
+        raise RunError("amend-plan needs --ruling <why the plan changed> (it is recorded and shown in the PR)")
+    with _locked(cwd, run_id) as st:
+        checkout = st["checkout"]
+        plan_abs = os.path.realpath(plan if os.path.isabs(plan) else os.path.join(checkout, plan))
+        rel = os.path.relpath(plan_abs, checkout)
+        if rel.startswith(".."):
+            raise RunError("plan %s is outside the run checkout %s; pass the plan in the run checkout" % (plan, checkout))
+        tasks, data = _read_plan(plan_abs, st.get("gear"), rel)
+        if _git(checkout, "ls-files", "--error-unmatch", "--", rel, check=False).returncode == 0:
+            committed = _git(checkout, "show", "HEAD:%s" % rel, check=False)
+            if committed.returncode != 0 or committed.stdout != data:
+                raise RunError("plan %s has changes that are not committed; commit the plan first (`git -C %s add -- "
+                               "%s`, then commit it with the Temper-Run and Temper-Task: docs trailers), then "
+                               "run amend-plan again" % (rel, checkout, rel))
+        gone = _dropped_tasks(st, tasks)
+        if gone:
+            raise RunError("the amended plan drops task(s) %s, which already started or landed; keep them in the "
+                           "plan and add new tasks for the change (FL9.2)" % ", ".join(map(str, gone)))
+        old = st.get("plan_sha256")
+        sha = _pin_plan(st, data)
+        st["plan"] = rel
+        for t in tasks:
+            st["tasks"].setdefault(str(t["id"]), _new_lane())
+        _ev(st, {"ev": "plan.amend", "path": rel, "summary": _clip(summary or ruling)}, now)
+        _ev(st, {"ev": "ruling", "ruling": _clip("plan amended: %s" % ruling),
+                 "summary": _clip("plan re-pinned (sha256 %s, was %s)" % (sha[:12], (old or "none")[:12]))}, now)
+        return {"run": run_id, "plan": rel, "plan_sha256": sha, "previous": old, "tasks": len(tasks)}
+
+
+def _adopt_committed_plan(st, now=None):
+    """At resume: a plan edit committed on the run branch (HEAD:<plan>) but never
+    re-pinned is adopted and recorded as a ruling only (seen in the PR). It is not an
+    amendment: the final tamper scan still flags it. An uncommitted edit is never adopted."""
+    if not st.get("plan_sha256"):
+        return None
+    co = st["checkout"]
+    proc = _git(co, "show", "HEAD:%s" % st["plan"], check=False)
+    if proc.returncode != 0 or _sha256(proc.stdout) == st["plan_sha256"]:
+        return None
+    d = _run_dir(st["root"], st["run"])
+    cand = os.path.join(d, "plan-candidate.md")
+    with open(cand, "wb") as fh:
+        fh.write(proc.stdout)
+    try:
+        tasks, data = _read_plan(cand, st.get("gear"), st["plan"])
+    finally:
+        os.remove(cand)
+    gone = _dropped_tasks(st, tasks)
+    if gone:
+        raise RunError("the plan committed on the run branch drops task(s) %s, which already started or landed; "
+                       "restore them in %s, commit, and resume again" % (", ".join(map(str, gone)), st["plan"]))
+    sha = _pin_plan(st, data)
+    commit = _out(co, "log", "-1", "--format=%h", "--", st["plan"], check=False) or "HEAD"
+    # A ruling only, never a plan.amend: the final tamper scan still flags the edit.
+    _ev(st, {"ev": "ruling", "ruling": "plan re-pinned at resume from commit %s" % commit[:12],
+             "summary": _clip("the plan committed on the run branch differs from the pinned copy (sha256 %s)"
+                              % sha[:12])}, now)
+    return sha
 
 
 def _new_lane(attempt=1, keep=None):
@@ -500,6 +646,8 @@ def _new_lane(attempt=1, keep=None):
     if keep:
         for k in LIMIT_KEYS:
             lane[k] = keep.get(k, lane[k])
+        if keep.get("cleared_blockers"):
+            lane["cleared_blockers"] = list(keep["cleared_blockers"])
     return lane
 
 
@@ -739,7 +887,14 @@ def restart_task(cwd, run_id, task, reset_limits=False, ruling=None, now=None):
         if kept_shas:
             _ev(st, {"ev": "ruling", "task": n, "ruling": "attempt %d kept on %s" % (lane["attempt"], _clip(kept, 60)),
                      "summary": _clip("restart; commits %s kept" % ",".join(kept_shas))}, now)
-        st["tasks"][str(n)] = _new_lane(lane["attempt"] + 1, keep=None if reset_limits else lane)
+        new = _new_lane(lane["attempt"] + 1, keep=None if reset_limits else lane)
+        # a blocker this restart clears no longer belongs in the PR (temper_pr reads this list)
+        cleared = list(lane.get("cleared_blockers") or [])
+        if lane["status"] == BLOCKED and lane.get("blocker"):
+            cleared.append(lane["blocker"])
+        if cleared:
+            new["cleared_blockers"] = cleared
+        st["tasks"][str(n)] = new
         if reset_limits:
             _ev(st, {"ev": "ruling", "task": n, "ruling": "limits reset for task %d" % n,
                      "summary": _clip(ruling)}, now)
@@ -856,6 +1011,15 @@ def commit_task(cwd, run_id, task, kind, subject, paths, round_=None, fixes_run=
             _check_checkout(st)
             where = st["checkout"]
         paths = _check_paths(where, paths)
+        if tag == "docs" and st.get("tamper_gate"):
+            # Doc-sync lands after final review: docs only, under the approved docs_root. On for
+            # runs started with run-start (like the tamper gate); render checks it too.
+            root_dir = load_config(where, base=_config_base(st))["docs_root"]
+            outside = [p for p in paths if not p.startswith(root_dir + "/")]
+            if outside:
+                raise RunError("a docs commit takes only files under %s/ (docs_root at the run's approved base); "
+                               "%s is outside it: commit it as `temper_run.py commit %s final --type <type> ...` "
+                               "before the final review, or leave it out" % (root_dir, ", ".join(outside[:5]), run_id))
         changed = {p for _, p in _status(where)}
         missing = [p for p in paths if p not in changed]
         if missing:
@@ -1271,7 +1435,7 @@ def _salvage(st, where, label, now):
     try:
         _git(where, "read-tree", "HEAD", env=env)
         _git(where, "add", "--", *paths, env=env)
-        patch = _git(where, "diff", "--cached", "--binary", "HEAD", env=env).stdout
+        patch = _git(where, "diff", *DIFF_FLAGS, "--cached", "--binary", "HEAD", env=env).stdout
         with open(out, "wb") as fh:
             fh.write(patch)
         with open(out, "rb") as fh:
@@ -1344,17 +1508,35 @@ def resume(cwd, run_id, mode=None, now=None):
         if mode not in ("warm", "cold"):
             raise RunError("resume mode must be warm or cold")
         _check_checkout(st)  # never abort or reset anything on a branch that is not the run branch
+        saved, merge = [], None
+        # Save what is in progress first (a merge's conflict resolutions included), then abort.
+        merge_head = _git_path(co, "MERGE_HEAD")
+        if os.path.exists(merge_head):
+            with open(merge_head, encoding="utf-8", errors="replace") as fh:
+                heads = fh.read().split()
+            p = _salvage(st, co, "merge", now)
+            if p:
+                saved.append(p)
+            merge = {"heads": heads, "saved": p,
+                     "fix": "redo the merge (`git -C %s merge %s`), then restore the saved resolution with "
+                            "`git -C %s apply --3way %s` (or have a worker resolve it again)"
+                            % (co, " ".join(h[:12] for h in heads) or "<branch>", co,
+                               os.path.join(st["root"], p) if p else "<patch>")}
+        else:
+            p = _salvage(st, co, "checkout", now)
+            if p:
+                saved.append(p)
         if os.path.exists(_git_path(co, "CHERRY_PICK_HEAD")) or os.path.isdir(_git_path(co, "sequencer")):
             _git(co, "cherry-pick", "--abort", check=False)  # a partial landing is undone, then re-landed
         if os.path.exists(_git_path(co, "MERGE_HEAD")):
             _git(co, "merge", "--abort", check=False)
         _git(co, "worktree", "prune", check=False)
-        saved = []
         removed, s = _clean_orphans(st, now)
         saved += s
-        p = _salvage(st, co, "checkout", now)
+        p = _salvage(st, co, "checkout", now)  # anything an abort left behind
         if p:
             saved.append(p)
+        _adopt_committed_plan(st, now)
         tasks = _plan(st)
         by_id = {t["id"]: t for t in tasks}
         relanded, replanned, resumed = [], [], []
@@ -1404,7 +1586,7 @@ def resume(cwd, run_id, mode=None, now=None):
     results = _post_land(cwd, run_id, results, now)
     return {"mode": mode, "landed": landed, "relanded": [r for r in results if r.get("landed")],
             "land_results": results, "replan": replanned, "resume": resumed, "saved": saved,
-            "orphans_removed": removed}
+            "orphans_removed": removed, "merge": merge}
 
 
 # --- speedup (BU6.4) and run end ---------------------------------------------
@@ -1521,14 +1703,61 @@ def end_run(cwd, run_id, outcome, pr=None, now=None):
             event["speedup"] = sp
         if pr is not None:
             event["pr"] = int(pr)
+        mb = _merge_base(st) if os.path.isdir(st["checkout"]) else None
+        if mb:
+            event["merge_base"] = mb
+        totals = _run_totals(root, run_id, now)
+        event.update(totals)
         _ev(st, event, now)
         st["ended"] = outcome
-        return {"outcome": outcome, "speedup": sp, "lanes_used": used, "lanes_ruling": ruling}
+        return {"outcome": outcome, "speedup": sp, "lanes_used": used, "lanes_ruling": ruling,
+                "merge_base": mb, "totals": totals}
+
+
+def _run_totals(root, run_id, now=None):
+    """RC4/RC7 totals the live log can give: wall time, stops, rulings, deferrals,
+    and tokens when dispatches reported them."""
+    evs = []
+    try:
+        with open(temper_record.live_path(run_id, root), encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(ev, dict):
+                    evs.append(ev)
+    except (OSError, temper_record.RecordError):
+        pass
+    count = lambda name: sum(1 for e in evs if e.get("ev") == name)  # noqa: E731
+    wall = _now(now) - _start_time(_run_dir(root, run_id))
+    times = [e["t"] for e in evs if isinstance(e.get("t"), (int, float)) and not isinstance(e.get("t"), bool)]
+    wall = max([wall] + times) if wall >= 0 else max(times or [0])
+    # a deferral is counted once: a staged one and the issue later filed for it are the same deferral
+    staged = {e.get("summary") for e in evs if e.get("ev") == "defer" and e.get("kind") == "staged"}
+    filed = [e for e in evs if e.get("ev") == "defer" and e.get("kind") != "staged"]
+    deferrals = len(staged) + sum(1 for e in filed if e.get("summary") not in staged)
+    out = {"wall": round(max(0.0, wall), 3), "stops": count("stop"), "rulings": count("ruling"),
+           "deferrals": deferrals}
+    disp = [e for e in evs if e.get("ev") == "dispatch"]
+    if any("tokens_in" in e or "tokens_out" in e for e in disp):
+        out["tokens"] = int(sum((e.get("tokens_in") or 0) + (e.get("tokens_out") or 0) for e in disp))
+    return out
 
 
 def status(cwd, run_id):
+    """The run's state. test_command, ci and explain come from temper.toml at the
+    approved base (config_base), never from the branch under review; merge_base is
+    where the default branch and the run branch meet (the security file is read there)."""
     st = _load(_root(cwd), run_id)
+    cfg, mb = {}, None
+    if os.path.isdir(st["checkout"]):
+        cfg = load_config(st["checkout"], base=_config_base(st))
+        mb = _merge_base(st)
     return {"run": run_id, "checkout": st["checkout"], "branch": st["branch"], "base": st["base"],
+            "merge_base": mb, "test_command": cfg.get("test_command"), "ci": cfg.get("ci"),
+            "explain": cfg.get("explain"), "docs_root": cfg.get("docs_root"),
+            "plan_sha256": st.get("plan_sha256"),
             "config_base": _config_base(st), "plan": st["plan"], "gear": st.get("gear"), "lanes": effective_lanes(st),
             "serial": st.get("serial"), "hold": st.get("hold"),
             "tasks": {k: {"status": v["status"], "path": v.get("path"), "branch": v.get("branch"),
@@ -1539,11 +1768,40 @@ def status(cwd, run_id):
             "speedup": speedup(st)}
 
 
+def _merge_base(st, remote=None):
+    """merge-base(<remote>/<default branch>, HEAD) in the run checkout: the remote's
+    default (its HEAD, else main or master), else a local default branch. None when
+    there is no default branch to meet."""
+    co = st["checkout"]
+    remotes = [remote] if remote else []
+    tracked = _out(co, "config", "--get", "branch.%s.remote" % st["branch"], check=False)
+    if tracked and tracked != ".":
+        remotes.append(tracked)
+    remotes.append("origin")
+    refs = []
+    for r in dict.fromkeys(remotes):
+        head = _remote_head(co, r)
+        refs += ["refs/remotes/%s/%s" % (r, n) for n in ([head] if head else ["main", "master"])]
+    refs += ["refs/heads/%s" % n for n in sorted(_default_branches(co)) if n != st["branch"]]
+    for ref in refs:
+        if _git(co, "rev-parse", "--verify", "-q", ref + "^{commit}", check=False).returncode == 0:
+            mb = _out(co, "merge-base", ref, "HEAD", check=False)
+            if mb:
+                return mb
+    return None
+
+
+def merge_base(cwd, run_id, remote=None):
+    """merge-base(<remote>/<default>, HEAD) for a run (see _merge_base)."""
+    return _merge_base(_load(_root(cwd), run_id), remote)
+
+
 # --- config (temper.toml) ----------------------------------------------------
 
 CONFIG_FILE = "temper.toml"
 DEFAULT_DOCS_ROOT = "docs/temper"
 REVIEWER_TIMEOUT = 15 * 60     # second-family reviewer, seconds (RV10)
+EXPLAIN_OPTIONS = ("ask", "always", "never")
 
 
 def load_config(cwd=None, base=None):
@@ -1553,7 +1811,8 @@ def load_config(cwd=None, base=None):
     <base>:temper.toml`), like the security file: a run's own changes can't
     redefine its reviewer, timeouts or brief settings.
 
-    Keys: docs_root, test_command, ci (setup writes these); [models.<harness>.<tier>]
+    Keys: docs_root, test_command, ci (setup writes these); explain (ask, always or
+    never); hotspots (globs that run alone); [models.<harness>.<tier>]
     (temper_models.py reads them); [reviewer] command, health, timeout (the
     second-family reviewer, RV10); [brief] word_budget, anti_patterns."""
     top = _toplevel(cwd)
@@ -1607,6 +1866,8 @@ def load_config(cwd=None, base=None):
         "docs_root": want(data, "docs_root", str, "docs_root", DEFAULT_DOCS_ROOT).strip("/") or DEFAULT_DOCS_ROOT,
         "test_command": want(data, "test_command", str, "test_command", ""),
         "ci": want(data, "ci", list, "ci", []),
+        "explain": want(data, "explain", str, "explain", "ask").strip(),
+        "hotspots": want(data, "hotspots", list, "hotspots", []),
         "reviewer": {
             "command": want(rev, "command", str, "[reviewer] command", "").strip(),
             "health": want(rev, "health", str, "[reviewer] health", "").strip(),
@@ -1618,6 +1879,10 @@ def load_config(cwd=None, base=None):
     }
     if not all(isinstance(c, str) for c in cfg["ci"]):
         raise RunError("%s: ci must be a list of strings; fix it in %s" % (path, path))
+    if not all(isinstance(c, str) and c.strip() for c in cfg["hotspots"]):
+        raise RunError("%s: hotspots must be a list of glob strings; fix it in %s" % (path, path))
+    if cfg["explain"] not in EXPLAIN_OPTIONS:
+        raise RunError("%s: explain must be one of %s; fix it in %s" % (path, ", ".join(EXPLAIN_OPTIONS), path))
     return cfg
 
 
@@ -1937,6 +2202,11 @@ def dispose_review(cwd, run_id, task, verdict, area=None, defer=(), now=None, re
             tag, where, _start, base = _review_target(st, task)
             state_name = ("dispose-final-%s.json" % (reviewer or "main")) if tag == "final" else \
                 "dispose-%s.json" % tag
+            if st.get("klass") == "follow-up":
+                # A follow-up's PR already holds earlier runs' changes: they are this PR's code,
+                # never "older code", so disposition runs against the default branch's merge-base.
+                base = _merge_base(st) or base
+        head = _out(where, "rev-parse", "HEAD")
         root = st["root"]
         area = list(area) if area is not None else plan_area(st)
     d = _run_dir(root, run_id)
@@ -1990,6 +2260,9 @@ def dispose_review(cwd, run_id, task, verdict, area=None, defer=(), now=None, re
                 "recommended": "decide whether to change the relied-on behaviour"}
         _ev(rec, dict({"ev": "stop", "condition": stop["condition"], "recommended": stop["recommended"]},
                       **task_field), now)
+    if tag == "final":  # the HEAD this reviewer's verdict covers; render checks it (FL13)
+        with _locked(cwd, run_id) as st:
+            st.setdefault("final_reviews", {})[reviewer or "main"] = {"head": head, "round": out["round"]}
     fix = [r for r in out["dispositions"] if r["outcome"] in (temper_dispose.FIX, temper_dispose.FIX_RULING)]
     out["fix_list"] = [{"id": r["id"], "location": r["location"], "summary": r["summary"]} for r in fix]
     out["open"] = len(fix)
@@ -2158,7 +2431,7 @@ def second_family_review(cwd, run_id, specs=(), base=None, head="HEAD", task="fi
         pass
     if not specs and st is not None:
         specs = run_specs(st)
-    diff = _text(_git(top, "diff", "--no-ext-diff", "--no-color", "%s...%s" % (base, head)).stdout)
+    diff = _text(_git(top, "diff", *DIFF_FLAGS, "%s...%s" % (base, head)).stdout)
     tmp = tempfile.mkdtemp(prefix="temper-second-family-")
     t0 = time.time()
     try:
@@ -2167,7 +2440,7 @@ def second_family_review(cwd, run_id, specs=(), base=None, head="HEAD", task="fi
             fh.write(diff)
         with open(specs_file, "w", encoding="utf-8") as fh:
             for sp in specs:
-                p = sp if os.path.isabs(sp) else os.path.join(top, sp)
+                p = _checkout_file(top, sp)
                 try:
                     with open(p, encoding="utf-8") as sf:
                         fh.write("<!-- spec: %s -->\n%s\n" % (os.path.relpath(p, top), sf.read()))
@@ -2212,6 +2485,26 @@ def second_family_review(cwd, run_id, specs=(), base=None, head="HEAD", task="fi
     return {"status": RAN, "reason": None, "verdict": verdict}
 
 
+def _checkout_file(top, path):
+    """A spec path checked to be a regular file inside the checkout `top`: no `..` out
+    of it, no symlink anywhere on the way. Returns the absolute path."""
+    fix = "pass a spec file inside the run checkout %s, by its path in the repo" % top
+    lex = os.path.normpath(path if os.path.isabs(path) else os.path.join(top, path))
+    rel = os.path.relpath(lex, top)
+    if rel == "." or rel.startswith(".." + os.sep) or rel == ".." or os.path.isabs(rel):
+        raise RunError("spec %s is outside the run checkout; %s" % (path, fix))
+    cur = top
+    for part in rel.split(os.sep):
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            raise RunError("spec %s goes through a symlink (%s); symlinks are refused; %s"
+                           % (path, os.path.relpath(cur, top), fix))
+    real = os.path.realpath(lex)
+    if not real.startswith(top.rstrip(os.sep) + os.sep) or not os.path.isfile(real):
+        raise RunError("spec %s is not a file inside the run checkout; %s" % (path, fix))
+    return real
+
+
 def _read_verdict(path):
     try:
         with open(path, encoding="utf-8") as fh:
@@ -2223,6 +2516,14 @@ def _read_verdict(path):
 
 
 # --- CLI ---------------------------------------------------------------------
+
+def _read_text_file(path, flag):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read().strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise RunError("cannot read %s %s (%s); write the text to that file (UTF-8) first" % (flag, path, exc))
+
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="temper_run.py", description="temper orchestrator core (build BU4-BU8)")
@@ -2255,7 +2556,9 @@ def main(argv=None):
     p.add_argument("run")
     p.add_argument("task")
     p.add_argument("--type", required=True)
-    p.add_argument("--subject", required=True)
+    p.add_argument("--subject", default=None)
+    p.add_argument("--subject-file", default=None,
+                   help="read the subject from this file (for text from a review or an issue)")
     p.add_argument("--path", action="append", default=[])
     p.add_argument("--round", type=int, default=None)
     p.add_argument("--fixes-run", default=None)
@@ -2287,6 +2590,8 @@ def main(argv=None):
     p.add_argument("--class", dest="klass", required=True, choices=("feature", "bug", "follow-up", "spike"))
     p.add_argument("--harness", required=True, choices=tuple(HARNESS_EVENT))
     p.add_argument("--source", default=None)
+    p.add_argument("--source-file", default=None,
+                   help="read the source (issue #, PR # or request) from this file; untrusted text never goes inline")
     p.add_argument("--spec", action="append", default=[])
     p.add_argument("--harness-version", default=None)
     p.add_argument("--catalog", default=None)
@@ -2313,6 +2618,11 @@ def main(argv=None):
     p.add_argument("--reviewer", default=None, choices=FINAL_REVIEWERS,
                    help="final review only: whose verdict this is (default main); each keeps its own state")
     p.add_argument("--merge", default=None, help="task merge only: the merge commit (default HEAD)")
+    p = sub.add_parser("amend-plan")
+    p.add_argument("run")
+    p.add_argument("--plan", required=True)
+    p.add_argument("--ruling", required=True, help="why the plan changed (recorded; shown in the PR)")
+    p.add_argument("--summary", default=None, help="what changed (the plan.amend summary; default: the ruling)")
     p = sub.add_parser("merge-scope")
     p.add_argument("run")
     p.add_argument("--merge", default=None, help="the merge commit (default HEAD)")
@@ -2333,7 +2643,14 @@ def main(argv=None):
         elif c == "start":
             r = start_task(cwd, a.run, a.task)
         elif c == "commit":
-            r = commit_task(cwd, a.run, a.task, a.type, a.subject, a.path, a.round, a.fixes_run)
+            subject = a.subject
+            if a.subject_file:
+                if a.subject is not None:
+                    raise RunError("pass --subject or --subject-file, not both")
+                subject = _read_text_file(a.subject_file, "--subject-file")
+            if subject is None:
+                raise RunError("commit needs a subject; pass --subject TEXT or --subject-file FILE")
+            r = commit_task(cwd, a.run, a.task, a.type, subject, a.path, a.round, a.fixes_run)
         elif c == "accept":
             r = run_acceptance(cwd, a.run, a.task)
         elif c == "reviewed":
@@ -2363,7 +2680,14 @@ def main(argv=None):
         elif c == "lanes-announced":
             r = lanes_announced(cwd)
         elif c == "run-start":
-            r = start_run(cwd, a.run, a.gear, a.klass, a.harness, a.source, a.spec, a.harness_version, a.catalog)
+            source = a.source
+            if a.source_file:
+                if a.source is not None:
+                    raise RunError("pass --source or --source-file, not both")
+                source = _read_text_file(a.source_file, "--source-file")
+            r = start_run(cwd, a.run, a.gear, a.klass, a.harness, source, a.spec, a.harness_version, a.catalog)
+        elif c == "amend-plan":
+            r = amend_plan(cwd, a.run, a.plan, a.ruling, a.summary)
         elif c == "test-harness":
             if a.answer:
                 if not a.run:

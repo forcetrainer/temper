@@ -19,6 +19,7 @@ would be over it, linked specs (last first) are replaced by a pointer to their
 file and sections. Delivered sections, constraints, tests, acceptance and rules
 are never dropped; a brief still over budget says so in its metadata.
 
+With --run RUN, `task` reads the run's pinned plan (sha256 checked), not the working-tree file.
 Config is read from the run's base commit with --run RUN (or --base SHA);
 without either, from the working tree.
 
@@ -29,6 +30,10 @@ CLI:
                         (gear 2: the brief generated from the approved amendment)
   temper_brief.py adhoc --gear 1 --goal TEXT --request TEXT [--spec REF ...] [--file PATH ...] ...
                         (gear 1: no spec section needed; the request is quoted instead)
+
+  --goal-file, --request-file and --tests-file read the same text from a file.
+  Untrusted text (a request, an issue, a fix list from a review) goes in a file,
+  never inline in a shell command, where its quotes could end the argument.
 
 Python 3 standard library only. Every error names its fix.
 """
@@ -410,6 +415,36 @@ def brief_for_task(repo, plan_path, task_id, base=None):
                     title=t["title"], task_id=t["id"], base=base)
 
 
+def _pinned_plan(repo, run_id, plan):
+    """With --run, the brief is built from the run's pinned plan (its sha256 checked),
+    never the working-tree file; `plan` must name the run's plan."""
+    try:
+        st = temper_run._load(temper_run._root(repo), run_id)
+        if not st.get("plan_sha256"):
+            return plan
+        temper_run._plan(st)  # checks the pin's sha256, naming the fix
+    except temper_run.RunError as exc:
+        raise BriefError(str(exc))
+    given = os.path.realpath(plan if os.path.isabs(plan) else os.path.join(repo, plan))
+    if given != os.path.realpath(os.path.join(st["checkout"], st["plan"])):
+        raise BriefError("%s is not run %s's plan (%s); pass that plan, or re-pin with `temper_run.py amend-plan "
+                         "%s --plan %s --ruling <why>`" % (plan, run_id, st["plan"], run_id, plan))
+    return temper_run._pin_path(st)
+
+
+def _text_arg(inline, path, flag):
+    """The text of an option given inline or as a file (`<flag>-file`); never both."""
+    if path is None:
+        return inline
+    if inline is not None:
+        raise BriefError("pass %s or %s-file, not both" % (flag, flag))
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise BriefError("cannot read %s-file %s (%s); write the text to that file (UTF-8) first" % (flag, path, exc))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="temper_brief.py", description="assemble a worker brief (build BU3.1)")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -417,13 +452,16 @@ def main(argv=None):
     p.add_argument("plan")
     p.add_argument("task", type=int)
     q = sub.add_parser("adhoc")
-    q.add_argument("--goal", required=True)
+    q.add_argument("--goal", default=None)
+    q.add_argument("--goal-file", default=None, help="read the goal from this file")
     q.add_argument("--spec", action="append", default=[])
     q.add_argument("--gear", type=int, choices=(1, 2, 3), default=2,
                    help="1: no spec section needed (pass --request); 2 or 3: at least one --spec")
     q.add_argument("--request", default=None, help="gear 1: the user's request, quoted as data")
+    q.add_argument("--request-file", default=None, help="gear 1: read the user's request from this file")
     q.add_argument("--file", action="append", default=[])
-    q.add_argument("--tests", default="")
+    q.add_argument("--tests", default=None)
+    q.add_argument("--tests-file", default=None, help="read the Tests text (e.g. a fix list) from this file")
     q.add_argument("--acceptance", action="append", default=[])
     for x in (p, q):
         x.add_argument("--repo", default=None)
@@ -441,10 +479,16 @@ def main(argv=None):
             except temper_run.RunError as exc:
                 raise BriefError(str(exc))
         if a.cmd == "task":
-            res = brief_for_task(repo, a.plan, a.task, base)
+            plan = _pinned_plan(repo, a.run, a.plan) if a.run else a.plan
+            res = brief_for_task(repo, plan, a.task, base)
         else:
+            a.goal = _text_arg(a.goal, a.goal_file, "--goal")
+            a.request = _text_arg(a.request, a.request_file, "--request")
+            a.tests = _text_arg(a.tests, a.tests_file, "--tests") or ""
+            if not (a.goal or "").strip():
+                raise BriefError("an adhoc brief needs its goal; pass --goal TEXT or --goal-file FILE")
             if a.gear == 1 and not (a.request or "").strip():
-                raise BriefError("a gear 1 brief needs the user's request; pass --request TEXT")
+                raise BriefError("a gear 1 brief needs the user's request; pass --request TEXT or --request-file FILE")
             if a.gear != 1 and a.request is not None:
                 raise BriefError("--request is for gear 1 briefs; pass --gear 1, or drop --request")
             if a.gear != 1 and not a.spec:

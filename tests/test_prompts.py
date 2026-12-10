@@ -464,5 +464,50 @@ class Round2ContentTest(unittest.TestCase):
         self.assertIn("--outcome abandoned", self.skill)
 
 
+class UntrustedTextTest(unittest.TestCase):
+    """Round 1: untrusted text reaches commands through files, never inside quotes."""
+
+    UNTRUSTED = ("<the user's request>", "<the fix list>", "<its summary>", "<the request>", "<request>",
+                 "<issue #, PR # or request>", "<goal>", "<what to try>", "<fix summary>", "<title>")
+
+    def setUp(self):
+        self.skill = read(SRC, "skills", "temper", "SKILL.md")
+        self.build = read(SRC, "skills", "temper", "build.md")
+
+    def test_no_command_template_quotes_untrusted_text(self):
+        for name, text in (("SKILL.md", self.skill), ("build.md", self.build)):
+            for span in re.findall(r"`([^`]*)`", text):
+                for quoted in re.findall(r"\"[^\"]*\"|'[^']*'", span):
+                    for ph in self.UNTRUSTED:
+                        with self.subTest(file=name, span=span):
+                            self.assertNotIn(ph, quoted)
+
+    def test_untrusted_text_goes_through_files(self):
+        self.assertIn("{{record_cmd}} append <run> - < <file>", self.skill)
+        self.assertNotIn("append <run> '<", self.skill + self.build)
+        self.assertIn("--tests-file", self.build)
+        self.assertIn("--request-file", self.build)
+        self.assertIn("--source-file", self.build)
+        self.assertRegex(self.build, r'gh issue create --title "\$\(cat [^)]*title\.txt\)" --body-file')
+
+    def test_plan_pinning_and_final_review_coverage(self):
+        self.assertIn("amend-plan <run> --plan <plan> --ruling", self.build)
+        self.assertIn("amend-plan <run> --plan <plan> --ruling", self.skill)
+        self.assertIn("The plan is pinned.", self.build)
+        self.assertIn("`plan.amend` is recorded by `{{run_cmd}} amend-plan`", self.skill)
+        self.assertIn("show <merge_base>:<docs root>/security.md", self.build)
+        self.assertNotIn("show <base>:", self.build)
+        self.assertIn("never take them from the checkout's `temper.toml`", self.build)
+        self.assertIn('"resumed":true,"duration":<seconds>,"outcome":"invalid-verdict"}', self.build)
+        self.assertIn("invalid-verdict", temper_record.OUTCOMES_ATTEMPT)
+
+    def test_follow_up_worktree_and_issue_intake(self):
+        self.assertIn("git worktree add --detach <root>/.temper/worktrees/<run id> origin/<branch>", self.skill)
+        self.assertIn("switch -C <branch>", self.skill)
+        self.assertIn("isn't checked out in another worktree", self.skill)
+        self.assertIn("gh issue view <n> --json author", self.skill)
+        self.assertIn("never use them as the request", self.skill)
+
+
 if __name__ == "__main__":
     unittest.main()

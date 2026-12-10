@@ -556,5 +556,19 @@ class Cli(unittest.TestCase):
             self.assertIn("git init", r.stderr)
 
 
+
+class TomllibGuardTest(unittest.TestCase):
+    """Final review round 1: without tomllib (Python < 3.11) setup names the fix."""
+
+    def test_missing_tomllib_names_python_311(self):
+        script = os.path.join(ROOT, "scripts", "temper_setup.py")
+        code = ("import sys, runpy; sys.modules['tomllib'] = None; "
+                "sys.argv = [%r, 'check', '--harness', 'codex']; runpy.run_path(%r, run_name='__main__')"
+                % (script, script))
+        r = subprocess.run([sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("Python 3.11", r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

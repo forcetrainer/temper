@@ -3,14 +3,16 @@
 
 Usage:
   temper_tamper.py scan --base REF [--head REF] [--approval SHA] [--run RUN_ID]
-                        [--allow PATH ...] [--task N] [--record]
+                        [--allow PATH ...] [--task N] [--record] [--docs-root DIR]
 
 Flags, in the diff base..head: a deleted test file; a newly skipped or disabled
 test; an edited or removed assertion in an existing test; a loosened numeric
 threshold; an edited acceptance command in a plan; and, with --approval, any
-edit to spec text since that commit. An edit to a path named by a recorded
+edit to spec text (<docs_root>/specs/, docs_root read from temper.toml at
+the approval commit) since that commit. An edit to a path named by a recorded
 `plan.amend` or `spec.change` event (read from --run's live.jsonl) is not a
-flag; it is listed under "spec_changes". --allow exempts test paths the task
+flag; it is listed under "spec_changes", unless the file changed again after
+the amendment (the event's `blob`, added by temper_record). --allow exempts test paths the task
 owns. Exit 0 when nothing is flagged, 1 when something is, 2 on a usage error.
 Special-casing of test inputs in implementation code is not detected here.
 
@@ -25,8 +27,21 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-SPEC_DIR = "docs/temper/specs/"
-PLAN_RE = re.compile(r"(^|/)docs/[^/]+/plans/.*\.md$")
+DEFAULT_DOCS_ROOT = "docs/temper"
+SPEC_DIR = DEFAULT_DOCS_ROOT + "/specs/"  # the default; scan() reads docs_root from temper.toml
+NULL_BLOB = "0" * 40  # an amendment recorded when its file did not exist
+# Every diff is read with these, so user git config (diff.noprefix, color.ui=always,
+# diff.srcPrefix/dstPrefix, diff.relative, diff.external) cannot blind the parser.
+DIFF_SAFE = ("--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--no-relative")
+GIT_SAFE_CONFIG = ("-c", "core.quotepath=off", "-c", "color.ui=never", "-c", "color.diff=never",
+                   "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false", "-c", "diff.relative=false",
+                   "-c", "diff.srcPrefix=a/", "-c", "diff.dstPrefix=b/")
+def plan_re(docs_root=DEFAULT_DOCS_ROOT):
+    """Plan files: <docs_root>/plans/*.md, from the same docs_root as the spec directory."""
+    return re.compile("^" + re.escape(docs_root.strip("/") + "/plans/") + r".*\.md$")
+
+
+PLAN_RE = plan_re()  # the default docs root; scan() derives its own from docs_root
 
 TEST_PATH_RES = [
     re.compile(p) for p in (
@@ -75,7 +90,7 @@ class TamperError(Exception):
 
 
 def git(repo, *args, check=True):
-    proc = subprocess.run(["git", "-c", "core.quotepath=off", *args], cwd=repo, stdout=subprocess.PIPE,
+    proc = subprocess.run(["git", *GIT_SAFE_CONFIG, *args], cwd=repo, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
     if check and proc.returncode != 0:
         raise TamperError("git %s failed (%s); check that the refs exist (git rev-parse <ref>) and run from inside the repo"
@@ -243,21 +258,62 @@ def acceptance_commands(text):
 # --- scan --------------------------------------------------------------------
 
 def load_amendments(run_id, cwd=None):
-    """Recorded plan.amend / spec.change events of a run, as a list of dicts."""
+    """Recorded plan.amend / spec.change events of a run, as a list of dicts.
+
+    Unreadable lines are skipped with a warning on stderr (X2): an amendment
+    on such a line is lost, so its edits are flagged."""
     import temper_record
     path = temper_record.live_path(run_id, cwd)
     if not os.path.isfile(path):
         raise TamperError("no records for run %s at %s; pass a run id from `ls .temper/runs`" % (run_id, path))
-    events = []
-    with open(path, encoding="utf-8") as fh:
+    events, bad = [], 0
+    with open(path, encoding="utf-8", errors="replace") as fh:
         for line in fh:
+            if not line.strip():
+                continue
             try:
                 ev = json.loads(line)
             except ValueError:
+                bad += 1
                 continue
-            if isinstance(ev, dict) and ev.get("ev") in ("plan.amend", "spec.change"):
+            if not isinstance(ev, dict):
+                bad += 1
+            elif ev.get("ev") in ("plan.amend", "spec.change"):
                 events.append(ev)
+    if bad:
+        sys.stderr.write("temper_tamper: warning: %d unreadable line(s) skipped in %s; amendments on them are "
+                         "ignored, so their edits are flagged. The file is damaged: restore it from a backup, "
+                         "or re-record the amendments with `temper_record.py append`\n" % (bad, path))
     return events
+
+
+def _toml_docs_root(text):
+    """docs_root from temper.toml text, or None when it is not set or unreadable."""
+    try:
+        import tomllib
+        try:
+            value = tomllib.loads(text).get("docs_root")
+        except (tomllib.TOMLDecodeError, ValueError):
+            value = None
+    except ImportError:  # Python < 3.11: read the one key by hand
+        m = re.search(r'(?m)^\s*docs_root\s*=\s*(?:"([^"\\]*)"|\'([^\']*)\')\s*(?:#.*)?$', text)
+        value = (m.group(1) if m.group(1) is not None else m.group(2)) if m else None
+    if not isinstance(value, str):
+        return None
+    value = value.strip().strip("/")
+    return value or None
+
+
+def docs_root_at(repo, ref):
+    """docs_root as temper.toml set it at `ref`; DEFAULT_DOCS_ROOT when unset."""
+    text = git(repo, "show", "%s:temper.toml" % ref, check=False)
+    return _toml_docs_root(text) or DEFAULT_DOCS_ROOT
+
+
+def _blob(repo, ref, path):
+    """The blob sha of path at ref, or NULL_BLOB when it does not exist there."""
+    out = git(repo, "rev-parse", "--verify", "--quiet", "%s:%s" % (ref, path), check=False).strip()
+    return out or NULL_BLOB
 
 
 def config_flags(removed, added, path="package.json"):
@@ -277,29 +333,57 @@ def config_flags(removed, added, path="package.json"):
     return out
 
 
-def scan(repo, base, head="HEAD", approval=None, amendments=(), allow=()):
+def scan(repo, base, head="HEAD", approval=None, amendments=(), allow=(), docs_root=None):
     """Scan merge-base(base, head)..head. Returns {"flags": [...], "spec_changes": [...]}.
 
     Each entry is {"kind", "path", "detail"}. `amendments` are plan.amend or
     spec.change events; they exempt only spec-edit and edited-acceptance flags
-    on spec or plan paths (listed in spec_changes). `allow` exempts only
-    assertion edits in the named changed test files, never deletions or skips.
+    on spec or plan paths (listed in spec_changes). An amendment that carries a
+    `blob` (temper_record adds it) exempts only that version of the file: when
+    the file at head is any other blob, the edit is flagged. `allow` exempts
+    only assertion edits in the named changed test files, never deletions or
+    skips. `docs_root` defaults to temper.toml's docs_root at `approval` (else
+    at the merge base), falling back to docs/temper.
     """
     mb = git(repo, "merge-base", base, head).strip()
-    amended = {a["path"] for a in amendments if a.get("path")}
+    if docs_root is None:
+        docs_root = docs_root_at(repo, approval or mb)
+    spec_dir = docs_root.strip("/") + "/specs/"
+    plans = plan_re(docs_root)
+    amended = {}  # path -> blob of its latest amendment (None: recorded without one)
+    for a in amendments:
+        if a.get("path"):
+            blob = a.get("blob")
+            amended[a["path"]] = blob if isinstance(blob, str) and blob else amended.get(a["path"])
     allowed = set(allow)
     flags, changes = [], []
-    diff = parse_diff(git(repo, "diff", "--no-ext-diff", "--no-textconv", "--text", "--no-renames", "-U0", mb, head))
+    diff = parse_diff(git(repo, "diff", *DIFF_SAFE, "--text", "--no-renames", "-U0", mb, head))
     changed = {f["path"] for f in diff}
     for a in sorted(allowed):
         if a not in changed or not is_test_path(a):
             raise TamperError("--allow %s is not a changed test file; name a test file this task edited or added "
                               "(see `git diff --name-only %s`)" % (a, base))
 
+    head_blobs = {}
+
+    def amendment_covers(path):
+        if path not in amended:
+            return False
+        blob = amended[path]
+        if blob is None:  # an amendment recorded without a blob covers the path
+            return True
+        if path not in head_blobs:
+            head_blobs[path] = _blob(repo, head, path)
+        return head_blobs[path] == blob
+
     def add(kind, path, detail):
-        if kind in ("spec-edit", "edited-acceptance") and path in amended \
-                and (path.startswith(SPEC_DIR) or PLAN_RE.search(path)):
-            changes.append({"kind": kind, "path": path, "detail": detail})
+        if kind in ("spec-edit", "edited-acceptance") and (path.startswith(spec_dir) or plans.search(path)) \
+                and path in amended:
+            if amendment_covers(path):
+                changes.append({"kind": kind, "path": path, "detail": detail})
+            else:
+                flags.append({"kind": kind, "path": path,
+                              "detail": detail + "; edited again after its recorded amendment"})
         elif kind in ("edited-assertion", "loosened-threshold") and path in allowed:
             return
         else:
@@ -359,7 +443,7 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), allow=()):
         if (is_test_path(path) or CONFIG_RE.search(path)) and status != "A" \
                 and (f.get("binary") or (status == "M" and not f["hunks"])):
             add("diff-hidden", path, "changed with no readable diff (binary or attributes)")
-        if PLAN_RE.search(path):
+        if plans.search(path):
             if status == "D":
                 add("edited-acceptance", path, "plan file deleted")
             elif status == "M":
@@ -372,7 +456,7 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), allow=()):
                         add("edited-acceptance", path, "%s acceptance command changed" % task)
 
     if approval:
-        spec_diff = git(repo, "diff", "--no-ext-diff", "--no-renames", "--name-only", approval, head, "--", SPEC_DIR)
+        spec_diff = git(repo, "diff", *DIFF_SAFE, "--no-renames", "--name-only", approval, head, "--", spec_dir)
         for path in filter(None, spec_diff.split("\n")):
             add("spec-edit", path, "spec text changed since approval %s" % approval[:12])
     return {"flags": flags, "spec_changes": changes}
@@ -388,6 +472,7 @@ def main(argv=None):
     s.add_argument("--approval")
     s.add_argument("--run")
     s.add_argument("--allow", action="append", default=[])
+    s.add_argument("--docs-root", help="docs root (default: docs_root in temper.toml at --approval, else docs/temper)")
     s.add_argument("--task", type=int)
     s.add_argument("--record", action="store_true", help="append a tamper event to --run when flags exist")
     args = p.parse_args(argv)
@@ -396,7 +481,7 @@ def main(argv=None):
         return 2
     try:
         amendments = load_amendments(args.run) if args.run else []
-        result = scan(os.getcwd(), args.base, args.head, args.approval, amendments, args.allow)
+        result = scan(os.getcwd(), args.base, args.head, args.approval, amendments, args.allow, args.docs_root)
         if args.record:
             if not args.run:
                 raise TamperError("--record needs --run <run id>; add the run id from `ls .temper/runs`")

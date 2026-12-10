@@ -123,9 +123,10 @@ def run_facts(lines):
     events = [l for l in lines if l.get("k") == "e"]
     attempt_total = repeated = 0.0
     reviewed = passed = unknown_findings = unknown_tasks = 0
-    retries = 0
+    retries = verdict_retries = 0
     for t in tasks:
-        retries += _num(t.get("retry")) or 0
+        retries += _num(t.get("retry")) or 0  # acceptance re-runs
+        verdict_retries += _num(t.get("vretry")) or 0  # reviewer dispatches with outcome invalid-verdict
         seen = {}
         has_review = False
         for a in t.get("a", []):
@@ -172,7 +173,8 @@ def run_facts(lines):
         "unknown_outcome_tasks": unknown_tasks,
         "reviewed_tasks": reviewed,
         "first_review_passed": passed,
-        "validation_retries": retries,
+        "acceptance_retries": retries,
+        "verdict_retries": verdict_retries,
         "cold_resumes": _num(head.get("resumes_cold")) or 0,
         "deferrals": _num(head.get("deferrals")) or 0,
         "speedup": _num(head.get("speedup")),
@@ -214,9 +216,14 @@ def resolve_merge(pr, gh="gh", cwd=None):
     return oid, at, None
 
 
+# User git config must not change what git prints here (color, signatures, grep flavour).
+GIT_SAFE_CONFIG = ("-c", "color.ui=never", "-c", "log.showSignature=false", "-c", "grep.patternType=basic",
+                   "-c", "log.decorate=false")
+
+
 def _git(repo, *args):
     try:
-        res = subprocess.run(["git", *args], cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        res = subprocess.run(["git", *GIT_SAFE_CONFIG, *args], cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              universal_newlines=True)
     except OSError:
         return None
@@ -245,7 +252,7 @@ def _merge_time(repo, sha, merged_at):
             pass
     if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
         return None
-    out = _git(repo, "show", "-s", "--format=%ct", "--end-of-options", sha)
+    out = _git(repo, "show", "--no-color", "--no-show-signature", "-s", "--format=%ct", "--end-of-options", sha)
     try:
         return float(out.strip()) if out else None
     except ValueError:
@@ -257,7 +264,7 @@ def escaped_fixes(run_id, repo, merge_time):
     Returns the count, or None when git cannot answer."""
     if not isinstance(run_id, str) or not RUN_ID_RE.fullmatch(run_id):
         return None
-    out = _git(repo, "log", "--all", "--format=%H %ct", "--grep=^Fixes-Run: %s$" % re.escape(run_id))
+    out = _git(repo, "log", "--no-color", "--no-show-signature", "--basic-regexp", "--all", "--format=%H %ct", "--grep=^Fixes-Run: %s$" % re.escape(run_id))
     if out is None:
         return None
     n = 0
@@ -301,7 +308,10 @@ def summarize(all_facts):
         "unknown_outcome_tasks_excluded": sum(f["unknown_outcome_tasks"] for f in facts),
         "machine_minutes_per_task": _ratio(machine / 60.0, tasks),
         "input_tokens_per_task": _ratio(sum(f["tokens_in"] for f in facts), tasks),
-        "validation_retries": sum(f["validation_retries"] for f in facts),
+        "acceptance_retries": sum(f["acceptance_retries"] for f in facts),
+        "verdict_retries": sum(f["verdict_retries"] for f in facts),
+        # Deprecated alias of acceptance_retries, kept while tests.test_audit asserts the old key.
+        "validation_retries": sum(f["acceptance_retries"] for f in facts),
         "cold_resumes": sum(f["cold_resumes"] for f in facts),
         "deferrals": sum(f["deferrals"] for f in facts),
         "median_speedup": round(statistics.median(speedups), 4) if speedups else None,
@@ -420,7 +430,8 @@ def render(result):
         ("machine minutes per task (S7)", "machine_minutes_per_task"),
         ("input tokens per task (S8)", "input_tokens_per_task"),
         ("median parallel speedup (S9)", "median_speedup"),
-        ("validation retries (S5)", "validation_retries"),
+        ("acceptance retries (S5)", "acceptance_retries"),
+        ("verdict retries (S5)", "verdict_retries"),
         ("cold resumes (S4)", "cold_resumes"),
         ("deferrals (Q3)", "deferrals"),
         ("merged runs", "merged_runs"),

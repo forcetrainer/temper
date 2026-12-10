@@ -658,5 +658,17 @@ class MalformedStateTest(DisposeTestBase):
         self.assertIn("malformed", err.getvalue())
 
 
+
+class UserGitConfigTest(DisposeTestBase):
+    """Final review round 1: user diff config does not change which files are the branch's."""
+
+    def test_branch_files_survive_diff_config(self):
+        for key, value in (("diff.noprefix", "true"), ("color.ui", "always"), ("diff.relative", "true"),
+                           ("core.quotepath", "true")):
+            git(self.repo, "config", "--local", key, value)
+        write(self.repo, OLD_OUTSIDE, OLD_TEXT + "# uncommitted\n")
+        self.assertEqual(td.branch_changed_files(self.repo, self.base), {BRANCH_FILE, OLD_OUTSIDE})
+
+
 if __name__ == "__main__":
     unittest.main()

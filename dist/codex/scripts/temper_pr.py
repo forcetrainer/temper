@@ -24,7 +24,8 @@ input JSON file (--input), every key optional:
   advisory (list of {location, summary}), spec_changes (list of text).
 
 CLI:
-  temper_pr.py render <run> [--run EARLIER ...] [--input FILE] [--out FILE] [--title T] [--base BRANCH]
+  temper_pr.py render <run> [--run EARLIER ...] [--input FILE] [--out FILE] [--title T | --title-file F]
+                      [--base BRANCH]
                       [--remote NAME]
     --run (repeatable) names earlier runs on the same PR (flow FL11: each follow-up
     is a new run, and the PR body is updated): their attention items, rulings,
@@ -43,6 +44,20 @@ CLI:
 Tamper flags are read from the run log (`tamper` events, and `tamper ack`
 rulings) and lead Needs your attention, open or accepted. A run branch that
 edits temper.toml is flagged (the run used the base commit's version).
+Blocker events with no task, or whose task has no blocked lane, are listed too.
+
+Approval-class and sensitive-path flags (FL13.2, DM8) are computed here: the
+files changed since merge-base(<remote>/<default>, HEAD) are matched against
+the security file (<docs_root>/security.md) as it is at that merge-base, so
+the branch under review can't relax its own rules. An approval class matches
+by the globs in backticks on its line, else by its name (migrations, CI,
+dependencies, permission or auth rules).
+
+For a run started with `temper_run.py run-start` (the tamper gate on), render
+refuses unless the final tamper scan and every final reviewer's disposition
+cover the current HEAD, or every commit after them is a `docs` commit of this
+run touching only docs_root (as of the run's approved base). Gears 2 and 3 also
+need the main final reviewer's disposition.
 
 Record text is quoted, not trusted: it is flattened to one line, HTML is
 escaped and @-mentions are defused. Python 3 standard library only.
@@ -58,6 +73,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import temper_lint  # noqa: E402
 import temper_record  # noqa: E402
 import temper_run  # noqa: E402
 
@@ -348,7 +364,7 @@ def _open_behind_blocker(run, task):
             and e.get("outcome") in ("fix", "fix-ruling")}
 
 
-def _attention(run, inp, resolved_later=None):
+def _attention(run, inp, resolved_later=None, security=()):
     evs, st = run["events"], run["state"]
     items = []
     for key, e, ack in tamper_status(evs):  # RV8: tamper flags lead the PR
@@ -379,11 +395,27 @@ def _attention(run, inp, resolved_later=None):
                 if behind and behind <= resolved_later:
                     continue  # a later run on this PR fixed what blocked it
                 items.append("**Blocker (task %s):** %s" % (k, clean(lane.get("blocker") or "open blocker")))
-    else:
-        for e in evs:
-            if e.get("ev") == "blocker":
-                items.append("**Blocker%s:** %s" % (" (task %s)" % e["task"] if "task" in e else "",
-                                                    clean(e.get("summary", ""))))
+    # Blocker events no blocked lane backs (final-review blockers have no task) are never dropped.
+    lanes = (st or {}).get("tasks") or {}
+    blocked = {str(k) for k, v in lanes.items() if v.get("status") == "blocked"}
+    cleared = {}  # (task, summary) -> blockers a restart cleared
+    for k, v in lanes.items():
+        for b in v.get("cleared_blockers") or []:
+            cleared[(str(k), b)] = cleared.get((str(k), b), 0) + 1
+    seen_blockers = set()
+    for e in evs:
+        if e.get("ev") != "blocker" or ("task" in e and str(e["task"]) in blocked):
+            continue
+        ck = (str(e.get("task")), e.get("summary"))
+        if "task" in e and cleared.get(ck):
+            cleared[ck] -= 1
+            continue
+        key = (str(e.get("task")), e.get("summary"))
+        if key in seen_blockers:
+            continue
+        seen_blockers.add(key)
+        items.append("**Blocker%s:** %s" % (" (task %s)" % e["task"] if "task" in e else "",
+                                            clean(e.get("summary", ""))))
     for b in _list(inp, "blockers"):
         items.append("**Blocker:** %s" % clean(b))
     for e in evs:
@@ -400,6 +432,7 @@ def _attention(run, inp, resolved_later=None):
     for s in _list(inp, "security_fixes_outside_plan"):
         if s not in seen:
             items.append("**Security fix outside the plan:** %s" % clean(s))
+    items.extend(security)
     for fl in _list(inp, "flags"):
         items.append("**Flag:** %s" % clean(fl))
     out = ["- %s" % i for i in items]
@@ -410,6 +443,182 @@ def _attention(run, inp, resolved_later=None):
         out.append("**Not verified; please check:**")
         out.extend("- [ ] %s" % clean(u) for u in unverified)
     return out or [NOTHING]
+
+
+# --- approval classes and sensitive paths (FL13.2, DM8) -----------------------
+
+# An approval class with no globs on its line is matched by its name.
+CLASS_GLOBS = (
+    (re.compile(r"migrat", re.I), ["**/migrations/**", "**/migrate/**", "**/*migration*"]),
+    (re.compile(r"\bci\b|pipeline|workflow", re.I),
+     [".github/workflows/**", ".github/actions/**", ".gitlab-ci.yml", ".gitlab/**", ".circleci/**",
+      "Jenkinsfile", "azure-pipelines.yml", ".travis.yml", "bitbucket-pipelines.yml", ".buildkite/**"]),
+    (re.compile(r"dependenc", re.I),
+     ["package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "pyproject.toml", "requirements*.txt",
+      "Pipfile", "Pipfile.lock", "poetry.lock", "setup.py", "setup.cfg", "Cargo.toml", "Cargo.lock", "go.mod",
+      "go.sum", "Gemfile", "Gemfile.lock", "composer.json", "pom.xml", "build.gradle*"]),
+    (re.compile(r"permission|auth", re.I),
+     ["**/auth/**", "**/*auth*", "**/*permission*", "**/policies/**", "**/policy/**", "**/rbac/**",
+      "CODEOWNERS", "**/CODEOWNERS", "**/*.rules"]),
+)
+MAX_FLAG_FILES = 10
+
+
+def parse_security(text):
+    """(sensitive globs, [(class name, globs)]) from a security file (DM8)."""
+    sensitive, classes, where = [], [], None
+    for line in text.splitlines():
+        h = re.match(r"^#{2,}\s+(.*?)\s*$", line)
+        if h:
+            title = h.group(1).lower()
+            where = "sensitive" if "sensitive" in title else "classes" if "approval" in title else None
+            continue
+        b = re.match(r"^\s*[-*]\s+(.*)$", line)
+        if not b or where is None:
+            continue
+        globs = [g.strip() for g in re.findall(r"`([^`]+)`", b.group(1)) if g.strip()]
+        if where == "sensitive":
+            sensitive.extend(globs)
+        else:
+            name = re.sub(r"`[^`]*`", "", b.group(1)).strip(" :,-–—") or ", ".join(globs)
+            if not globs:
+                for pat, defaults in CLASS_GLOBS:
+                    if pat.search(name):
+                        globs = list(defaults)
+                        break
+            classes.append((name, globs))
+    return sensitive, classes
+
+
+def _glob_hits(glob, path):
+    """A path matches a security glob; a glob with no `/` matches the file name anywhere."""
+    if temper_lint.glob_to_regex(glob).match(path):
+        return True
+    return "/" not in glob.strip("/") and bool(temper_lint.glob_to_regex(glob).match(path.rsplit("/", 1)[-1]))
+
+
+# The same hardening as temper_tamper: user config can't colour, re-prefix, restrict or
+# sign-annotate what render reads.
+GIT_SAFE = ("-c", "log.showSignature=false", "-c", "color.ui=never", "-c", "color.diff=never",
+            "-c", "core.quotepath=off", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
+            "-c", "diff.relative=false", "-c", "diff.srcPrefix=a/", "-c", "diff.dstPrefix=b/")
+DIFF_SAFE = ("--no-color", "--no-ext-diff", "--no-textconv", "--no-relative")
+
+
+def _git_out(cwd, *args):
+    proc = subprocess.run(["git", *GIT_SAFE, *args], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          env=temper_run._env())
+    return proc.returncode, proc.stdout
+
+
+def security_flags(run, remote="origin"):
+    """Attention lines for sensitive paths touched and approval classes matched, from
+    the security file at merge-base(<remote>/<default>, HEAD)."""
+    st = run["state"]
+    if not st or not os.path.isdir(st.get("checkout", "")):
+        return []
+    co = st["checkout"]
+    try:
+        mb = temper_run._merge_base(st, remote)
+        cfg = temper_run.load_config(co, base=temper_run._config_base(st))
+    except temper_run.RunError as exc:
+        raise PRError(str(exc))
+    if not mb:
+        return ["**Flag:** sensitive paths and approval classes were not checked: no default branch to "
+                "compare with (fetch `%s`, then render again)" % clean(remote)]
+    code, raw = _git_out(co, "show", "%s:%s/security.md" % (mb, cfg["docs_root"]))
+    if code != 0:
+        return []
+    sensitive, classes = parse_security(raw.decode("utf-8", "replace"))
+    code, names = _git_out(co, "diff", *DIFF_SAFE, "--name-only", "-z", "--no-renames", mb, "HEAD")
+    changed = sorted(n for n in names.decode("utf-8", "replace").split("\0") if n)
+    out = []
+
+    def files(paths):
+        shown = ", ".join(_code(p) for p in paths[:MAX_FLAG_FILES])
+        return shown + (" and %d more" % (len(paths) - MAX_FLAG_FILES) if len(paths) > MAX_FLAG_FILES else "")
+
+    hit = [p for p in changed if any(_glob_hits(g, p) for g in sensitive)]
+    if hit:
+        out.append("**Sensitive paths touched** (security file at the merge-base): %s" % files(hit))
+    for name, globs in classes:
+        hit = [p for p in changed if any(_glob_hits(g, p) for g in globs)]
+        if hit:
+            out.append("**Approval class (%s):** %s" % (clean(name), files(hit)))
+    return out
+
+
+# --- the final review must cover what is pushed (FL13) -------------------------
+
+def _commit_info(co, rng):
+    """[(sha, run trailer, task trailer, is merge)] for the commits in rng, oldest first."""
+    code, raw = _git_out(co, "log", "--reverse", "--format=%H%x1f%P%x1f%(trailers:key=Temper-Run,valueonly,"
+                         "separator=%x2C)%x1f%(trailers:key=Temper-Task,valueonly,separator=%x2C)%x1e", rng)
+    if code != 0:
+        raise PRError("`git log %s` failed in %s; check the run checkout" % (rng, co))
+    out = []
+    for rec in raw.decode("utf-8", "replace").split("\x1e"):
+        parts = rec.strip("\n").split("\x1f")
+        if len(parts) == 4:
+            out.append((parts[0], parts[2].strip(), parts[3].strip(), len(parts[1].split()) > 1))
+    return out
+
+
+def check_final_coverage(run, run_id):
+    """Refuse (naming the fix) unless the final tamper scan and every final reviewer's
+    disposition cover HEAD, or only docs-only `docs` commits of this run follow them."""
+    st = run["state"]
+    if not st or not st.get("tamper_gate") or not os.path.isdir(st.get("checkout", "")):
+        return None
+    co = st["checkout"]
+    code, head = _git_out(co, "rev-parse", "HEAD")
+    head = head.decode().strip()
+    scan = ((st.get("tamper_final") or {}).get("tamper") or {}).get("head")
+    rescan = ("run `temper_run.py tamper %s final --approval <approval>` and re-run and dispose the final "
+              "reviewers (`dispose %s final --reviewer ...`) on the current HEAD, then render again" % (run_id, run_id))
+    if not scan:
+        raise PRError("the run has no final tamper scan; %s" % rescan)
+    covered = [("the final tamper scan", scan)]
+    reviews = st.get("final_reviews") or {}
+    states = _dispose_states(run)
+    if st.get("gear") in (2, 3) and "dispose-final-main.json" not in states:  # RV7: gears 2 and 3
+        raise PRError("a gear %s run needs the main final reviewer, and none was disposed; run it and dispose its "
+                      "verdict (`temper_run.py dispose %s final --reviewer main --verdict <file>`), then render "
+                      "again" % (st.get("gear"), run_id))
+    for name in sorted(states):
+        m = re.fullmatch(r"dispose-final-(.+)\.json", name)
+        if m:
+            h = (reviews.get(m.group(1)) or {}).get("head")
+            if not h:
+                raise PRError("the %s final reviewer's disposition records no HEAD; dispose its verdict again "
+                              "(`temper_run.py dispose %s final --reviewer %s --verdict <file>`), then render again"
+                              % (m.group(1), run_id, m.group(1)))
+            covered.append(("the %s final reviewer" % m.group(1), h))
+    try:
+        docs_root = temper_run.load_config(co, base=temper_run._config_base(st))["docs_root"]
+    except temper_run.RunError as exc:
+        raise PRError(str(exc))
+    for what, h in covered:
+        if h == head:
+            continue
+        if _git_out(co, "merge-base", "--is-ancestor", h, "HEAD")[0] != 0:
+            raise PRError("%s covered %s, which is not in the run branch's history any more; %s"
+                          % (what, h[:12], rescan))
+        for sha, rid, task, merge in _commit_info(co, "%s..HEAD" % h):
+            bad = None
+            if merge or rid != run_id or task != "docs":
+                bad = "it is not a docs commit of this run"
+            else:
+                _c, names = _git_out(co, "diff-tree", *DIFF_SAFE, "--no-commit-id", "--name-only", "-r", "-z",
+                                     "--no-renames", sha)
+                outside = [n for n in names.decode("utf-8", "replace").split("\0")
+                           if n and not n.startswith(docs_root + "/")]
+                if outside:
+                    bad = "it touches %s, outside %s/" % (", ".join(outside[:3]), docs_root)
+            if bad:
+                raise PRError("commit %s came after %s and %s, so no final review covers it; %s"
+                              % (sha[:12], what, bad, rescan))
+    return head
 
 
 def _decisions(run):
@@ -532,7 +741,7 @@ def _merge(sections_per_run, empty):
     return out or [empty]
 
 
-def render(run_id, inp=None, cwd=None, earlier=()):
+def render(run_id, inp=None, cwd=None, earlier=(), remote="origin"):
     """The PR body, as markdown. `earlier`: earlier run ids on the same PR (oldest first)."""
     inp = inp or {}
     if not isinstance(inp, dict):
@@ -541,6 +750,8 @@ def render(run_id, inp=None, cwd=None, earlier=()):
     if unknown:
         raise PRError("unknown input key(s) %s; use only %s" % (", ".join(unknown), ", ".join(INPUT_KEYS)))
     run = load_run(run_id, cwd)
+    check_final_coverage(run, run_id)
+    security = security_flags(run, remote)
     olds, missing = [], []
     for rid in dict.fromkeys(r for r in earlier if r != run_id):
         try:
@@ -562,7 +773,8 @@ def render(run_id, inp=None, cwd=None, earlier=()):
                 for state in _dispose_states(r).values():
                     ids |= _identities(state, "resolved")
             later_resolved.append(ids)
-        attention = _merge([_attention(r, i, rs) for r, i, rs in zip(runs, inps, later_resolved)], NOTHING)
+        attention = _merge([_attention(r, i, rs, security if r is run else ())
+                            for r, i, rs in zip(runs, inps, later_resolved)], NOTHING)
         unverified_at = [k for k, line in enumerate(attention) if line == "**Not verified; please check:**"]
         if len(unverified_at) > 1:  # keep one heading
             for k in reversed(unverified_at[:-1]):
@@ -587,7 +799,7 @@ def render(run_id, inp=None, cwd=None, earlier=()):
                   _merge([_deferred(r, i) for r, i in zip(runs, inps)], "None."),
                   summary)
     else:
-        bodies = (_what(inp), _attention(run, inp), _decisions(run), _spec_changes(run, inp),
+        bodies = (_what(inp), _attention(run, inp, security=security), _decisions(run), _spec_changes(run, inp),
                   _advisory(run, inp), _deferred(run, inp), _summary(run, run_id))
     out = []
     for i, (title, body) in enumerate(zip(SECTIONS, bodies), 1):
@@ -605,6 +817,9 @@ def plan_title(run):
     if not plan:
         raise PRError("the run has no plan to take a title from; pass --title")
     path = os.path.join(st.get("checkout", ""), plan)
+    pinned = os.path.join(run["dir"], temper_run.PLAN_PIN)
+    if st.get("plan_sha256") and os.path.isfile(pinned):
+        path = pinned  # the plan the run built, not whatever the file says now
     try:
         with open(path, encoding="utf-8") as fh:
             for line in fh:
@@ -640,6 +855,7 @@ def main(argv=None):
     p.add_argument("--input", default=None)
     p.add_argument("--out", default=None)
     p.add_argument("--title", default=None)
+    p.add_argument("--title-file", default=None, help="read the title from this file (a title from an issue)")
     p.add_argument("--base", default=None)
     p.add_argument("--remote", default="origin")
     p.add_argument("--repo", default=None)
@@ -652,14 +868,24 @@ def main(argv=None):
                     inp = json.load(fh)
             except (OSError, ValueError) as exc:
                 raise PRError("cannot read --input %s (%s); pass a JSON object file" % (a.input, exc))
-        body = render(a.run, inp, a.repo, earlier=a.earlier)
+        body = render(a.run, inp, a.repo, earlier=a.earlier, remote=a.remote)
         if not a.out:
             sys.stdout.write(body)
             return 0
         with open(a.out, "w", encoding="utf-8") as fh:
             fh.write(body)
         run = load_run(a.run, a.repo)
-        title = a.title or plan_title(run)
+        title = a.title
+        if a.title_file:
+            if a.title is not None:
+                raise PRError("pass --title or --title-file, not both")
+            try:
+                with open(a.title_file, encoding="utf-8") as fh:
+                    title = " ".join(fh.read().split())
+            except (OSError, UnicodeDecodeError) as exc:
+                raise PRError("cannot read --title-file %s (%s); write the title to that file first"
+                              % (a.title_file, exc))
+        title = title or plan_title(run)
         res = {"body_file": a.out, "title": title,
                "commands": pr_commands(run, os.path.abspath(a.out), title, a.base, a.remote)}
         if run["lanes"].get("announce"):

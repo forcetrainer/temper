@@ -71,4 +71,4 @@ Findings go through RV3–RV4 and the same fix loop, at most 2 rounds: fixes go 
 
 ## RV10. Second-family reviewer
 
-Optional. Configured as a command that takes the diff and specs and returns a verdict in the schema. Probed at preflight. Off unless configured and responding; its absence is recorded as "not run", never as a pass.
+Optional. Configured as a command that takes the diff and specs and returns a verdict in the schema. Probed at preflight. Off unless configured and responding; its absence is recorded as "not run", never as a pass. With no health command configured, preflight reports it as "found, not checked" ([harness](harness.md) HA5).

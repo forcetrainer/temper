@@ -488,20 +488,22 @@ def check_constraints(path, marker_dir=None):
     empty means the file is valid and every change has a marker."""
     marker_dir = marker_dir or marker_dir_for(path)
     text = _read(path)
-    if text == "":
-        return []
-    try:
-        records = parse_constraints(text)
-    except ConstraintError as exc:
-        return ["[format] " + str(exc)]
-    if not records:  # a title and no entries: empty, unless the markers say entries should be there
+    records = []
+    if text.strip():
+        try:
+            records = parse_constraints(text)
+        except ConstraintError as exc:
+            return ["[format] " + str(exc)]
+    if not records:  # missing, empty, or a title and no entries: fine, unless the markers say entries should be there
         live = _marker_live_ids(marker_dir)
         if live:
+            state = "is missing" if not os.path.exists(path) else "has no constraints"
+            how = "deleted the file" if not os.path.exists(path) else "emptied the file"
             return [
-                "[direct-edit] {} has no constraints, but the approval markers in {} record {} "
-                "as added and never removed. Someone emptied the file by hand. Restore the "
+                "[direct-edit] {} {}, but the approval markers in {} record {} "
+                "as added and never removed. Someone {} by hand. Restore the "
                 "entries (git checkout -- {}), or retire each with temper_memory.py remove "
-                "<id>, which writes the marker.".format(path, marker_dir, ", ".join(live), path)
+                "<id>, which writes the marker.".format(path, state, marker_dir, ", ".join(live), how, path)
             ]
         return []
     problems = list(validate_records(records))

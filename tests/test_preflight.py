@@ -450,5 +450,21 @@ class HardeningTests(unittest.TestCase):
             self.assertIn("gh", data["alerts"])
 
 
+
+class ReviewerUncheckedTest(unittest.TestCase):
+    """Final review round 1: with no health command the reviewer is found, not checked."""
+
+    def test_found_not_checked_without_health_command(self):
+        with Env() as e:
+            r = pf.run_preflight(e.repo, gh=gh_ok, reviewer_cmd="python3")
+            p = probe(r, "reviewer")
+            self.assertIn("found, not checked", p["detail"])
+            self.assertNotIn("respond", p["detail"].split("(")[0])
+            self.assertFalse(r["reviewer_checked"])
+            r = pf.run_preflight(e.repo, gh=gh_ok, reviewer_cmd="python3", reviewer_health="python3 --version")
+            self.assertIn("responds", probe(r, "reviewer")["detail"])
+            self.assertTrue(r["reviewer_checked"])
+
+
 if __name__ == "__main__":
     unittest.main()

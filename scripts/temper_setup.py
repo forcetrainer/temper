@@ -45,7 +45,14 @@ import re
 import shutil
 import subprocess
 import sys
-import tomllib
+
+try:
+    import tomllib
+except ImportError:  # Python < 3.11 (X2: name the fix)
+    sys.stderr.write("setup: this Python (%d.%d) has no tomllib; temper setup needs Python 3.11 or newer. "
+                     "Install Python 3.11+ and re-run setup with it (for example `python3.11 %s ...`)\n"
+                     % (sys.version_info[0], sys.version_info[1], os.path.basename(__file__)))
+    sys.exit(2)
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import temper_models  # noqa: E402

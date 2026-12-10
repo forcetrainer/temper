@@ -386,5 +386,93 @@ class TamperFollowOnTests(TamperFixRoundTests):
         self.assertEqual(sorted(f["path"] for f in self.scan()["flags"]), ["a/package.json", "b/package.json"])
 
 
+
+class HardeningTests(unittest.TestCase):
+    """Final review round 1: user git config, docs_root, amendment blobs, unreadable log lines."""
+
+    def setUp(self):
+        self.cm = temp_git_repo()
+        self.repo = self.cm.__enter__()
+        self.addCleanup(self.cm.__exit__, None, None, None)
+        write(self.repo, "tests/test_x.py", TEST_OLD)
+        write(self.repo, "docs/temper/specs/s.md", "# S\n\nRule one.\n")
+        self.base = commit(self.repo, "base")
+
+    def test_user_diff_config_cannot_blind_the_scan(self):
+        configs = [("diff.noprefix", "true"), ("color.ui", "always"), ("color.diff", "always"),
+                   ("diff.srcPrefix", "x/"), ("diff.dstPrefix", "y/"), ("diff.mnemonicPrefix", "true"),
+                   ("diff.relative", "true")]
+        write(self.repo, "tests/test_x.py", TEST_OLD.replace("0.9", "0.5"))
+        commit(self.repo)
+        for key, value in configs:
+            with self.subTest(config=key):
+                _git(self.repo, "config", "--local", key, value)
+                try:
+                    self.assertEqual(kinds(temper_tamper.scan(self.repo, self.base)), ["loosened-threshold"])
+                finally:
+                    _git(self.repo, "config", "--local", "--unset", key)
+        for key, value in configs:
+            _git(self.repo, "config", "--local", key, value)
+        self.assertEqual(kinds(temper_tamper.scan(self.repo, self.base)), ["loosened-threshold"])
+        script = os.path.join(ROOT, "scripts", "temper_tamper.py")
+        proc = subprocess.run([sys.executable, script, "scan", "--base", self.base], cwd=self.repo,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+
+    def test_spec_dir_comes_from_docs_root_at_approval(self):
+        write(self.repo, "temper.toml", 'docs_root = "docs/forge"\ntest_command = "x"\n')
+        write(self.repo, "docs/forge/specs/f.md", "# F\n\nRule.\n")
+        approval = commit(self.repo, "adopt")
+        write(self.repo, "docs/forge/specs/f.md", "# F\n\nRule, weakened.\n")
+        commit(self.repo)
+        result = temper_tamper.scan(self.repo, approval, approval=approval)
+        self.assertEqual(kinds(result), ["spec-edit"])
+        self.assertEqual(result["flags"][0]["path"], "docs/forge/specs/f.md")
+        # changing docs_root after approval does not move the watched directory
+        write(self.repo, "temper.toml", 'docs_root = "elsewhere"\n')
+        commit(self.repo)
+        self.assertEqual(kinds(temper_tamper.scan(self.repo, approval, approval=approval)), ["spec-edit"])
+        # an explicit docs_root wins; the old signature still defaults to docs/temper without a temper.toml
+        self.assertEqual(temper_tamper.scan(self.repo, approval, approval=approval, docs_root="docs/temper")["flags"], [])
+        self.assertEqual(temper_tamper.docs_root_at(self.repo, self.base), "docs/temper")
+
+    def test_amendment_exempts_only_the_version_recorded(self):
+        import temper_record
+        run = temper_record.new_run("t", cwd=self.repo)
+        write(self.repo, "docs/temper/specs/s.md", "# S\n\nRule one, amended.\n")
+        ev = temper_record.append_event(run, {"ev": "spec.change", "path": "docs/temper/specs/s.md"}, cwd=self.repo)
+        self.assertRegex(ev["blob"], r"^[0-9a-f]{40}$")
+        commit(self.repo)
+        amend = temper_tamper.load_amendments(run, self.repo)
+        result = temper_tamper.scan(self.repo, self.base, approval=self.base, amendments=amend)
+        self.assertEqual(result["flags"], [])
+        self.assertEqual([c["kind"] for c in result["spec_changes"]], ["spec-edit"])
+        write(self.repo, "docs/temper/specs/s.md", "# S\n\nRule one, amended, then weakened.\n")
+        commit(self.repo)
+        result = temper_tamper.scan(self.repo, self.base, approval=self.base, amendments=amend)
+        self.assertEqual(kinds(result), ["spec-edit"])
+        self.assertIn("after its recorded amendment", result["flags"][0]["detail"])
+        self.assertEqual(result["spec_changes"], [])
+        # a later amendment of the new version covers it again
+        temper_record.append_event(run, {"ev": "spec.change", "path": "docs/temper/specs/s.md"}, cwd=self.repo)
+        amend = temper_tamper.load_amendments(run, self.repo)
+        self.assertEqual(temper_tamper.scan(self.repo, self.base, approval=self.base, amendments=amend)["flags"], [])
+
+    def test_unreadable_live_log_lines_warn_with_the_fix(self):
+        import io
+        import temper_record
+        from contextlib import redirect_stderr
+        run = temper_record.new_run("t", cwd=self.repo)
+        temper_record.append_event(run, {"ev": "spec.change", "path": "docs/temper/specs/s.md"}, cwd=self.repo)
+        with open(temper_record.live_path(run, self.repo), "a", encoding="utf-8") as fh:
+            fh.write("{not json\n")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            events = temper_tamper.load_amendments(run, self.repo)
+        self.assertEqual(len(events), 1)
+        self.assertIn("1 unreadable line", err.getvalue())
+        self.assertIn("restore it from a backup", err.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

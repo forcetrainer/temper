@@ -4,15 +4,15 @@ description: Set up temper in this repo: scaffold the docs, or adopt a forge rep
 
 # setup
 
-You are running temper's one-time (re-runnable) setup. Speak plainly (X4). {{path_intro}} All the work is done by temper's `temper_setup.py` script. Always pass `--harness {{harness}}`, and `--repo` set to the user's repo root.
+You are running temper's one-time (re-runnable) setup. Speak plainly (X4). {{path_intro}} All the work is done by temper's `temper_setup.py` script. Always pass `--harness {{harness}}`, and `--repo <repo root>` set to the user's repo root (`git rev-parse --show-toplevel`), on every command.
 
 ## Steps
 
-1. Show the user what setup will do: run `{{setup_cmd}} plan --harness {{harness}}`. Repeat its output to the user in plain words: which files it adds, what it inserts into existing specs (adoption only), and, on Codex, which agent and rules files it installs into `.codex/`.
+1. Show the user what setup will do: run `{{setup_cmd}} plan --harness {{harness}} --repo <repo root>`. Repeat its output to the user in plain words: which files it adds, what it inserts into existing specs (adoption only), and, on Codex, which agent and rules files it installs into `.codex/`.
 2. If it refuses (a forge run is in progress, the tree is not clean, a path is missing), tell the user why and the fix it names. Do not work around the refusal.
 3. Ask the user to agree. The security file seed (`security.md` in the docs root) is a proposal: offer to edit it before you apply, if they want to.
 4. **Branch first.** Setup's changes reach the default branch only through a PR, so before applying, check the current branch (`git branch --show-current`). If it is the default branch, switch to a new branch: `git switch -c temper/setup`. If `temper/setup` already exists (a re-run of setup): when it is the branch checked out, reuse it; otherwise make `temper/setup-<YYYYMMDD>` (today's date) instead. Apply refuses to commit an adoption on the default branch and names this fix.
-5. Apply: `{{setup_cmd}} apply --harness {{harness}}`. Adoption of a forge repo is one commit that only adds; it leaves `docs/forge/` where it is. Setup never merges, and never edits harness settings or permissions.
+5. Apply: `{{setup_cmd}} apply --harness {{harness}} --repo <repo root>`. Adoption of a forge repo is one commit that only adds; it leaves `docs/forge/` where it is. Setup never merges, and never edits harness settings or permissions.
 6. Read the probe results it prints. For each failure, give the cause (sandbox, network or auth) and the narrowest fix and where it goes, exactly as printed. Do not apply a fix yourself. End with: "Re-run {{invoke_prefix}}{{skill.setup}} to confirm."
 7. Tell the user the detected test command and CI config were recorded in `temper.toml`, and that they can edit it.
 8. End by telling the user plainly: **setup's changes must be committed and pushed to the default branch before the first run.** A run's checkout is made from `origin/<default branch>`, so without them it has no `.temper/` ignore rule and preflight stops. Offer to do it for them, on the setup branch from step 4 (never on the default branch): for a scaffold, stage exactly the files setup added or changed (`git add -- <file> ...`) and commit them (`git commit -m "chore: set up temper"`), while an adoption already made its one commit there; then push that branch (`git push -u origin <setup branch>`) and open a PR (`gh pr create --fill`). Never commit to the default branch itself, and never merge: the user merges the PR, then starts their first run.

@@ -30,6 +30,10 @@
     "task": {
       "type": "integer",
       "minimum": 1
+    },
+    "blob": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$"
     }
   },
   "oneOf": [
@@ -629,6 +633,9 @@
         "path": {
           "$ref": "#/$defs/path"
         },
+        "blob": {
+          "$ref": "#/$defs/blob"
+        },
         "summary": {
           "$ref": "#/$defs/summary"
         }
@@ -658,6 +665,9 @@
         },
         "path": {
           "$ref": "#/$defs/path"
+        },
+        "blob": {
+          "$ref": "#/$defs/blob"
         },
         "summary": {
           "$ref": "#/$defs/summary"

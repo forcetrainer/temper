@@ -291,5 +291,32 @@ class CliTest(MemoryTestCase):
         self.assertIn("[direct-edit]", result.stderr)
 
 
+
+class MissingOrEmptiedFileTest(TitledFileTest):
+    """Final review round 1: a missing or emptied file is checked against the markers too."""
+
+    def test_deleted_file_with_marked_entries_is_a_direct_edit(self):
+        self.add(make_constraint(1))
+        os.remove(self.path)
+        problems = tm.check_constraints(self.path, self.marker_dir)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("[direct-edit]", problems[0])
+        self.assertIn("is missing", problems[0])
+        self.assertIn(make_constraint(1).id, problems[0])
+
+    def test_zero_byte_file_with_marked_entries_is_a_direct_edit(self):
+        self.add(make_constraint(1))
+        self.write("")
+        problems = tm.check_constraints(self.path, self.marker_dir)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("has no constraints", problems[0])
+
+    def test_missing_file_with_no_live_markers_is_clean(self):
+        self.add(make_constraint(1))
+        tm.remove_constraint(self.path, make_constraint(1).id, self.marker_dir)
+        self.assertFalse(os.path.exists(self.path))
+        self.assertEqual(tm.check_constraints(self.path, self.marker_dir), [])
+
+
 if __name__ == "__main__":
     unittest.main()
