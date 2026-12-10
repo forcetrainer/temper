@@ -316,6 +316,64 @@ class CodexNoClobber(unittest.TestCase):
                         os.path.isfile(os.path.join(ts.default_dist(), "plugin.json")))
 
 
+class Symlinks(unittest.TestCase):
+    def outside(self):
+        d = tempfile.mkdtemp(prefix="temper-outside-")
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        return d
+
+    def listing(self, d):
+        return sorted(os.listdir(d))
+
+    def test_symlinked_docs_dir_pointing_outside_is_refused_before_any_write(self):
+        with temp_git_repo() as repo:
+            out = self.outside()
+            os.makedirs(os.path.join(repo, "docs"))
+            os.symlink(out, os.path.join(repo, "docs", "temper"))
+            with self.assertRaises(ts.SetupError) as cm:
+                run_setup(repo)
+            self.assertIn("outside the repo", str(cm.exception))
+            self.assertEqual(self.listing(out), [])
+            self.assertFalse(os.path.exists(os.path.join(repo, "temper.toml")))
+
+    def test_dangling_symlink_at_a_target_path_is_refused(self):
+        with temp_git_repo() as repo:
+            out = self.outside()
+            os.symlink(os.path.join(out, "gone.toml"), os.path.join(repo, "temper.toml"))
+            with self.assertRaises(ts.SetupError) as cm:
+                run_setup(repo)
+            self.assertIn("symbolic link", str(cm.exception))
+            self.assertEqual(self.listing(out), [])
+            self.assertFalse(os.path.exists(os.path.join(repo, "docs")))
+
+    def test_symlinked_codex_agents_dir_is_refused(self):
+        with temp_git_repo() as repo, tempfile.TemporaryDirectory() as tmp:
+            out = self.outside()
+            os.makedirs(os.path.join(repo, ".codex"))
+            os.symlink(out, os.path.join(repo, ".codex", "agents"))
+            write(tmp, "catalog.json", json.dumps(CATALOG))
+            d = CodexInstall.dist(self, tmp)
+            with self.assertRaises(ts.SetupError):
+                run_setup(repo, "codex", dist=d, catalog=os.path.join(tmp, "catalog.json"))
+            self.assertEqual(self.listing(out), [])
+
+    def test_symlinked_spec_during_adoption_is_refused(self):
+        with temp_git_repo() as repo:
+            out = self.outside()
+            target = os.path.join(out, "real.md")
+            write(out, "real.md", "# Real\n\n## B\n\nx\n")
+            os.makedirs(os.path.join(repo, "docs/forge/specs"))
+            os.symlink(target, os.path.join(repo, "docs/forge/specs/linked.md"))
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "x")
+            with self.assertRaises(ts.SetupError) as cm:
+                run_setup(repo)
+            self.assertIn("linked.md", str(cm.exception))
+            self.assertIn("regular file", str(cm.exception))
+            self.assertEqual(read(out, "real.md"), "# Real\n\n## B\n\nx\n")
+            self.assertFalse(os.path.exists(os.path.join(repo, "temper.toml")))
+
+
 class SecuritySeed(unittest.TestCase):
     def test_seed_covers_dm8_default_sensitive_paths(self):
         for needle in ("auth", "session", "api", "handlers", "templates", "logging", "secrets",

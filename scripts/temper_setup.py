@@ -336,6 +336,7 @@ def make_plan(repo, harness, dist=None, catalog=None):
         else:
             adds[rel] = text
     notes += cnotes
+    _check_all_dests(repo, set(adds) | set(edits) | ({".gitignore"} if ignore else set()))
     if mode == "adopt" and (adds or edits or ignore):
         running = forge_in_progress(repo)
         if running:
@@ -394,21 +395,61 @@ def format_plan(plan):
     return "\n".join(out)
 
 
+
+# ---------- safe destinations ----------
+
+def _check_dest(repo, rel, existing_ok=False):
+    """Refuse a destination that is, or sits under, a symlink leaving the repo.
+    A symlink at the destination itself is always refused (a dangling one counts)."""
+    real_repo = os.path.realpath(repo)
+    path = os.path.join(repo, rel)
+    if os.path.islink(path):
+        raise SetupError("%s is a symbolic link; setup will not write through it. Replace it with a "
+                         "regular file (or remove it), then re-run setup" % rel)
+    anc = os.path.dirname(path)
+    while anc and not os.path.lexists(anc):
+        anc = os.path.dirname(anc)
+    real = os.path.realpath(anc) if anc else ""
+    if real != real_repo and not real.startswith(real_repo + os.sep):
+        raise SetupError("%s would be written outside the repo (a parent folder is a symbolic link to "
+                         "%s). Replace that link with a real folder inside the repo, then re-run setup"
+                         % (rel, real))
+
+
+def _check_all_dests(repo, plan_paths):
+    for rel in sorted(plan_paths):
+        _check_dest(repo, rel)
+
+
+def _write_new(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+def _write_existing(path, text, append=False):
+    flags = os.O_WRONLY | os.O_NOFOLLOW if hasattr(os, "O_NOFOLLOW") else os.O_WRONLY
+    flags |= os.O_APPEND if append else os.O_TRUNC
+    if append:
+        flags |= os.O_CREAT
+    fd = os.open(path, flags, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+
 # ---------- apply ----------
 
 def apply_plan(repo, plan):
     written = []
     if not (plan["adds"] or plan["edits"] or plan["append_ignore"]):
         return written
+    _check_all_dests(repo, set(plan["adds"]) | set(plan["edits"]) |
+                     ({".gitignore"} if plan["append_ignore"] else set()))
     for rel, text in plan["adds"].items():
-        path = os.path.join(repo, rel)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(text)
+        _write_new(os.path.join(repo, rel), text)
         written.append(rel)
     for rel, text in plan["edits"].items():
-        with open(os.path.join(repo, rel), "w", encoding="utf-8") as fh:
-            fh.write(text)
+        _write_existing(os.path.join(repo, rel), text)
         written.append(rel)
     if plan["append_ignore"]:
         gi = os.path.join(repo, ".gitignore")
@@ -416,9 +457,8 @@ def apply_plan(repo, plan):
         if os.path.exists(gi):
             with open(gi, encoding="utf-8") as fh:
                 existing = fh.read()
-        with open(gi, "a", encoding="utf-8") as fh:
-            fh.write(("" if not existing or existing.endswith("\n") else "\n") +
-                     "# temper run records (local only)\n.temper/\n")
+        _write_existing(gi, ("" if not existing or existing.endswith("\n") else "\n") +
+                        "# temper run records (local only)\n.temper/\n", append=True)
         written.append(".gitignore")
     if plan["mode"] == "adopt":
         paths = sorted(set(written))
