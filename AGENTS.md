@@ -17,7 +17,7 @@ is done by temper's skills, agents and scripts.
 - Design record: `docs/design/successor-design.md`.
 - User guide: `docs/guide/`.
 - Source: `src/` (skills and agent prompts); `scripts/` (shared Python scripts);
-  `schemas/` (JSON schemas); `build/` (generated plugin trees, never hand-edited);
+  `schemas/` (JSON schemas); `build/` (the generator, `build/generate.py`); `dist/` (generated plugin trees, never hand-edited; run `python3 build/generate.py`);
   `tests/`.
 
 ## How to test
