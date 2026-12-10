@@ -16,7 +16,7 @@ Answer later, without transcripts: where time and tokens went, what stopped and 
 
 ## RC3. Writing
 
-1. Only through `temper_record.py append <event-json>`, which validates against `schemas/event.json` and exits non-zero with the reason on an invalid event (X2).
+1. Only through `temper_record.py append <run-id> <event-json | ->` (`-` reads the event from stdin), which validates against `schemas/event.json` and exits non-zero with the reason on an invalid event (X2).
 2. Never recorded: command output, environment values, file contents, briefs, prompts, transcripts. Allowed: ids, counts, durations, paths, enum values, and short summaries (≤ 100 characters).
 3. Every line carries `v` (schema version).
 
