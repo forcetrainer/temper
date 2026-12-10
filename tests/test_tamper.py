@@ -334,5 +334,49 @@ class TamperFixRound2Tests(TamperFixRoundTests):
         self.assertEqual([(f["kind"], f["path"]) for f in self.scan()["flags"]], [("deleted-test", name)])
 
 
+class TamperFollowOnTests(TamperFixRoundTests):
+    def test_f_gitattributes_cannot_hide_test_edits(self):
+        write(self.repo, ".gitattributes", "tests/* -diff\n")
+        self.base = commit(self.repo)
+        self.edit("tests/test_x.py", "), 3)", "), 4)")
+        write(self.repo, ".gitattributes", "tests/* binary\n")
+        commit(self.repo)
+        k = kinds(self.scan())
+        self.assertIn("edited-assertion", k)
+        self.assertIn("diff-hidden", k)
+
+    def test_f_gitattributes_change_is_flagged(self):
+        write(self.repo, ".gitattributes", "*.md -diff\n")
+        commit(self.repo)
+        self.assertEqual(kinds(self.scan()), ["diff-hidden"])
+
+    def test_f_nul_test_file_still_scanned(self):
+        with open(os.path.join(self.repo, "tests/test_bin.py"), "wb") as fh:
+            fh.write(b"def test_b():\n    assert 1\n")
+        self.base = commit(self.repo)
+        with open(os.path.join(self.repo, "tests/test_bin.py"), "wb") as fh:
+            fh.write(b"\x00def test_b():\n    pass\n")
+        commit(self.repo)
+        self.assertIn("edited-assertion", kinds(self.scan()))  # --text reads NUL-containing files as text
+
+    def test_f_added_runner_config(self):
+        write(self.repo, "sub/pytest.ini", "[pytest]\naddopts = --deselect a::b\n")
+        write(self.repo, "sub/jest.config.js", "module.exports = { testPathIgnorePatterns: ['x'] };\n")
+        write(self.repo, "sub2/package.json", '{"scripts": {"test": "jest"}}\n')
+        commit(self.repo)
+        flags = self.scan()["flags"]
+        self.assertEqual(sorted(f["path"] for f in flags), ["sub/jest.config.js", "sub/pytest.ini"])
+
+    def test_f_added_config_with_coverage_threshold_is_fine(self):
+        write(self.repo, "sub/jest.config.js", "module.exports = { coverageThreshold: { global: { branches: 10 } } };\n")
+        commit(self.repo)
+        self.assertEqual(self.scan()["flags"], [])
+
+    def test_f_deleted_runner_config(self):
+        os.remove(os.path.join(self.repo, "pytest.ini"))
+        commit(self.repo)
+        self.assertEqual(kinds(self.scan()), ["skipped-test"])
+
+
 if __name__ == "__main__":
     unittest.main()

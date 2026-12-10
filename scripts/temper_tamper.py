@@ -122,6 +122,8 @@ def parse_diff(text):
             hunk = None
         elif cur is None:
             continue
+        elif hunk is None and line.startswith("Binary files "):
+            cur["binary"] = True
         elif hunk is None and line.startswith("new file mode"):
             cur["status"] = "A"
         elif hunk is None and line.startswith("deleted file mode"):
@@ -287,7 +289,7 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), allow=()):
     amended = {a["path"] for a in amendments if a.get("path")}
     allowed = set(allow)
     flags, changes = [], []
-    diff = parse_diff(git(repo, "diff", "--no-ext-diff", "--no-renames", "-U0", mb, head))
+    diff = parse_diff(git(repo, "diff", "--no-ext-diff", "--no-textconv", "--text", "--no-renames", "-U0", mb, head))
     changed = {f["path"] for f in diff}
     for a in sorted(allowed):
         if a not in changed or not is_test_path(a):
@@ -341,10 +343,22 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), allow=()):
                             if gone and (name, old) not in reported:
                                 reported.add((name, old))
                                 add("deleted-test", path, "test no longer defined: " + old.strip()[:60])
-        elif CONFIG_RE.search(path) and status == "M":
-            for removed, added, _ in f["hunks"]:
-                for kind, detail in config_flags(removed, added, path):
-                    add(kind, path, detail)
+        elif CONFIG_RE.search(path):
+            if status == "D":
+                add("skipped-test", path, "test runner config deleted")
+            elif not (status == "A" and os.path.basename(path) == "package.json"):
+                for removed, added, _ in f["hunks"]:
+                    if status == "A":  # nothing to compare with: only deselection counts
+                        kinds_ = [k for k in config_flags([], added, path)]
+                    else:
+                        kinds_ = config_flags(removed, added, path)
+                    for kind, detail in kinds_:
+                        add(kind, path, detail)
+        if os.path.basename(path) == ".gitattributes":
+            add("diff-hidden", path, ".gitattributes changed: it can hide diffs from review")
+        if (is_test_path(path) or CONFIG_RE.search(path)) and status != "A" \
+                and (f.get("binary") or (status == "M" and not f["hunks"])):
+            add("diff-hidden", path, "changed with no readable diff (binary or attributes)")
         if PLAN_RE.search(path):
             if status == "D":
                 add("edited-acceptance", path, "plan file deleted")
