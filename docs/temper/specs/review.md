@@ -21,7 +21,7 @@ No agent reviews work it wrote. Every reviewer is a fresh agent at the reviewed 
 
 ## RV4. Disposition
 
-`temper_dispose.py` decides; the reviewer's labels don't. Rows apply in this order, first match wins: evidence gate; `human_action` (alert, and the finding is also dispositioned by the rows below); `security` (fix, or a real fork when `breaks_relied_behaviour`); then effect × location. The script owns finding identity across rounds (location plus summary hash) and refuses to mark a finding resolved without a new review that no longer reports it.
+`temper_dispose.py` decides; the reviewer's labels don't. Rows apply in this order, first match wins: evidence gate; `human_action` (alert, and the finding is also dispositioned by the rows below); `security` (fix, or a real fork when `breaks_relied_behaviour`); then effect × location. The script owns finding identity across rounds (file plus summary hash; the line only tells apart findings that share a file and summary, so a line shift never resolves a finding) and refuses to mark a finding resolved without a new review that no longer reports it.
 
 | Finding | Location | Outcome |
 |---|---|---|
