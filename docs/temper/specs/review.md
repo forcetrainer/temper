@@ -54,14 +54,14 @@ Runs after the last task lands. In parallel, all read-only:
 2. **Security pass** (RV9.2), when triggered.
 3. **Second-family reviewer** (RV10), when configured and responding.
 4. **Dependency audit** (the ecosystem's own tool) when package files changed.
-5. **Tamper scan** over the whole change (RV8), including edits to spec text or acceptance criteria since approval.
+5. **Tamper scan** over the whole change (RV8), including edits to spec text or acceptance criteria since approval. After a follow-up's reviewed merge ([flow](flow.md) FL11.4), the whole change is the run's work since that merge.
 6. **The full test suite,** plus the project's CI commands if `setup` found them.
 
 Findings go through RV3–RV4 and the same fix loop, at most 2 rounds: fixes go to a fresh worker at the plan's highest tier (a task's worker is resumed only when the fixes fall within that task and its session still exists); the final reviewers are resumed to verify. Real defects still open become PR blockers. Things that couldn't be verified go on the PR's unverified list. Then doc-sync ([docs-model](docs-model.md) DM6).
 
 ## RV8. Tamper scan
 
-`temper_tamper.py` flags, in a diff: deleted, skipped or disabled tests; edits to existing tests outside the task's spec sections; loosened assertions or thresholds; edits to acceptance commands; special-casing of test inputs in implementation code (best effort). Edits that match a recorded `plan.amend` or `spec.change` event are not flags; they are listed in Spec changes. Other flags in the task loop are findings with effect `behaviour`; flags at final review lead the PR.
+`temper_tamper.py` flags, in a diff: deleted, skipped or disabled tests; edits to existing tests outside the task's spec sections; loosened assertions or thresholds; edits to acceptance commands; special-casing of test inputs in implementation code (best effort). Edits that match a recorded `plan.amend` or `spec.change` event are not flags; they are listed in Spec changes. Other flags in the task loop are not disposition findings: they block landing the lane until a re-scan of the task is clean or a `tamper-ack` ruling accepts them ([build](build.md) BU6.5). Flags at final review lead the PR.
 
 ## RV9. Security
 

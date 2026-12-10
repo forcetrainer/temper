@@ -72,6 +72,23 @@ class GenerateTest(unittest.TestCase):
         self.assertNotIn("tools", t)
         self.assertFalse(os.path.exists(os.path.join(self.dist, "codex", "agents", "worker.md")))
 
+    def test_agent_prefix_per_harness(self):
+        src = os.path.join(self.tmp, "src")
+        shutil.copytree(FIXTURE_SRC, src)
+        with open(os.path.join(src, "harness.toml"), "a", encoding="utf-8") as fh:
+            fh.write('\n[codex.agents]\nprefix = "temper-"\n')
+        r = run("--src", src, "--dist", self.dist)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(os.path.join(self.dist, "codex", "agents", "temper-worker.toml"), "rb") as fh:
+            self.assertEqual(tomllib.load(fh)["name"], "temper-worker")
+        self.assertFalse(os.path.exists(os.path.join(self.dist, "codex", "agents", "worker.toml")))
+        self.assertTrue(self.read("claude-code", "agents", "worker.md").startswith("---\nname: worker\n"))
+        with open(os.path.join(src, "harness.toml"), "a", encoding="utf-8") as fh:
+            fh.write('suffix = "x"\n')
+        r = run("--src", src, "--dist", self.dist)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("only `prefix`", r.stdout + r.stderr)
+
     def test_rules_only_for_codex(self):
         self.gen()
         self.assertIn("# codex", self.read("codex", "rules", "default.rules"))

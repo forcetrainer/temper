@@ -602,6 +602,30 @@ class InitTests(unittest.TestCase):
             self.assertIn("plan", bad.stderr)
 
 
+class GearOneInitTests(unittest.TestCase):
+    """Gears 1 and 2 run from an ignored one-task plan; gear 1 may name no spec section (FL2)."""
+
+    def test_gear_one_plan_needs_no_spec_section_and_status_shows_the_base(self):
+        with temp_git_repo() as repo:
+            repo = os.path.realpath(repo)
+            write(os.path.join(repo, ".gitignore"), ".temper/\n")
+            g(repo, "add", ".gitignore")
+            g(repo, "commit", "-q", "-m", "ignore")
+            g(repo, "switch", "-q", "-c", "run-branch")
+            base = g(repo, "rev-parse", "HEAD").strip()
+            plan = plan_text([simple(1)]).replace("- **Spec:** [build#BU5]", "- **Spec:** none (gear 1)")
+            run = temper_record.new_run("typo", cwd=repo)
+            path = ".temper/plan-%s.md" % run
+            write(os.path.join(repo, path), plan)
+            with self.assertRaises(tr.RunError) as cm:
+                tr.init_run(repo, run, path, lanes=1, gear=3)
+            self.assertIn("Spec has no", str(cm.exception))
+            res = tr.init_run(repo, run, path, lanes=1, gear=1)
+            self.assertEqual(res["base"], base)
+            st = tr.status(repo, run)
+            self.assertEqual((st["base"], st["plan"], st["gear"]), (base, path, 1))
+
+
 def lane_of(r, n):
     return tr.status(r.repo, r.run)["tasks"][str(n)]
 
@@ -1131,6 +1155,202 @@ class FinalCheckTests(unittest.TestCase):
             self.assertIn("git branch -m %s" % clash, str(cm.exception))
             self.assertEqual(g(r.repo, "rev-parse", clash).strip(), r.base)  # not overwritten
             self.assertEqual(g(r.repo, "rev-parse", "temper/%s/task-2" % r.run).strip(), c2)
+
+
+def _style(loc, quote, summary):
+    return {"findings": [{"location": loc, "evidence": {"quote": quote, "trigger": "always"}, "effect": "style",
+                          "severity": "low", "summary": summary, "security": False, "human_action": False,
+                          "breaks_relied_behaviour": False}]}
+
+
+class Round2Tests(unittest.TestCase):
+    """Task 14 fix round 2: acceptance gate, per-reviewer final state, merge review and scope."""
+
+    def test_commit_needs_a_passing_acceptance_on_exactly_that_tree(self):
+        with Run([simple(1, acceptance=["test -f f1.txt"])], accept_gate=True) as r:
+            lane = tr.start_task(r.repo, r.run, 1)
+            with self.assertRaises(tr.RunError) as cm:
+                r.do(1, {"f1.txt": "one\n"})
+            self.assertIn("accept", str(cm.exception))
+            self.assertTrue(tr.run_acceptance(r.repo, r.run, 1)["ok"])
+            write(os.path.join(lane["path"], "f1.txt"), "changed after acceptance\n")
+            with self.assertRaises(tr.RunError) as cm:
+                tr.commit_task(r.repo, r.run, 1, "feat", "one", ["f1.txt"])
+            self.assertIn("changed since its last passing acceptance", str(cm.exception))
+            os.remove(os.path.join(lane["path"], "f1.txt"))
+            self.assertFalse(tr.run_acceptance(r.repo, r.run, 1)["ok"])
+            write(os.path.join(lane["path"], "f1.txt"), "one\n")
+            with self.assertRaises(tr.RunError):  # the last acceptance failed
+                tr.commit_task(r.repo, r.run, 1, "feat", "one", ["f1.txt"])
+            acc = tr.run_acceptance(r.repo, r.run, 1)
+            self.assertTrue(acc["ok"])
+            tr.commit_task(r.repo, r.run, 1, "feat", "one", ["f1.txt"])
+            self.assertEqual(g(lane["path"], "rev-parse", "HEAD^{tree}").strip(), acc["tree"])
+
+    def test_dispatch_failed_records_allowlisted_tokens(self):
+        with Run([simple(1)]) as r:
+            tr.start_task(r.repo, r.run, 1)
+            tr.dispatch_failed(r.repo, r.run, 1, "stall")
+            ev = events(r.repo, r.run, "dispatch")[-1]
+            self.assertEqual((ev["role"], ev["outcome"]), ("builder", "stall"))
+            self.assertIn(ev["role"], temper_record.ROLES)
+            self.assertIn(ev["outcome"], temper_record.OUTCOMES_ATTEMPT)
+
+    def _landed(self, r):
+        tr.start_task(r.repo, r.run, 1)
+        r.do(1, {"f1.txt": "one\n"})
+        tr.finish_task(r.repo, r.run, 1)
+        tr.land(r.repo, r.run)
+
+    def test_each_final_reviewer_keeps_its_own_state(self):
+        with Run([simple(1)]) as r:
+            self._landed(r)
+            tr.dispose_review(r.repo, r.run, "final", _style("f1.txt:1", "one", "nit"), reviewer="main")
+            out = tr.dispose_review(r.repo, r.run, "final", {"findings": []}, reviewer="security")
+            self.assertEqual(out.get("resolved", []), [])
+            d = temper_record.run_dir(r.run, r.repo)
+            with open(os.path.join(d, "dispose-final-main.json"), encoding="utf-8") as fh:
+                main = json.load(fh)
+            self.assertEqual([e["status"] for e in main["findings"].values()], ["open"])
+            self.assertTrue(os.path.exists(os.path.join(d, "dispose-final-security.json")))
+            with self.assertRaises(tr.RunError):
+                tr.dispose_review(r.repo, r.run, 1, {"findings": []}, reviewer="main")
+
+    def test_merge_review_uses_the_first_parent_then_scope_moves_the_base(self):
+        with Run([simple(1)]) as r:
+            g(r.repo, "switch", "-q", "-c", "upstream", r.base)
+            write(os.path.join(r.repo, "up.txt"), "up\n")
+            g(r.repo, "add", "up.txt")
+            g(r.repo, "commit", "-q", "-m", "upstream work")
+            g(r.repo, "switch", "-q", "run-branch")
+            with self.assertRaises(tr.RunError):
+                tr.dispose_review(r.repo, r.run, "merge", {"findings": []})  # HEAD is not a merge
+            with self.assertRaises(tr.RunError):
+                tr.merge_scope(r.repo, r.run)
+            g(r.repo, "merge", "-q", "--no-ff", "--no-commit", "upstream")
+            write(os.path.join(r.repo, "up.txt"), "up, resolved\n")  # the merge's own edit, under review
+            g(r.repo, "add", "up.txt")
+            g(r.repo, "commit", "-q", "--no-edit")
+            merge = g(r.repo, "rev-parse", "HEAD").strip()
+            with self.assertRaises(tr.RunError) as cm:
+                tr.merge_scope(r.repo, r.run)
+            self.assertIn("dispose", str(cm.exception))
+            tr.dispose_review(r.repo, r.run, "merge", _style("up.txt:1", "up, resolved", "merged nit"),
+                              area=["up.txt"])
+            d = temper_record.run_dir(r.run, r.repo)
+            self.assertTrue(os.path.exists(os.path.join(d, "dispose-merge.json")))
+            res = tr.merge_scope(r.repo, r.run)
+            self.assertEqual((res["base"], res["previous_base"]), (merge, r.base))
+            self.assertEqual(tr.status(r.repo, r.run)["base"], merge)
+            self.assertIn("run base moved to merge", events(r.repo, r.run, "ruling")[-1]["ruling"])
+
+
+class MergeScopeTests(unittest.TestCase):
+    """merge-scope moves the run base only past a reviewed, clean merge made before any task work."""
+
+    def _upstream(self, r, name="up.txt"):
+        g(r.repo, "switch", "-q", "-c", "upstream-%s" % name.replace(".", "-"), r.base)
+        write(os.path.join(r.repo, name), "upstream line\n")
+        g(r.repo, "add", name)
+        g(r.repo, "commit", "-q", "-m", "upstream work")
+        g(r.repo, "switch", "-q", "run-branch")
+        return "upstream-%s" % name.replace(".", "-")
+
+    def _merge(self, r, up, edits=None):
+        """Merge `up` into the run branch, with the merge's own edits (a conflict resolution)."""
+        g(r.repo, "merge", "-q", "--no-ff", "--no-commit", up)
+        for name, text in (edits or {"up.txt": "upstream line, resolved\n"}).items():
+            write(os.path.join(r.repo, name), text)
+            g(r.repo, "add", name)
+        g(r.repo, "commit", "-q", "--no-edit")
+        return g(r.repo, "rev-parse", "HEAD").strip()
+
+    def _behaviour(self, loc, quote, summary):
+        v = _style(loc, quote, summary)
+        v["findings"][0]["effect"] = "behaviour"
+        return v
+
+    def test_refuses_past_landed_work(self):
+        with Run([simple(1)]) as r:
+            up = self._upstream(r)
+            tr.start_task(r.repo, r.run, 1)
+            r.do(1, {"f1.txt": "one\n"})
+            tr.finish_task(r.repo, r.run, 1)
+            tr.land(r.repo, r.run)
+            merge = self._merge(r, up)
+            self.assertNotEqual(g(r.repo, "rev-parse", "HEAD^1").strip(), r.base)  # base differs from merge^1
+            tr.dispose_review(r.repo, r.run, "merge", {"findings": []}, area=["up.txt"])
+            with self.assertRaises(tr.RunError) as cm:
+                tr.merge_scope(r.repo, r.run)
+            self.assertIn("first parent", str(cm.exception))
+            self.assertEqual(tr.status(r.repo, r.run)["base"], r.base)
+            self.assertNotEqual(merge, r.base)
+
+    def test_refuses_an_edit_outside_the_reviewed_area(self):
+        with Run([simple(1)]) as r:
+            up = self._upstream(r)
+            self._merge(r, up, {"up.txt": "upstream line, resolved\n", "evil.txt": "slipped in\n"})
+            tr.dispose_review(r.repo, r.run, "merge", {"findings": []}, area=["up.txt"])
+            with self.assertRaises(tr.RunError) as cm:
+                tr.merge_scope(r.repo, r.run)
+            self.assertIn("evil.txt", str(cm.exception))
+            tr.dispose_review(r.repo, r.run, "merge", {"findings": []}, area=["up.txt", "evil.txt"])
+            self.assertEqual(tr.merge_scope(r.repo, r.run)["base"], g(r.repo, "rev-parse", "HEAD").strip())
+
+    def test_refuses_open_findings_until_verified(self):
+        with Run([simple(1)]) as r:
+            up = self._upstream(r)
+            self._merge(r, up)
+            out = tr.dispose_review(r.repo, r.run, "merge", self._behaviour("up.txt:1", "upstream line, resolved",
+                                                                             "merged bug"),
+                                    area=["up.txt"])
+            self.assertEqual(out["open"], 1)
+            with self.assertRaises(tr.RunError) as cm:
+                tr.merge_scope(r.repo, r.run)
+            self.assertIn("open finding", str(cm.exception))
+            tr.dispose_review(r.repo, r.run, "merge", {"findings": []}, area=["up.txt"])
+            self.assertTrue(tr.merge_scope(r.repo, r.run)["base"])
+
+    def test_refuses_a_stale_merge_review(self):
+        with Run([simple(1)]) as r:
+            up = self._upstream(r)
+            first = self._merge(r, up)
+            tr.dispose_review(r.repo, r.run, "merge", {"findings": []}, area=["up.txt"])
+            g(r.repo, "reset", "-q", "--hard", r.base)
+            self._merge(r, up, {"up.txt": "resolved differently\n"})
+            self.assertNotEqual(g(r.repo, "rev-parse", "HEAD").strip(), first)
+            with self.assertRaises(tr.RunError) as cm:
+                tr.merge_scope(r.repo, r.run)
+            self.assertIn("reviewed merge", str(cm.exception))
+            with self.assertRaises(tr.RunError):  # one merge per follow-up run's review state
+                tr.dispose_review(r.repo, r.run, "merge", {"findings": []}, area=["up.txt"])
+
+    def test_merge_review_needs_its_area(self):
+        with Run([simple(1)]) as r:
+            up = self._upstream(r)
+            self._merge(r, up)
+            with self.assertRaises(tr.RunError) as cm:
+                tr.dispose_review(r.repo, r.run, "merge", {"findings": []})
+            self.assertIn("--area", str(cm.exception))
+
+    def test_area_globs_and_unchanged_paths_are_refused(self):
+        with Run([simple(1)]) as r:
+            up = self._upstream(r, "mod.py")
+            self._merge(r, up, {"mod.py": "x = 1  # resolved\n", "evil.py": "import os\n"})
+            for glob in ("*", "*.py", "mod.p?", "[me]*"):
+                with self.subTest(area=glob):
+                    with self.assertRaises(tr.RunError) as cm:
+                        tr.dispose_review(r.repo, r.run, "merge", {"findings": []}, area=[glob])
+                    self.assertIn("not a literal path", str(cm.exception))
+            with self.assertRaises(tr.RunError) as cm:  # a real file the merge didn't edit
+                tr.dispose_review(r.repo, r.run, "merge", {"findings": []}, area=["f1.txt"])
+            self.assertIn("not a file the merge changed", str(cm.exception))
+            d = temper_record.run_dir(r.run, r.repo)
+            self.assertFalse(os.path.exists(os.path.join(d, "dispose-merge.json")))
+            tr.dispose_review(r.repo, r.run, "merge", {"findings": []}, area=["mod.py"])
+            with self.assertRaises(tr.RunError) as cm:  # the evil edit is still refused with a literal area
+                tr.merge_scope(r.repo, r.run)
+            self.assertIn("evil.py", str(cm.exception))
 
 
 if __name__ == "__main__":

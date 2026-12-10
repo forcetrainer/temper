@@ -11,7 +11,7 @@ Answer later, without transcripts: where time and tokens went, what stopped and 
 
 1. Everything is under `.temper/runs/<run id>/` at the **main checkout root** (resolved from `git rev-parse --git-common-dir`, never inside a run or lane worktree), so removing worktrees never removes records. Gitignored: `setup` adds the rule, and preflight stops (FL7.4) if it is missing. Never committed.
 2. **Live log** `live.jsonl`: every event as it happens. Used for warm resume and crash recovery. Deleted when the run ends with a written compact record.
-3. **Compact record** `run.jsonl`: written at run end (also on stop, so a stopped run has one). Kept permanently.
+3. **Compact record** `run.jsonl`: written when the run ends: a PR opened, a spike complete, unfinished (no PR could be opened), or abandoned by the user. A stop leaves the live log in place so the run can resume ([build](build.md) BU8); it is compacted only when the run ends. Kept permanently.
 4. Run id: `<yyyymmdd>-<slug>-<4 hex>`.
 
 ## RC3. Writing

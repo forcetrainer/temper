@@ -14,7 +14,9 @@ Two places matter:
 
 CLI (run from inside the run checkout; every command prints JSON):
   temper_run.py init <run> --plan P [--lanes N] [--gear G] [--hotspot GLOB ...]
-                [--no-worktrees REASON] [--timeout SECS]
+                [--no-worktrees REASON] [--timeout SECS] [--no-accept-gate]
+                (the accept gate, on by default: a task commit needs a passing
+                `accept` on exactly that tree, BU3.3)
   temper_run.py next <run>                    tasks that may start now, or a stop
   temper_run.py start <run> <task>            create the lane (worktree from the run tip)
   temper_run.py commit <run> <task|final|docs> --type T --subject S --path P ...
@@ -43,7 +45,10 @@ CLI (run from inside the run checkout; every command prints JSON):
   temper_run.py tamper <run> <task|final> [--allow PATH ... --ruling TEXT] [--approval SHA]
   temper_run.py tamper-ack <run> <task|final> --ruling TEXT
                                               accept open tamper flags (a ruling); else they block landing
-  temper_run.py dispose <run> <task|final> --verdict FILE [--area GLOB ...] [--defer ID ...]
+  temper_run.py dispose <run> <task|final|merge> --verdict FILE [--area GLOB ...] [--defer ID ...]
+                [--reviewer main|security|second-family] [--merge SHA]
+  temper_run.py merge-scope <run> [--merge SHA]   after a follow-up's merge is reviewed: the run base
+                                              moves to the merge commit (a ruling)
   temper_run.py second-family <run> [--spec P ...] [--base SHA] [--timeout SECS]
                                               the second-family reviewer (RV10); "not run" is never a pass
 
@@ -397,14 +402,21 @@ def effective_lanes(st):
 
 # --- init --------------------------------------------------------------------
 
+GEAR1_NO_SPEC_RE = re.compile(r"^Task \d+: Spec has no \[spec#section\] reference")
+
+
 def init_run(cwd, run_id, plan, lanes=3, gear=3, hotspots=(), no_worktrees=None,
-             timeout=DEFAULT_TIMEOUT, now=None, tamper_gate=None):
+             timeout=DEFAULT_TIMEOUT, now=None, tamper_gate=None, accept_gate=False):
     """Create the run state. The run checkout is cwd's own worktree and branch;
     records stay at the main checkout root.
 
     tamper_gate: landing needs a tamper scan covering each lane's HEAD (RV8).
     None (default) turns it on when the run was started with `run-start` (BU2,
-    which precedes planning); pass True or False to choose explicitly."""
+    which precedes planning); pass True or False to choose explicitly.
+
+    accept_gate (BU3.3): a task commit needs a passing acceptance run on exactly
+    the tree being committed (`accept` records the tree's hash). The CLI turns
+    it on unless --no-accept-gate is given; the Python default is off."""
     root = _root(cwd)
     checkout = _toplevel(cwd)
     d = _run_dir(root, run_id)
@@ -427,6 +439,8 @@ def init_run(cwd, run_id, plan, lanes=3, gear=3, hotspots=(), no_worktrees=None,
             errors, _ = temper_plan.lint(tasks, fh.read())
     except (temper_plan.PlanError, OSError) as exc:
         raise RunError(str(exc))
+    if gear == 1:  # FL2: a gear 1 change delivers no spec section; its one-task plan may name none
+        errors = [e for e in errors if not GEAR1_NO_SPEC_RE.match(e)]
     if errors:
         raise RunError("plan %s does not lint: %s; run `temper_plan.py lint %s` and fix it" % (rel, errors[0], rel))
     if lanes < 1:
@@ -446,6 +460,7 @@ def init_run(cwd, run_id, plan, lanes=3, gear=3, hotspots=(), no_worktrees=None,
         "stops": [], "max_parallel": 0,
         "tamper_gate": (os.path.exists(os.path.join(d, "models.json")) if tamper_gate is None
                         else bool(tamper_gate)),
+        "accept_gate": bool(accept_gate),
     }
     for t in tasks:
         st["tasks"][str(t["id"])] = _new_lane()
@@ -748,6 +763,22 @@ def release(cwd, run_id, tasks=None):
 
 # --- commits (BU7) -----------------------------------------------------------
 
+def _tree_hash(cwd):
+    """The tree object of a checkout's whole working tree, untracked files included
+    (ignored files excluded), built in a temporary index so the real index is untouched."""
+    fd, idx = tempfile.mkstemp(prefix="temper-index-")
+    os.close(fd)
+    os.unlink(idx)  # git creates it
+    try:
+        env = {"GIT_INDEX_FILE": idx}
+        _git(cwd, "read-tree", "HEAD", env=env)
+        _git(cwd, "add", "-A", "--", ".", env=dict(env, GIT_LITERAL_PATHSPECS="0"))
+        return _out(cwd, "write-tree", env=env)
+    finally:
+        if os.path.exists(idx):
+            os.unlink(idx)
+
+
 def _check_paths(cwd, paths):
     if not paths:
         raise RunError("no paths given; pass each changed file with --path (never `git add -A`, BU7.4)")
@@ -824,6 +855,15 @@ def commit_task(cwd, run_id, task, kind, subject, paths, round_=None, fixes_run=
                            "(the tree must be clean after every commit, BU7.5)" % ", ".join(extra[:10]))
         if fixes_run is not None and not temper_record.RUN_ID_RE.fullmatch(str(fixes_run)):
             raise RunError("--fixes-run %r is not a run id (<yyyymmdd>-<slug>-<4 hex>)" % fixes_run)
+        tested = None
+        if isinstance(tag, int) and st.get("accept_gate"):  # BU3.3: commit only what passed acceptance
+            tested = lane.get("acc_tree") if lane.get("acc_ok") else None
+            if not tested:
+                raise RunError("task %d has no passing acceptance run for this tree; run `temper_run.py accept "
+                               "%s %d` and commit only after it passes" % (tag, run_id, tag))
+            if _tree_hash(where) != tested:
+                raise RunError("task %d's tree changed since its last passing acceptance run; run "
+                               "`temper_run.py accept %s %d` again, then commit" % (tag, run_id, tag))
         msg = commit_message(kind, subject, tag, round_)
         msg += "\n\nTemper-Run: %s\nTemper-Task: %s\n" % (st["run"], tag)
         if fixes_run:
@@ -842,8 +882,13 @@ def commit_task(cwd, run_id, task, kind, subject, paths, round_=None, fixes_run=
         event = {"ev": "commit", "sha": sha}
         if isinstance(tag, int):
             event["task"] = tag
-            lane["acc_ok"] = None  # a new commit needs acceptance again
+            committed = _out(where, "rev-parse", "HEAD^{tree}")
+            if tested is None or committed != tested:
+                lane["acc_ok"] = None  # a new commit needs acceptance again
         _ev(st, event, now)
+        if tested is not None and committed != tested:
+            raise RunError("commit %s does not hold the tree that passed acceptance (a hook changed it?); run "
+                           "`temper_run.py accept %s %d` again before review" % (sha[:12], run_id, tag))
         if not _is_clean(where):
             dirty = sorted(p for _, p in _status(where))
             raise RunError("commit %s was made, but the tree at %s is not clean afterwards (%s)%s; have the worker "
@@ -890,7 +935,7 @@ def _acc_snapshot(st, n):
         raise RunError("task %d has no acceptance commands; add them to the plan's fenced Acceptance block" % n)
     cwd = _where(st, lane)
     return {"task": n, "cmds": t["acceptance"], "cwd": cwd, "attempt": lane["attempt"],
-            "head": _out(cwd, "rev-parse", "HEAD"),
+            "head": _out(cwd, "rev-parse", "HEAD"), "tree": _tree_hash(cwd),
             "status": lane["status"], "timeout": st.get("timeout") or DEFAULT_TIMEOUT}
 
 
@@ -922,6 +967,8 @@ def _acc_record(st, snap, total, failed, now=None):
     res = {"task": n, "ok": failed is None, "exit": code, "command": failed[0] if failed else None,
            "output": failed[2][-4000:] if failed else "", "blocker": None}
     lane["acc_ok"] = failed is None
+    lane["acc_tree"] = snap["tree"] if lane["acc_ok"] else None
+    res["tree"] = snap["tree"]
     if failed:
         sig = failure_signature(*failed)
         seen = any(f["cmd"] == failed[0] and f["sig"] == sig for f in lane["acc_fails"])
@@ -997,8 +1044,9 @@ def dispatch_failed(cwd, run_id, task, kind="timeout", now=None):
         lane = _task(st, n)
         lane["dispatch_failures"] += 1
         action = "retry" if lane["dispatch_failures"] < MAX_DISPATCH_FAILURES else "blocked"
-        _ev(st, {"ev": "dispatch", "task": n, "role": "worker", "attempt": lane["dispatch_failures"],
-                 "outcome": "%s, %s" % (kind, "retrying" if action == "retry" else "blocker")}, now)
+        # role and outcome use the export allowlist's tokens (temper_record ROLES, OUTCOMES_ATTEMPT)
+        _ev(st, {"ev": "dispatch", "task": n, "role": "builder", "attempt": lane["dispatch_failures"],
+                 "outcome": kind}, now)
         if action == "blocked":
             return {"task": n, "action": action, "blocker": _block(st, n, "worker %s twice" % kind, now)}
         return {"task": n, "action": action}
@@ -1461,7 +1509,8 @@ def end_run(cwd, run_id, outcome, pr=None, now=None):
 
 def status(cwd, run_id):
     st = _load(_root(cwd), run_id)
-    return {"run": run_id, "checkout": st["checkout"], "branch": st["branch"], "lanes": effective_lanes(st),
+    return {"run": run_id, "checkout": st["checkout"], "branch": st["branch"], "base": st["base"],
+            "plan": st["plan"], "gear": st.get("gear"), "lanes": effective_lanes(st),
             "serial": st.get("serial"), "hold": st.get("hold"),
             "tasks": {k: {"status": v["status"], "path": v.get("path"), "branch": v.get("branch"),
                           "attempt": v["attempt"], "rounds": v["rounds"], "acc_fails": len(v["acc_fails"]),
@@ -1796,33 +1845,97 @@ def plan_area(st):
     return area
 
 
-def dispose_review(cwd, run_id, task, verdict, area=None, defer=(), now=None):
+FINAL_REVIEWERS = ("main", "security", "second-family")
+
+
+def _merge_commit(where, merge=None):
+    """(sha, first parent) of a merge commit: `merge`, or the checkout's HEAD."""
+    sha = _out(where, "rev-parse", "--verify", "%s^{commit}" % (merge or "HEAD"), check=False)
+    if not sha:
+        raise RunError("%s is not a commit; pass the merge commit with --merge <sha>" % (merge or "HEAD"))
+    parents = _out(where, "rev-list", "--parents", "-n", "1", sha).split()[1:]
+    if len(parents) < 2:
+        raise RunError("%s is not a merge commit; commit the merge of the default branch first, or pass "
+                       "--merge <sha>" % sha[:12])
+    return sha, parents[0]
+
+
+def dispose_review(cwd, run_id, task, verdict, area=None, defer=(), now=None, reviewer=None, merge=None):
     """Dispose a reviewer verdict through temper_dispose (RV3, RV4) and record it.
 
-    Round state lives under the run (`dispose-<task>.json`); each finding is
-    added to `findings.jsonl` there for the PR body. Records the `verdict`
-    event, an `alert` per human-action finding, a `ruling` per fix in older code
-    inside the plan's area, a staged `defer` per deferral, and a `stop` on a real fork."""
+    Round state lives under the run: `dispose-<task>.json` for a task,
+    `dispose-final-<reviewer>.json` for each final reviewer (main, security,
+    second-family; default main), so one reviewer's verdict never resolves
+    another's findings, and `dispose-merge.json` for the review of a follow-up's
+    merge of the default branch (task `merge`; base: the merge's first parent).
+    Each finding is added to `findings.jsonl` there for the PR body. Records the
+    `verdict` event, an `alert` per human-action finding, a `ruling` per fix in
+    older code inside the plan's area, a staged `defer` per deferral, and a
+    `stop` on a real fork."""
     import temper_dispose
+    if reviewer is not None and str(task) != "final":
+        raise RunError("--reviewer is for final review; drop it, or pass task `final`")
+    if merge is not None and str(task) != "merge":
+        raise RunError("--merge is for the merge review; pass task `merge`")
+    if reviewer is not None and reviewer not in FINAL_REVIEWERS:
+        raise RunError("unknown final reviewer %r; pass --reviewer %s" % (reviewer, "|".join(FINAL_REVIEWERS)))
     with _locked(cwd, run_id) as st:
-        tag, where, _start, base = _review_target(st, task)
+        if str(task) == "merge":
+            _check_checkout(st)
+            tag, where = "merge", st["checkout"]
+            merge_sha, base = _merge_commit(where, merge)
+            state_name = "dispose-merge.json"
+            if not area:
+                raise RunError("the merge review needs the files it covered; pass --area <file> for each "
+                               "conflicted file")
+            mparents = _out(where, "rev-list", "--parents", "-n", "1", merge_sha).split()[1:]
+            changed = set(_merge_extra_paths(where, merge_sha, mparents))
+            for a in area:
+                if any(ch in a for ch in "*?[]!\\") or a != a.strip():
+                    raise RunError("--area %r is not a literal path; a merge review names each file it "
+                                   "covered, with no glob characters" % a)
+                if a not in changed:
+                    raise RunError("--area %s is not a file the merge changed beyond a clean auto-merge (%s); "
+                                   "pass only the files the merge resolved or edited"
+                                   % (a, ", ".join(sorted(changed)[:5]) or "none"))
+        else:
+            tag, where, _start, base = _review_target(st, task)
+            state_name = ("dispose-final-%s.json" % (reviewer or "main")) if tag == "final" else \
+                "dispose-%s.json" % tag
         root = st["root"]
         area = list(area) if area is not None else plan_area(st)
     d = _run_dir(root, run_id)
+    state_path = os.path.join(d, state_name)
+    if tag == "merge" and os.path.exists(state_path):
+        try:
+            with open(state_path, encoding="utf-8") as fh:
+                prior = (json.load(fh) or {}).get("merge") or {}
+        except (OSError, ValueError):
+            prior = {}
+        if prior.get("sha") and prior["sha"] != merge_sha:
+            raise RunError("%s reviews merge %s, not %s; a follow-up run reviews one merge (start a new run "
+                           "for another)" % (state_name, prior["sha"][:12], merge_sha[:12]))
     try:
         out = temper_dispose.dispose(verdict, where, base, area=area,
-                                     state_path=os.path.join(d, "dispose-%s.json" % tag), defer=list(defer))
+                                     state_path=state_path, defer=list(defer))
     except temper_dispose.DisposeError as exc:
         raise RunError(str(exc))
+    if tag == "merge":  # merge-scope checks the reviewed merge, its parents and its area
+        with open(state_path, encoding="utf-8") as fh:
+            mstate = json.load(fh)
+        parents = _out(where, "rev-list", "--parents", "-n", "1", merge_sha).split()[1:]
+        mstate["merge"] = {"sha": merge_sha, "parents": parents, "area": sorted(set(area))}
+        _write_json(state_path, mstate)
     rec = {"run": run_id, "root": root}
-    task_field = {} if tag == "final" else {"task": tag}
+    task_field = {} if tag in ("final", "merge") else {"task": tag}
     findings = [{"id": _clip(r["id"]), "location": str(r["location"])[:300], "evidence_ok": r["evidence_ok"],
                  "where": r["where"], "effect": r["effect"], "severity": r["severity"],
                  "outcome": r["outcome"], "summary": _clip(r["summary"])} for r in out["dispositions"]]
     _ev(rec, dict({"ev": "verdict", "findings": findings}, **task_field), now)
     with open(os.path.join(d, "findings.jsonl"), "a", encoding="utf-8") as fh:
         for r in out["dispositions"]:
-            fh.write(json.dumps({"task": tag, "round": out["round"], "id": r["id"], "location": r["location"],
+            fh.write(json.dumps({"task": tag, "reviewer": reviewer or ("main" if tag == "final" else None),
+                                 "round": out["round"], "id": r["id"], "location": r["location"],
                                  "summary": _clip(r["summary"]), "effect": r["effect"], "severity": r["severity"],
                                  "outcome": r["outcome"], "alert": r["disposition"] == temper_dispose.ALERT,
                                  "unverified": r["unverified"], "security": r["security"],
@@ -1847,6 +1960,74 @@ def dispose_review(cwd, run_id, task, verdict, area=None, defer=(), now=None):
     out["open"] = len(fix)
     out["stop"] = stop
     return out
+
+
+MERGE_BLOCKING = ("fix", "fix-ruling", "fork")  # open findings that keep the merge unreviewed
+
+
+def _merge_extra_paths(where, sha, parents):
+    """Paths where a merge's tree differs from a clean auto-merge of its parents
+    (`git merge-tree --write-tree`): conflict resolutions and anything else the
+    merge commit introduced."""
+    proc = _git(where, "merge-tree", "--write-tree", "--no-messages", parents[0], parents[1], check=False)
+    if proc.returncode not in (0, 1):
+        raise RunError("`git merge-tree --write-tree` failed in %s; it needs git 2.38 or later" % where)
+    auto = _text(proc.stdout).split("\n", 1)[0].strip()
+    diff = _out(where, "diff", "--name-only", "--no-renames", auto, sha)
+    return sorted(p for p in diff.splitlines() if p)
+
+
+def merge_scope(cwd, run_id, merge=None, now=None):
+    """After a follow-up merged the default branch (FL11.4) and that merge's review
+    was disposed, move the run's base to the merge commit, so final review,
+    `tamper final` and final dispose cover only the run's own work since it. A ruling.
+
+    Refuses unless: the merge's first parent is the current run base (so no landed
+    work is skipped: a follow-up merges before its tasks); the merge introduced
+    nothing beyond a clean auto-merge outside the reviewed --area files; and
+    dispose-merge.json reviewed this merge and has no open real defect."""
+    with _locked(cwd, run_id) as st:
+        _check_checkout(st)
+        where = st["checkout"]
+        sha, parent1 = _merge_commit(where, merge)
+        if not _is_ancestor(where, sha, "HEAD"):
+            raise RunError("merge %s is not on the run branch; pass a merge commit from `git log`" % sha[:12])
+        if parent1 != st["base"]:
+            raise RunError("merge %s's first parent %s is not the run base %s, so moving the base would skip "
+                           "work no merge review covered; merge the default branch before any task work, in "
+                           "a new follow-up run" % (sha[:12], parent1[:12], st["base"][:12]))
+        path = os.path.join(_run_dir(st["root"], run_id), "dispose-merge.json")
+        try:
+            with open(path, encoding="utf-8") as fh:
+                mstate = json.load(fh)
+        except FileNotFoundError:
+            raise RunError("the merge's review has not been disposed; run `temper_run.py dispose %s merge "
+                           "--verdict <file> --area <file>` first" % run_id)
+        except ValueError as exc:
+            raise RunError("%s is not valid JSON (%s); dispose the merge review again" % (path, exc))
+        info = mstate.get("merge") or {}
+        if info.get("sha") != sha:
+            raise RunError("dispose-merge.json reviewed merge %s, not %s; review and dispose this merge with "
+                           "`temper_run.py dispose %s merge --merge %s ...`"
+                           % ((info.get("sha") or "none")[:12], sha[:12], run_id, sha[:12]))
+        open_ = sorted(fid for fid, e in (mstate.get("findings") or {}).items()
+                       if isinstance(e, dict) and e.get("status") == "open" and e.get("outcome") in MERGE_BLOCKING)
+        if open_:
+            raise RunError("the merge review still has %d open finding(s) (%s); fix them and dispose a "
+                           "verification review of the merge first" % (len(open_), ", ".join(open_[:3])))
+        parents = _out(where, "rev-list", "--parents", "-n", "1", sha).split()[1:]
+        area = set(info.get("area") or [])
+        extra = [p for p in _merge_extra_paths(where, sha, parents) if p not in area]  # exact paths only
+        if extra:
+            raise RunError("merge %s changes %s beyond a clean auto-merge, outside the reviewed area; review "
+                           "those files too (dispose the merge again with an --area for each)"
+                           % (sha[:12], ", ".join(extra[:5])))
+        old = st["base"]
+        st["base"] = sha
+        _ev(st, {"ev": "ruling", "ruling": _clip("run base moved to merge %s" % sha[:12]),
+                 "summary": _clip("final review covers only this run's work since the merge (was %s)"
+                                  % old[:12])}, now)
+        return {"run": run_id, "base": sha, "previous_base": old}
 
 
 # --- second-family reviewer (RV10) -------------------------------------------
@@ -2019,6 +2200,8 @@ def main(argv=None):
     p.add_argument("--hotspot", action="append", default=[])
     p.add_argument("--no-worktrees", metavar="REASON", default=None)
     p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
+    p.add_argument("--no-accept-gate", action="store_true",
+                   help="allow task commits without a passing acceptance run on the same tree (BU3.3)")
     for name in ("next", "land", "status"):
         sub.add_parser(name).add_argument("run")
     for name in ("start", "accept", "finish", "restart", "reviewer-unavailable"):
@@ -2091,6 +2274,12 @@ def main(argv=None):
     p.add_argument("--verdict", required=True)
     p.add_argument("--area", action="append", default=None)
     p.add_argument("--defer", action="append", default=[])
+    p.add_argument("--reviewer", default=None, choices=FINAL_REVIEWERS,
+                   help="final review only: whose verdict this is (default main); each keeps its own state")
+    p.add_argument("--merge", default=None, help="task merge only: the merge commit (default HEAD)")
+    p = sub.add_parser("merge-scope")
+    p.add_argument("run")
+    p.add_argument("--merge", default=None, help="the merge commit (default HEAD)")
     p = sub.add_parser("second-family")
     p.add_argument("run")
     p.add_argument("--spec", action="append", default=[])
@@ -2101,7 +2290,8 @@ def main(argv=None):
     c = a.cmd
     try:
         if c == "init":
-            r = init_run(cwd, a.run, a.plan, a.lanes, a.gear, a.hotspot, a.no_worktrees, a.timeout)
+            r = init_run(cwd, a.run, a.plan, a.lanes, a.gear, a.hotspot, a.no_worktrees, a.timeout,
+                         accept_gate=not a.no_accept_gate)
         elif c == "next":
             r = next_tasks(cwd, a.run)
         elif c == "start":
@@ -2150,7 +2340,10 @@ def main(argv=None):
         elif c == "tamper-ack":
             r = tamper_ack(cwd, a.run, a.task, a.ruling)
         elif c == "dispose":
-            r = dispose_review(cwd, a.run, a.task, _read_verdict(a.verdict), a.area, a.defer)
+            r = dispose_review(cwd, a.run, a.task, _read_verdict(a.verdict), a.area, a.defer,
+                               reviewer=a.reviewer, merge=a.merge)
+        elif c == "merge-scope":
+            r = merge_scope(cwd, a.run, a.merge)
         elif c == "second-family":
             r = second_family_review(cwd, a.run, a.spec, a.base, timeout=a.timeout)
         else:

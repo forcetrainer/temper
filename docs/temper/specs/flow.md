@@ -87,7 +87,7 @@ No spec, no gates, no reviewer. A branch named `spike/<slug>`, marked not for me
 1. PR review comments and CI failures are input. Each follow-up is a new run (new run id) on the PR's branch, at gear 1 or 2, with the same task loop; the PR body is updated.
 2. Only comments from the user or the repo's collaborators (checked through `gh`) are acted on. Others are listed in the PR handoff and ignored, because on a public repo anyone can comment.
 3. A comment that changes behaviour is a gear 2 amendment and needs the user's approval (FL3.4); it shows in Spec changes.
-4. Merge conflicts: the orchestrator **merges** the default branch into the PR branch (never rebases or force-pushes a pushed branch); resolved hunks are re-reviewed ([review](review.md) RV2) and acceptance re-runs.
+4. Merge conflicts: the orchestrator **merges** the default branch into the PR branch (never rebases or force-pushes a pushed branch); resolved hunks are re-reviewed ([review](review.md) RV2), and the final review's full suite covers the merged result. Once that merge review is disposed with no open real defect, the run's base moves to the merge commit (a ruling), but only when the merge was made before any task work and changed nothing beyond a clean auto-merge outside the reviewed files; from then on final review and the tamper scan cover the run's work since the merge.
 
 ## FL12. Issues
 

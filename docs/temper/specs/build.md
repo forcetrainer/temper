@@ -37,7 +37,7 @@ For each task, when it is scheduled (BU5):
    - don't edit or delete existing tests, unless the task's spec sections change the behaviour they check;
    - if the plan or spec looks wrong, stop and report it; don't invent a workaround.
 2. **Worker:** a native subagent at the task's pinned model and effort. It writes code and tests and runs the touched tests. It never commits and never runs git or `gh`.
-3. **Orchestrator checks:** run the acceptance commands; run the tamper scan ([review](review.md) RV8); on pass, commit the task (BU7).
+3. **Orchestrator checks:** run the acceptance commands on the lane's uncommitted tree; on a pass, commit the task (BU7), so a failing attempt is never committed; then run the tamper scan ([review](review.md) RV8) on the committed task. Landing waits for it (the land gate, BU6.5).
 4. **Review:** a cold reviewer ([review](review.md) RV2). Trivial-tier tasks skip it.
 5. **Disposition:** the script decides ([review](review.md) RV4).
 6. **Fix:** the worker is **resumed** with the fix list; the orchestrator commits the fix; the reviewer is **resumed** and checks only the new changes. At most 2 review rounds per task.
@@ -65,10 +65,11 @@ For each task, when it is scheduled (BU5):
 2. Before landing, files actually changed are checked against running lanes; an overlap missed at scheduling makes the later lane wait and re-base.
 3. After landing, the landed diff's patch-id is compared with the reviewed diff's. If they differ (the base moved and changed the result), acceptance re-runs and the changed hunks get a re-review.
 4. Speedup per run = sum of lane durations ÷ wall time of the build phase; recorded. If the median over a repo's last 10 gear-3 runs stays below 1.15×, temper sets `lanes: 1` for that repo automatically, records it as a ruling, and says so in the next PR; the user can turn lanes back on.
+5. **Land gate:** a lane lands only when its HEAD has a clean tamper scan, or its flags were accepted with a `tamper-ack` ruling ([review](review.md) RV8). Acceptance is checked earlier, at commit: with the accept gate (on by default from the CLI), a task commit needs a passing acceptance run on exactly the tree being committed (BU3.3).
 
 ## BU7. Commits
 
-1. One commit per task (`<type>: <task goal> (task N)`), plus separate commits for fix rounds, final-review fixes and doc-sync.
+1. One commit per task (`<type>: <task goal> (task N)`), plus separate commits for fix rounds, tamper fixes, final-review fixes and doc-sync.
 2. Every commit carries trailers `Temper-Run: <run id>` and `Temper-Task: <n|final|docs>`. A later commit that fixes a temper run's code carries `Fixes-Run: <run id>`.
 3. The orchestrator never edits implementation files itself; changes come from workers.
 4. The orchestrator stages explicit paths, never `git add -A`.

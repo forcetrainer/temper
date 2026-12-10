@@ -27,6 +27,8 @@ CLI:
   temper_brief.py adhoc --goal TEXT --spec REF [--spec REF ...] [--file PATH ...]
                         [--tests TEXT] [--acceptance CMD ...] [--repo DIR] [--out FILE] [--json]
                         (gear 2: the brief generated from the approved amendment)
+  temper_brief.py adhoc --gear 1 --goal TEXT --request TEXT [--spec REF ...] [--file PATH ...] ...
+                        (gear 1: no spec section needed; the request is quoted instead)
 
 Python 3 standard library only. Every error names its fix.
 """
@@ -193,17 +195,21 @@ def _constraints(top, docs_root):
         raise BriefError("%s: %s" % (rel, exc))
 
 
-def assemble(repo, goal, spec_refs, files=(), tests="", acceptance=(), title=None, task_id=None, base=None):
+def assemble(repo, goal, spec_refs, files=(), tests="", acceptance=(), title=None, task_id=None, base=None,
+             request=None):
     """Build a brief. Returns {text, words, budget, over_budget, delivered, linked,
     pointers, constraints, notes}. `base`: read temper.toml as of that commit
-    (the run's base), so a run's own changes can't alter its brief settings."""
+    (the run's base), so a run's own changes can't alter its brief settings.
+
+    `request` (gear 1, flow FL2): the user's request, quoted as data. A gear 1
+    change changes no specified behaviour, so it may deliver no spec section."""
     cfg, budget, anti = _config(repo, base)
     top = cfg["root"]
     specs_dir = os.path.join(top, cfg["docs_root"], "specs")
     if not os.path.isdir(specs_dir):
         raise BriefError("no specs directory at %s; set docs_root in temper.toml or run setup"
                          % _rel(top, specs_dir))
-    if not spec_refs:
+    if not spec_refs and request is None:
         raise BriefError("the task names no spec sections; add a **Spec:** line with [spec#section] refs to the plan")
     specs = temper_lint.load_specs(specs_dir)
     by_name = {os.path.splitext(s.name)[0]: s for s in specs}
@@ -302,7 +308,16 @@ def assemble(repo, goal, spec_refs, files=(), tests="", acceptance=(), title=Non
         out.append("")
         out.append(_data("plan: goal", goal))
         out.append("")
+        if request is not None:
+            out.append("## Request")
+            out.append("")
+            out.append(_data("request", request))
+            out.append("")
         out.append("## Spec sections this task delivers")
+        if not delivered:
+            out.append("")
+            out.append("None: a gear 1 change changes no specified behaviour. If the change turns out to "
+                       "change specified behaviour, stop and report it.")
         for spec, sid, text in delivered:
             out.append("")
             out.append(_data("%s#%s" % (_rel(top, spec.path), sid), text))
@@ -403,7 +418,10 @@ def main(argv=None):
     p.add_argument("task", type=int)
     q = sub.add_parser("adhoc")
     q.add_argument("--goal", required=True)
-    q.add_argument("--spec", action="append", default=[], required=True)
+    q.add_argument("--spec", action="append", default=[])
+    q.add_argument("--gear", type=int, choices=(1, 2, 3), default=2,
+                   help="1: no spec section needed (pass --request); 2 or 3: at least one --spec")
+    q.add_argument("--request", default=None, help="gear 1: the user's request, quoted as data")
     q.add_argument("--file", action="append", default=[])
     q.add_argument("--tests", default="")
     q.add_argument("--acceptance", action="append", default=[])
@@ -425,7 +443,15 @@ def main(argv=None):
         if a.cmd == "task":
             res = brief_for_task(repo, a.plan, a.task, base)
         else:
-            res = assemble(repo, a.goal, a.spec, a.file, a.tests, a.acceptance, base=base)
+            if a.gear == 1 and not (a.request or "").strip():
+                raise BriefError("a gear 1 brief needs the user's request; pass --request TEXT")
+            if a.gear != 1 and a.request is not None:
+                raise BriefError("--request is for gear 1 briefs; pass --gear 1, or drop --request")
+            if a.gear != 1 and not a.spec:
+                raise BriefError("a gear %d brief needs the spec sections it delivers; pass --spec "
+                                 "spec#section (or --gear 1 --request TEXT for a gear 1 change)" % a.gear)
+            res = assemble(repo, a.goal, a.spec, a.file, a.tests, a.acceptance, base=base,
+                           request=a.request if a.gear == 1 else None)
     except BriefError as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 2

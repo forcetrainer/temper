@@ -329,6 +329,73 @@ class PRBodyTests(unittest.TestCase):
             self.assertIn("use only", str(cm.exception))
 
 
+class FollowUpBodyTests(unittest.TestCase):
+    """FL11.1: a follow-up is a new run on the PR's branch, and the PR body covers every run."""
+
+    def test_render_lists_earlier_compacted_runs_before_the_follow_up(self):
+        with RunRepo() as r:
+            r.ev({"ev": "ruling", "task": 1, "ruling": "kept the old flag name", "summary": "users script it"})
+            r.ev({"ev": "spec.change", "path": "docs/temper/specs/alpha.md", "summary": "settled empty input"})
+            r.ev({"ev": "defer", "kind": "issue", "issue": 41, "summary": "old parser drops tabs"})
+            r.land_one()
+            tr.dispose_review(r.repo, r.run, "final", VALID)
+            tr.end_run(r.repo, r.run, "pr-open", pr=7)
+            temper_record.compact_run(r.run, cwd=r.repo)
+            first = r.run
+            follow = temper_record.new_run("fixture-follow", cwd=r.repo)
+            plan = os.path.join(r.repo, ".temper", "plan-%s.md" % follow)
+            write(plan, PLAN)
+            tr.init_run(r.repo, follow, plan, lanes=1, gear=2)
+            temper_record.append_event(follow, {"ev": "ruling", "ruling": "renamed per review",
+                                                "summary": "collaborator asked"}, cwd=r.repo)
+            body = tp.render(follow, {}, r.repo, earlier=[first])
+            self.assertEqual(len(sections(body)), 7)
+            dec = section(body, 3)
+            self.assertLess(dec.index("kept the old flag name"), dec.index("renamed per review"))
+            self.assertIn("settled empty input", section(body, 4))
+            self.assertIn("`one.txt:1`: nit", section(body, 5))
+            self.assertIn("- #41 old parser drops tabs", section(body, 6))
+            self.assertIn("Earlier runs on this PR: `%s`" % first, section(body, 7))
+            self.assertIn(".temper/runs/%s/" % follow, section(body, 7))
+            same = tp.render(follow, {}, r.repo, earlier=[first, follow, first])
+            self.assertEqual(same.count("kept the old flag name"), 1)
+            script = os.path.join(os.path.dirname(HERE), "scripts", "temper_pr.py")
+            proc = subprocess.run([sys.executable, script, "render", follow, "--run", first, "--repo", r.repo],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("kept the old flag name", proc.stdout)
+
+    def test_earlier_runs_are_ordered_missing_ones_noted_and_resolved_blockers_dropped(self):
+        with RunRepo() as r:
+            first = r.run
+            tr.start_task(r.repo, first, 1)
+            tr.block_task(r.repo, first, 1, "review cap: 1 real defect open")
+            d1 = temper_record.run_dir(first, r.repo)
+            state = {"version": 2, "round": 2, "deferrals": [], "findings": {
+                "one.txt#abc": {"base_id": "one.txt#abc", "status": "open", "outcome": "fix"}}}
+            with open(os.path.join(d1, "dispose-1.json"), "w", encoding="utf-8") as fh:
+                json.dump(state, fh)
+            body = tp.render(first, {}, r.repo)
+            self.assertIn("Blocker (task 1)", section(body, 2))
+            follow = temper_record.new_run("fixture-follow", cwd=r.repo)
+            plan = os.path.join(r.repo, ".temper", "plan-%s.md" % follow)
+            write(plan, PLAN)
+            tr.init_run(r.repo, follow, plan, lanes=1, gear=2)
+            later = {"version": 2, "round": 2, "deferrals": [], "findings": {
+                "one.txt#abc": {"base_id": "one.txt#abc", "status": "resolved", "outcome": "fix"}}}
+            d2 = temper_record.run_dir(follow, r.repo)
+            body = tp.render(follow, {}, r.repo, earlier=[first])
+            self.assertIn("Blocker (task 1)", section(body, 2))  # not yet resolved
+            with open(os.path.join(d2, "dispose-final-main.json"), "w", encoding="utf-8") as fh:
+                json.dump(later, fh)
+            gone = "20200101-gone-abcd"
+            body = tp.render(follow, {}, r.repo, earlier=[gone, first])
+            self.assertNotIn("Blocker (task 1)", section(body, 2))
+            summary = section(body, 7)
+            self.assertIn("Earlier runs on this PR: `%s`." % first, summary)
+            self.assertIn("Run `%s`: its record isn't on this machine" % gone, summary)
+
+
 def reviewer_config(script, args=""):
     return '[reviewer]\ncommand = %s\ntimeout = 5\n' % (
         json.dumps("%s %s%s" % (shlex.quote(sys.executable), shlex.quote(script), args)))

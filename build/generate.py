@@ -51,6 +51,9 @@ harness.toml layout (harness ids: claude-code, codex):
   [<h>.vars]          per-harness variables
   [<h>.skills]        skill dir -> harness skill name
   [<h>.tools]         logical tool name -> harness tool name
+  [<h>.agents]        prefix (optional): prepended to every agent's name and file
+                      for that harness, e.g. prefix = "temper-" gives Codex
+                      `temper-worker` (Claude Code namespaces plugin agents itself)
   [<h>.manifest]      extra manifest fields merged over name/version/description
 
 Output (deterministic: sorted, no timestamps):
@@ -326,6 +329,16 @@ def generate_harness(src, config, harness):
                     f"(known: {', '.join(sorted(known)) or 'none'}); use a known tier or add it there."
                 )
         tiers = models["claude-code"]
+        agent_cfg = ctx.h.get("agents", {})
+        unknown = sorted(set(agent_cfg) - {"prefix"})
+        if unknown:
+            raise GenerateError(f"src/harness.toml: [{harness}.agents] has unknown key(s) {', '.join(unknown)}; "
+                                f"only `prefix` is allowed.")
+        prefix = agent_cfg.get("prefix", "")
+        if not isinstance(prefix, str) or not re.fullmatch(r"[a-z0-9-]*", prefix):
+            raise GenerateError(f"src/harness.toml: [{harness}.agents] prefix must be lowercase letters, "
+                                f"digits and dashes; fix it.")
+        name = prefix + name
         desc = ctx.sub(meta["description"], where)
         prompt = ctx.sub(body, where).strip("\n") + "\n"
         if harness == "claude-code":

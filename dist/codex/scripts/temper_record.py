@@ -915,9 +915,9 @@ TIERS = ("trivial", "standard", "complex")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")  # as temper_models.py
 HARNESSES = ("claude", "claude-code", "codex")
 OUTCOMES_RUN = ("pr-open", "merged", "stopped", "blocked", "failed", "abandoned", "unfinished", "complete")
-OUTCOMES_ATTEMPT = ("ok", "fail", "failed", "pass", "passed", "blocked", "stopped", "timeout", "error",
+OUTCOMES_ATTEMPT = ("ok", "fail", "failed", "pass", "passed", "blocked", "stopped", "timeout", "stall", "error",
                     "escalated", "cancelled")
-ROLES = ("builder", "reviewer", "gap-finder", "gapfinder", "planner", "orchestrator", "fixer")
+ROLES = ("builder", "reviewer", "gap-finder", "gapfinder", "planner", "orchestrator", "fixer", "second-family")
 DISPOSITIONS = ("fix", "fix-ruling", "advisory", "alert", "defer", "fork", "stop", "resolved", "unverified")
 MODEL_RE = re.compile(r"^(?:sonnet|opus|haiku|fable|gpt-\d+(?:\.\d+)*-[a-z]+|claude-[a-z0-9.-]{1,40})$")
 SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
@@ -925,16 +925,32 @@ VERSION_RE = re.compile(r"^[0-9][0-9.]{0,20}$")
 SALT_RE = re.compile(r"^[0-9a-f]{16}$")
 EVENT_NAMES = EVENT_KINDS
 GATE_WHICH = ("spec", "plan", "pr", "design")
+# The gate outcomes the skill records. Not yet kept by --strip-summaries: an existing export test
+# (test_strip_summaries_scrubs_short_free_form_fields) requires "approved" to be scrubbed.
+GATE_OUTCOMES = ("approved", "redirected", "opened", "unfinished")
 FINDING_WHERE = ("branch", "plan-area", "outside")
 EFFECTS = ("behaviour", "test-quality", "style", "rule")
 SEVERITIES = ("high", "medium", "low")
-ALERT_KINDS = ("issue", "staged", "human_action")
-REDIRECT_CLASSES = ("clarification", "spec-change", "stop")
+ALERT_KINDS = ("issue", "staged", "human_action", "reviewer", "preflight")
+# "spec change" is the form `temper_run.py hold` records (FL9.2); "spec-change" the skill's.
+REDIRECT_CLASSES = ("clarification", "spec-change", "spec change", "stop")
+ATTEMPT_PREFIXES = ("not run", "ran")  # second-family outcomes: "not run: <reason>", "ran: <n> finding(s)"
 
 
 def _enum(*values):
     return lambda v, h, paths: v if not isinstance(v, (dict, list)) and v in values and \
         (not isinstance(v, bool)) else "x"
+
+
+def _attempt_outcome(v, h, paths):
+    """An attempt outcome: a known value, or a second-family outcome reduced to its prefix."""
+    if isinstance(v, str) and not isinstance(v, bool):
+        if v in OUTCOMES_ATTEMPT:
+            return v
+        for p in ATTEMPT_PREFIXES:
+            if v == p or v.startswith(p + ":"):
+                return p
+    return "x"
 
 
 def _count(v, h, paths):
@@ -1034,7 +1050,7 @@ KEEP_RULES = {
     },
     "t": {
         "k": _enum("t"), "task": _count, "tier": _enum(*TIERS), "m": _model, "eff": _enum(*EFFORTS),
-        "a": _list_of(_dict_of(r=_enum(*ROLES), d=_count, i=_count, o=_count, x=_count, y=_enum(*OUTCOMES_ATTEMPT),
+        "a": _list_of(_dict_of(r=_enum(*ROLES), d=_count, i=_count, o=_count, x=_count, y=_attempt_outcome,
                                n=_count, tr=_enum(*TIERS), m=_model, eff=_enum(*EFFORTS))),
         "a_n": _count, "retry": _count, "env": _count, "commits": _list_of(_sha), "c_n": _count,
         "tamper": _list_of(_dict_of(kind=_enum(), paths=_list_of(_path), n=_count)),

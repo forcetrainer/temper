@@ -24,7 +24,17 @@ input JSON file (--input), every key optional:
   advisory (list of {location, summary}), spec_changes (list of text).
 
 CLI:
-  temper_pr.py render <run> [--input FILE] [--out FILE] [--title T] [--base BRANCH] [--remote NAME]
+  temper_pr.py render <run> [--run EARLIER ...] [--input FILE] [--out FILE] [--title T] [--base BRANCH]
+                      [--remote NAME]
+    --run (repeatable) names earlier runs on the same PR (flow FL11: each follow-up
+    is a new run, and the PR body is updated): their attention items, rulings,
+    spec changes, findings and deferrals are listed before <run>'s. Render
+    dedupes the ids, drops <run> itself, and orders them oldest first (by run
+    start). An earlier run may be compacted (run.jsonl): its event lines and
+    findings are read back from the compact record. An earlier run with no
+    local record is skipped, and the run summary says so. An earlier run's open
+    blocker is left out when a later run's dispose state resolved every open
+    finding behind it. The run summary and the push and PR commands are <run>'s.
     Without --out the body goes to stdout. With --out it is written to FILE and
     the exact push and `gh pr create` commands are always printed as JSON for the
     orchestrator to run (FL13: if they fail, the user gets the same commands and
@@ -161,8 +171,30 @@ def _read_jsonl(path):
     return out
 
 
-def load_run(run_id, cwd=None):
-    """Events, state (or None), findings and the lanes setting of a run."""
+def _from_compact(lines):
+    """(events, findings) read back from a compact record's event and finding lines."""
+    back = {dst: src for src, dst in temper_record.EVENT_FIELDS.items()}
+    events, findings = [], []
+    for line in lines:
+        if line.get("k") == "e" and line.get("ev"):
+            ev = {"ev": line["ev"]}
+            if "task" in line:
+                ev["task"] = line["task"]
+            for key, value in line.items():
+                if key in back:
+                    ev[back[key]] = value
+            events.append(ev)
+        elif line.get("k") == "f":
+            findings.append({"task": line.get("task"), "round": line.get("round"), "id": line.get("id"),
+                             "location": line.get("loc", ""), "summary": line.get(temper_record.SUMMARY_KEY, ""),
+                             "effect": line.get("effect"), "severity": line.get("sev"),
+                             "outcome": line.get("out"), "unverified": line.get("ok") is False})
+    return events, findings
+
+
+def load_run(run_id, cwd=None, allow_compact=False):
+    """Events, state (or None), findings and the lanes setting of a run.
+    allow_compact: an ended run with only run.jsonl is read from its compact record."""
     try:
         root = temper_record.main_root(cwd)
         d = temper_record.run_dir(run_id, root)
@@ -171,6 +203,17 @@ def load_run(run_id, cwd=None):
     if not os.path.isdir(d):
         raise PRError("no run %s under %s; pass a run id from `ls .temper/runs`" % (run_id, os.path.dirname(d)))
     live = os.path.join(d, "live.jsonl")
+    compact = os.path.join(d, "run.jsonl")
+    if not os.path.exists(live) and allow_compact and os.path.exists(compact):
+        events, findings = _from_compact(_read_jsonl(compact))
+        state = None
+        try:
+            with open(os.path.join(d, "state.json"), encoding="utf-8") as fh:
+                state = json.load(fh)
+        except (OSError, ValueError):
+            state = None
+        return {"root": root, "dir": d, "events": events, "state": state, "findings": findings,
+                "lanes": {}, "compact": True}
     if not os.path.exists(live):
         raise PRError("run %s has no live log (%s); render the PR body before `temper_run.py end` compacts it"
                       % (run_id, live))
@@ -189,10 +232,11 @@ def load_run(run_id, cwd=None):
 
 
 def _latest_findings(findings):
-    """The last disposition of each finding (by task and id)."""
+    """The last disposition of each finding (by task, final reviewer and id): one
+    final reviewer's later round never hides another reviewer's finding."""
     latest = {}
     for f in findings:
-        latest[(str(f.get("task")), f.get("id"))] = f
+        latest[(str(f.get("task")), f.get("reviewer"), f.get("id"))] = f
     return list(latest.values())
 
 
@@ -271,7 +315,40 @@ def config_changed(run):
     return proc.returncode == 1
 
 
-def _attention(run, inp):
+def _dispose_states(run):
+    """{state file name: state} for a run's disposition round states."""
+    out = {}
+    try:
+        names = sorted(os.listdir(run["dir"]))
+    except OSError:
+        return out
+    for name in names:
+        if name.startswith("dispose-") and name.endswith(".json"):
+            try:
+                with open(os.path.join(run["dir"], name), encoding="utf-8") as fh:
+                    data = json.load(fh)
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict) and isinstance(data.get("findings"), dict):
+                out[name] = data
+    return out
+
+
+def _identities(state, status):
+    """Finding identities (file plus summary hash) with this status in one round state."""
+    return {e.get("base_id") for e in state.get("findings", {}).values()
+            if isinstance(e, dict) and e.get("status") == status and e.get("base_id")}
+
+
+def _open_behind_blocker(run, task):
+    """Identities of the real defects still open behind a task's blocker."""
+    st = _dispose_states(run).get("dispose-%s.json" % task, {})
+    return {e.get("base_id") for e in st.get("findings", {}).values()
+            if isinstance(e, dict) and e.get("status") == "open" and e.get("base_id")
+            and e.get("outcome") in ("fix", "fix-ruling")}
+
+
+def _attention(run, inp, resolved_later=None):
     evs, st = run["events"], run["state"]
     items = []
     for key, e, ack in tamper_status(evs):  # RV8: tamper flags lead the PR
@@ -298,6 +375,9 @@ def _attention(run, inp):
         for k in sorted(st.get("tasks", {}), key=int):
             lane = st["tasks"][k]
             if lane.get("status") == "blocked":
+                behind = _open_behind_blocker(run, k) if resolved_later else set()
+                if behind and behind <= resolved_later:
+                    continue  # a later run on this PR fixed what blocked it
                 items.append("**Blocker (task %s):** %s" % (k, clean(lane.get("blocker") or "open blocker")))
     else:
         for e in evs:
@@ -443,8 +523,17 @@ def _summary(run, run_id):
     return out
 
 
-def render(run_id, inp=None, cwd=None):
-    """The PR body, as markdown."""
+def _merge(sections_per_run, empty):
+    """Concatenate one section's lines across runs, dropping each run's 'empty' placeholder."""
+    out = []
+    for lines in sections_per_run:
+        if lines != [empty]:
+            out.extend(lines)
+    return out or [empty]
+
+
+def render(run_id, inp=None, cwd=None, earlier=()):
+    """The PR body, as markdown. `earlier`: earlier run ids on the same PR (oldest first)."""
     inp = inp or {}
     if not isinstance(inp, dict):
         raise PRError("the --input file must hold a JSON object; see `temper_pr.py --help` for its keys")
@@ -452,8 +541,54 @@ def render(run_id, inp=None, cwd=None):
     if unknown:
         raise PRError("unknown input key(s) %s; use only %s" % (", ".join(unknown), ", ".join(INPUT_KEYS)))
     run = load_run(run_id, cwd)
-    bodies = (_what(inp), _attention(run, inp), _decisions(run), _spec_changes(run, inp),
-              _advisory(run, inp), _deferred(run, inp), _summary(run, run_id))
+    olds, missing = [], []
+    for rid in dict.fromkeys(r for r in earlier if r != run_id):
+        try:
+            olds.append((rid, load_run(rid, cwd, allow_compact=True)))
+        except PRError:
+            missing.append(rid)
+    olds.sort(key=lambda x: (temper_run._start_time(x[1]["dir"]), x[0]))
+    earlier = [rid for rid, _ in olds]
+    olds = [o for _, o in olds]
+    if earlier or missing:
+        for old in olds:
+            old["lanes"] = {}
+        runs = olds + [run]
+        inps = [{}] * len(olds) + [inp]
+        later_resolved = []
+        for k in range(len(runs)):
+            ids = set()
+            for r in runs[k + 1:]:
+                for state in _dispose_states(r).values():
+                    ids |= _identities(state, "resolved")
+            later_resolved.append(ids)
+        attention = _merge([_attention(r, i, rs) for r, i, rs in zip(runs, inps, later_resolved)], NOTHING)
+        unverified_at = [k for k, line in enumerate(attention) if line == "**Not verified; please check:**"]
+        if len(unverified_at) > 1:  # keep one heading
+            for k in reversed(unverified_at[:-1]):
+                del attention[k]
+        summary = _summary(run, run_id)
+        if earlier:
+            summary.insert(0, "- Earlier runs on this PR: %s." % ", ".join(_code(r) for r in earlier))
+        for rid in missing:
+            summary.insert(1 if earlier else 0, "- Run %s: its record isn't on this machine, so it is not "
+                                                "included here." % _code(rid))
+        adv_rows = []
+        for r, i in zip(runs, inps):
+            lines = _advisory(r, i)
+            adv_rows.extend(x for x in lines if x.startswith("- "))
+        advisory = (["<details><summary>%d advisory finding%s</summary>" % (len(adv_rows), "" if len(adv_rows) == 1
+                                                                           else "s"), ""] + adv_rows
+                    + ["", "</details>"]) if adv_rows else ["None."]
+        bodies = (_what(inp), attention,
+                  _merge([_decisions(r) for r in runs], "No rulings."),
+                  _merge([_spec_changes(r, i) for r, i in zip(runs, inps)], "None since approval."),
+                  advisory,
+                  _merge([_deferred(r, i) for r, i in zip(runs, inps)], "None."),
+                  summary)
+    else:
+        bodies = (_what(inp), _attention(run, inp), _decisions(run), _spec_changes(run, inp),
+                  _advisory(run, inp), _deferred(run, inp), _summary(run, run_id))
     out = []
     for i, (title, body) in enumerate(zip(SECTIONS, bodies), 1):
         out.append("## %d. %s" % (i, title))
@@ -500,6 +635,8 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("render")
     p.add_argument("run")
+    p.add_argument("--run", dest="earlier", action="append", default=[],
+                   help="an earlier run on the same PR (repeatable, oldest first)")
     p.add_argument("--input", default=None)
     p.add_argument("--out", default=None)
     p.add_argument("--title", default=None)
@@ -515,7 +652,7 @@ def main(argv=None):
                     inp = json.load(fh)
             except (OSError, ValueError) as exc:
                 raise PRError("cannot read --input %s (%s); pass a JSON object file" % (a.input, exc))
-        body = render(a.run, inp, a.repo)
+        body = render(a.run, inp, a.repo, earlier=a.earlier)
         if not a.out:
             sys.stdout.write(body)
             return 0
