@@ -77,6 +77,38 @@ class GenerateTest(unittest.TestCase):
         self.assertIn("# codex", self.read("codex", "rules", "default.rules"))
         self.assertFalse(os.path.exists(os.path.join(self.dist, "claude-code", "rules")))
 
+    def test_scripts_schemas_and_models_ship_in_both_trees(self):
+        self.gen()
+        for h in ("claude-code", "codex"):
+            for rel in (("scripts", "demo.py"), ("schemas", "demo.json")):
+                with open(os.path.join(FIXTURE_SRC, "..", *rel), "rb") as fh:
+                    src = fh.read()
+                with open(os.path.join(self.dist, h, *rel), "rb") as fh:
+                    self.assertEqual(fh.read(), src)
+            with open(os.path.join(FIXTURE_SRC, "models.toml"), "rb") as fh:
+                with open(os.path.join(self.dist, h, "models.toml"), "rb") as out:
+                    self.assertEqual(out.read(), fh.read())
+        self.assertTrue(os.access(os.path.join(self.dist, "codex", "scripts", "demo.py"), os.X_OK))
+        # a hand edit of a shipped script fails --check
+        with open(os.path.join(self.dist, "codex", "scripts", "demo.py"), "a") as fh:
+            fh.write("# edit\n")
+        r = run("--check", "--src", FIXTURE_SRC, "--dist", self.dist)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("differs: codex/scripts/demo.py", r.stderr)
+
+    def test_check_ignores_pycache_and_pyc_in_dist(self):
+        self.gen()
+        cache = os.path.join(self.dist, "codex", "scripts", "__pycache__")
+        os.makedirs(cache)
+        with open(os.path.join(cache, "demo.cpython-312.pyc"), "wb") as fh:
+            fh.write(b"x")
+        with open(os.path.join(self.dist, "codex", "scripts", "stray.pyc"), "wb") as fh:
+            fh.write(b"x")
+        r = run("--check", "--src", FIXTURE_SRC, "--dist", self.dist)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.gen()  # regenerate wipes them without complaint
+        self.assertFalse(os.path.exists(cache))
+
     def test_generating_twice_is_identical(self):
         self.gen()
         first = generate.read_tree(self.dist)

@@ -55,6 +55,9 @@ harness.toml layout (harness ids: claude-code, codex):
 
 Output (deterministic: sorted, no timestamps):
   dist/claude-code/.claude-plugin/plugin.json, skills/<name>/..., agents/<name>.md
+  both trees also get scripts/*.py and schemas/*.json (from beside src/) and
+      models.toml (from src/models.toml), copied byte-for-byte; `{{scripts_dir}}`
+      (a per-harness variable) is where skills find the scripts
   dist/codex/plugin.json and .codex-plugin/plugin.json (identical), skills/<name>/...,
       agents/<name>.toml and rules/<name>.rules (NOT plugin components; `setup`
       installs them into the project)
@@ -367,17 +370,42 @@ def generate(src):
     except tomllib.TOMLDecodeError as exc:
         raise GenerateError(f"src/harness.toml is not valid TOML ({exc}); fix it.")
     files = {}
+    shared = shared_files(src)
     for h in HARNESSES:
         for rel, f in generate_harness(src, config, h).items():
             files[f"{h}/{rel}"] = f
+        for rel, f in shared.items():
+            if f"{h}/{rel}" in files:
+                raise GenerateError(f"{h}/{rel}: generated skills/agents collide with a shipped script, "
+                                    f"schema or model table; rename the source.")
+            files[f"{h}/{rel}"] = f
     return files
+
+
+def shared_files(src):
+    """Files copied byte-for-byte into every plugin tree: scripts/*.py and
+    schemas/*.json from beside src/, and src/models.toml (as models.toml)."""
+    root = os.path.dirname(os.path.abspath(src))
+    out = {}
+    for folder, suffix in (("scripts", ".py"), ("schemas", ".json")):
+        base = os.path.join(root, folder)
+        for fn in _listdir(base):
+            full = os.path.join(base, fn)
+            if fn.endswith(suffix) and os.path.isfile(full):
+                out[f"{folder}/{fn}"] = File(_read(full), _is_exe(full))
+    models = os.path.join(src, "models.toml")
+    if os.path.isfile(models):
+        out["models.toml"] = File(_read(models), False)
+    return out
 
 
 def read_tree(dist):
     found = {}
     for dirpath, dirnames, filenames in os.walk(dist):
-        dirnames.sort()
+        dirnames[:] = sorted(x for x in dirnames if x not in _JUNK_DIRS)
         for fn in filenames:
+            if fn in _JUNK_FILES or fn.endswith(".pyc"):
+                continue
             full = os.path.join(dirpath, fn)
             found[os.path.relpath(full, dist).replace(os.sep, "/")] = File(_read(full), _is_exe(full))
     return found

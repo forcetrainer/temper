@@ -27,8 +27,11 @@ CLAUDE_ALIASES = ("sonnet", "opus", "haiku", "fable")
 SLUG_RE = re.compile(r"^gpt-(\d+(?:\.\d+)*)-([a-z]+)$")
 FAMILY_RE = re.compile(r"^[a-z]+$")
 
-DEFAULT_TABLE = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), os.pardir, "src", "models.toml")
+_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir)
+# In the repo the table is src/models.toml; in a generated plugin it is models.toml at the root.
+DEFAULT_TABLE = os.path.join(_ROOT, "src", "models.toml")
+if not os.path.exists(DEFAULT_TABLE):
+    DEFAULT_TABLE = os.path.join(_ROOT, "models.toml")
 
 
 class ModelError(Exception):

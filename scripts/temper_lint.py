@@ -40,8 +40,18 @@ class Spec:
 
     def _header(self):
         out = []
+        start = 0
+        if self.lines and self.lines[0].strip() == "---":
+            # a front matter block (forge-style `system:` keys) precedes the header
+            end = next((k for k in range(1, len(self.lines)) if self.lines[k].strip() == "---"), None)
+            if end is not None:
+                start = end + 1
+                while start < len(self.lines) and not self.lines[start].strip():
+                    start += 1
         for i, line in enumerate(self.lines):
-            if i == 0 and line.startswith("# "):
+            if i < start:
+                continue
+            if i == start and line.startswith("# "):
                 continue
             if line.startswith("## "):
                 break

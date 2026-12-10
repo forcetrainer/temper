@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/forcetrainer/temper/schemas/verdict.json",
+  "title": "temper reviewer verdict",
+  "description": "A reviewer's verdict (review spec RV2.3). Every finding is reported; temper_dispose.py decides what happens to each one (RV3, RV4).",
+  "type": "object",
+  "required": ["findings"],
+  "additionalProperties": false,
+  "properties": {
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "location",
+          "evidence",
+          "effect",
+          "severity",
+          "summary",
+          "security",
+          "human_action",
+          "breaks_relied_behaviour"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "location": {
+            "description": "file:line, the file path relative to the repo root and a 1-based line number.",
+            "type": "string",
+            "pattern": "^[^\\s:][^:]*:[1-9][0-9]*$"
+          },
+          "evidence": {
+            "type": "object",
+            "required": ["quote", "trigger"],
+            "additionalProperties": false,
+            "properties": {
+              "quote": {
+                "description": "A snippet quoted from the file on disk at or near the location.",
+                "type": "string",
+                "minLength": 1
+              },
+              "trigger": {
+                "description": "The input or situation that makes it go wrong.",
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          },
+          "effect": {
+            "type": "string",
+            "enum": ["behaviour", "test-quality", "style", "rule"]
+          },
+          "severity": {
+            "type": "string",
+            "enum": ["high", "medium", "low"]
+          },
+          "summary": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "security": {
+            "description": "A security problem.",
+            "type": "boolean"
+          },
+          "human_action": {
+            "description": "Needs an action only a human can take.",
+            "type": "boolean"
+          },
+          "breaks_relied_behaviour": {
+            "description": "The fix would change behaviour users rely on.",
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  }
+}
