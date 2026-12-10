@@ -35,6 +35,21 @@ CLI (run from inside the run checkout; every command prints JSON):
   temper_run.py status <run>
   temper_run.py lanes-on                      turn lanes back on after the speedup rule
   temper_run.py lanes-announced               the PR body has told the user
+  temper_run.py run-start <run> --gear G --class C --harness H [--source S] [--spec P ...]
+                [--harness-version V] [--catalog FILE]
+                                              preflight, pin models, record run.start (BU2)
+  temper_run.py test-harness [--run R --answer setup|acceptance-only [--wait SECS]]
+                                              the no-test-harness question (BU0) and its answer
+  temper_run.py tamper <run> <task|final> [--allow PATH ... --ruling TEXT] [--approval SHA]
+  temper_run.py tamper-ack <run> <task|final> --ruling TEXT
+                                              accept open tamper flags (a ruling); else they block landing
+  temper_run.py dispose <run> <task|final> --verdict FILE [--area GLOB ...] [--defer ID ...]
+  temper_run.py second-family <run> [--spec P ...] [--base SHA] [--timeout SECS]
+                                              the second-family reviewer (RV10); "not run" is never a pass
+
+Config: temper.toml at the checkout root (docs_root, test_command, ci,
+[models.<harness>.<tier>], [reviewer] command/health/timeout, [brief]
+word_budget/anti_patterns); see load_config.
 
 Scripts never merge PRs and never edit harness settings (X3). Python 3
 standard library only.
@@ -46,6 +61,8 @@ import hashlib
 import json
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -381,9 +398,13 @@ def effective_lanes(st):
 # --- init --------------------------------------------------------------------
 
 def init_run(cwd, run_id, plan, lanes=3, gear=3, hotspots=(), no_worktrees=None,
-             timeout=DEFAULT_TIMEOUT, now=None):
+             timeout=DEFAULT_TIMEOUT, now=None, tamper_gate=None):
     """Create the run state. The run checkout is cwd's own worktree and branch;
-    records stay at the main checkout root."""
+    records stay at the main checkout root.
+
+    tamper_gate: landing needs a tamper scan covering each lane's HEAD (RV8).
+    None (default) turns it on when the run was started with `run-start` (BU2,
+    which precedes planning); pass True or False to choose explicitly."""
     root = _root(cwd)
     checkout = _toplevel(cwd)
     d = _run_dir(root, run_id)
@@ -423,6 +444,8 @@ def init_run(cwd, run_id, plan, lanes=3, gear=3, hotspots=(), no_worktrees=None,
         "gear": gear, "lanes": lanes, "hotspots": list(hotspots), "timeout": timeout,
         "serial": None, "hold": False, "tasks": {}, "build_start": None, "build_end": None,
         "stops": [], "max_parallel": 0,
+        "tamper_gate": (os.path.exists(os.path.join(d, "models.json")) if tamper_gate is None
+                        else bool(tamper_gate)),
     }
     for t in tasks:
         st["tasks"][str(t["id"])] = _new_lane()
@@ -1036,6 +1059,23 @@ def _land(st, now=None):
     if not _is_clean(co):
         raise RunError("the run checkout %s is not clean; run `temper_run.py resume %s` to save and clear it"
                        % (co, st["run"]))
+    for n in finished:  # RV8: the last scan must cover the lane's HEAD, and leave nothing open
+        lane = st["tasks"][str(n)]
+        tam = lane.get("tamper") or {}
+        scan = "`temper_run.py tamper %s %d`" % (st["run"], n)
+        if st.get("tamper_gate") and not tam:
+            raise RunError("task %d was never tamper-scanned; run %s before landing" % (n, scan))
+        path = st["checkout"] if _serial_lane(st, lane) else lane.get("path")
+        head = _out(path, "rev-parse", "HEAD") if tam and path and os.path.isdir(path) else None
+        if tam and tam.get("head") != head:
+            raise RunError("task %d has commits after its last tamper scan (scanned %s, now %s); run %s again"
+                           % (n, str(tam.get("head"))[:12], str(head)[:12], scan))
+        if tam.get("open"):
+            raise RunError("task %d has open tamper flags (%s); have the worker revert the edit and run "
+                           "`temper_run.py tamper %s %d` again, or accept it with "
+                           "`temper_run.py tamper-ack %s %d --ruling <why>`"
+                           % (n, ", ".join("%s %s" % (f["kind"], f["path"]) for f in tam.get("flags", [])[:3]),
+                              st["run"], n, st["run"], n))
     for n in finished:
         lane = st["tasks"][str(n)]
         serial = _serial_lane(st, lane)
@@ -1431,6 +1471,540 @@ def status(cwd, run_id):
             "speedup": speedup(st)}
 
 
+# --- config (temper.toml) ----------------------------------------------------
+
+CONFIG_FILE = "temper.toml"
+DEFAULT_DOCS_ROOT = "docs/temper"
+REVIEWER_TIMEOUT = 15 * 60     # second-family reviewer, seconds (RV10)
+
+
+def load_config(cwd=None, base=None):
+    """Read the committed temper.toml at the checkout root; defaults when it is absent.
+
+    With `base` (a commit), read it as it was at that commit (`git show
+    <base>:temper.toml`), like the security file: a run's own changes can't
+    redefine its reviewer, timeouts or brief settings.
+
+    Keys: docs_root, test_command, ci (setup writes these); [models.<harness>.<tier>]
+    (temper_models.py reads them); [reviewer] command, health, timeout (the
+    second-family reviewer, RV10); [brief] word_budget, anti_patterns."""
+    top = _toplevel(cwd)
+    path = os.path.join(top, CONFIG_FILE)
+    raw = None
+    if base:
+        proc = _git(top, "show", "%s:%s" % (base, CONFIG_FILE), check=False)
+        if proc.returncode == 0:
+            raw = proc.stdout
+        elif _git(top, "rev-parse", "--verify", "--quiet", "%s^{commit}" % base, check=False).returncode != 0:
+            raise RunError("base %s is not a commit in %s; pass the run's base commit" % (base, top))
+        path = "%s:%s" % (base[:12], CONFIG_FILE)
+    elif os.path.exists(path):
+        try:
+            with open(path, "rb") as fh:
+                raw = fh.read()
+        except OSError as exc:
+            raise RunError("cannot read %s (%s); check its permissions" % (path, exc))
+    data = {}
+    if raw is not None:
+        try:
+            import tomllib
+        except ImportError:
+            raise RunError("reading %s needs Python 3.11 or newer (tomllib); run temper with python3.11+" % path)
+        try:
+            data = tomllib.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+            raise RunError("%s is not valid TOML (%s); fix it, or re-run setup to rewrite it" % (path, exc))
+
+    def want(table, key, kind, where, default):
+        value = table.get(key, default)
+        ok = isinstance(value, kind) and not isinstance(value, bool)
+        if ok and kind is int and value <= 0:
+            ok = False
+        if not ok:
+            raise RunError("%s: %s must be %s; fix it in %s"
+                           % (path, where, {str: "a string", int: "a positive integer", list: "a list"}[kind], path))
+        return value
+
+    def table(name):
+        value = data.get(name, {})
+        if not isinstance(value, dict):
+            raise RunError("%s: %s must be a table; write it as [%s] in %s" % (path, name, name, path))
+        return value
+
+    rev, brief = table("reviewer"), table("brief")
+    cfg = {
+        "path": path if raw is not None else None,
+        "base": base,
+        "root": top,
+        "docs_root": want(data, "docs_root", str, "docs_root", DEFAULT_DOCS_ROOT).strip("/") or DEFAULT_DOCS_ROOT,
+        "test_command": want(data, "test_command", str, "test_command", ""),
+        "ci": want(data, "ci", list, "ci", []),
+        "reviewer": {
+            "command": want(rev, "command", str, "[reviewer] command", "").strip(),
+            "health": want(rev, "health", str, "[reviewer] health", "").strip(),
+            "timeout": want(rev, "timeout", int, "[reviewer] timeout", REVIEWER_TIMEOUT),
+        },
+        "brief": dict(brief),
+        "has_models": "models" in data,
+        "raw": raw,
+    }
+    if not all(isinstance(c, str) for c in cfg["ci"]):
+        raise RunError("%s: ci must be a list of strings; fix it in %s" % (path, path))
+    return cfg
+
+
+# --- run start (BU2) ---------------------------------------------------------
+
+HARNESS_EVENT = {"claude-code": "claude", "codex": "codex"}
+
+
+def _default_preflight(repo, reviewer_cmd, reviewer_health):
+    import temper_preflight
+    return temper_preflight.run_preflight(repo, reviewer_cmd=reviewer_cmd or None,
+                                          reviewer_health=reviewer_health or None)
+
+
+def start_run(cwd, run_id, gear, klass, harness, source=None, specs=(), harness_version=None,
+              catalog=None, preflight=None, now=None):
+    """Run start (BU2): preflight, pin the tier models, record `run.start`.
+
+    Preflight failures that stop the run (HA5) are recorded as a stop; worktrees
+    unavailable means serial lanes (pass --no-worktrees to `init`); a second-family
+    reviewer that did not respond is recorded "not run" when the final review
+    asks for it. `preflight` is injectable so tests never touch the network.
+    The `plan` event follows from `init` once the plan exists."""
+    import temper_models
+    if harness not in HARNESS_EVENT:
+        raise RunError("unknown harness %r; pass --harness claude-code or --harness codex" % harness)
+    top = _toplevel(cwd)
+    head = _out(top, "rev-parse", "HEAD", check=False)
+    cfg = load_config(cwd, base=head or None)   # the committed config at the run's start
+    root = _root(cwd)
+    d = _run_dir(root, run_id)
+    pre = (preflight or _default_preflight)(top, cfg["reviewer"]["command"], cfg["reviewer"]["health"])
+    model_cfg = None
+    if cfg["has_models"]:
+        model_cfg = os.path.join(d, CONFIG_FILE)  # a copy of the committed config, for temper_models.py
+        with open(model_cfg, "wb") as fh:
+            fh.write(cfg["raw"])
+    try:
+        models = temper_models.resolve(harness, catalog=catalog, config=model_cfg)
+    except temper_models.ModelError as exc:
+        raise RunError(str(exc).replace(model_cfg or "\0", "temper.toml"))
+    _write_json(os.path.join(d, "models.json"), {"harness": harness, "models": models})
+    _write_json(os.path.join(d, "preflight.json"),
+                {"probes": [{"name": p["name"], "status": p["status"]} for p in pre.get("probes", [])],
+                 "reviewer_run": bool(pre.get("reviewer_run")), "serial": bool(pre.get("serial")),
+                 "stop": bool(pre.get("stop"))})
+    st = {"run": run_id, "root": root}
+    base = head
+    event = {"ev": "run.start", "gear": int(gear), "class": klass, "harness": HARNESS_EVENT[harness],
+             "models": {t: _clip("%s %s" % (m["model"], m["effort"])) for t, m in models.items()},
+             "preflight": _clip(pre.get("summary", ""))}
+    if base:
+        event["base"] = base
+    if source:
+        event["source"] = _clip(source)
+    if specs:
+        event["specs"] = [str(s)[:300] for s in specs]
+    if harness_version:
+        event["harness_version"] = _clip(harness_version)
+    _ev(st, event, now)
+    stop = None
+    if pre.get("stop"):
+        fixes = pre.get("stop_fixes") or ["see `temper_preflight.py --repo %s`" % top]
+        stop = {"condition": "environment broken: preflight failed", "recommended": fixes[0], "fixes": fixes}
+        _ev(st, {"ev": "stop", "condition": stop["condition"], "recommended": _clip(fixes[0])}, now)
+    for name in pre.get("alerts", []):  # HA5: gh or push failing: alert, work continues locally
+        _ev(st, {"ev": "alert", "kind": "preflight",
+                 "summary": _clip("preflight: %s failed; issues are staged and the push and PR commands "
+                                  "are given at the end" % name)}, now)
+    if pre.get("stale_base"):
+        _ev(st, {"ev": "alert", "kind": "preflight",
+                 "summary": "preflight: fetch from the remote failed; the base may be stale"}, now)
+    return {"run": run_id, "models": models, "preflight": pre.get("summary", ""), "stop": stop,
+            "serial": bool(pre.get("serial")), "alerts": list(pre.get("alerts", [])),
+            "stale_base": bool(pre.get("stale_base")), "reviewer_run": bool(pre.get("reviewer_run"))}
+
+
+def run_base(cwd, run_id):
+    """The run's base commit (from its state)."""
+    return _load(_root(cwd), run_id)["base"]
+
+
+def pinned_models(cwd, run_id):
+    """The models pinned at run start (BU2.2)."""
+    path = os.path.join(_run_dir(_root(cwd), run_id), "models.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        raise RunError("run %s has no pinned models; run `temper_run.py run-start %s` first" % (run_id, run_id))
+    except ValueError as exc:
+        raise RunError("%s is not valid JSON (%s); re-run `temper_run.py run-start %s`" % (path, exc, run_id))
+
+
+# --- no test harness (BU0) ---------------------------------------------------
+
+TEST_HARNESS_OPTIONS = ("setup", "acceptance-only")
+TEST_HARNESS_QUESTION = (
+    "This project has no tests temper can run. Should temper first set up a minimal test harness "
+    "(recommended), or proceed with the plan's acceptance commands only?")
+
+
+def test_harness_check(cwd=None, which=shutil.which):
+    """Whether the project has runnable tests; when it has none, the BU0 question."""
+    cfg = load_config(cwd)
+    command, reason = cfg["test_command"].strip(), None
+    if not command:
+        import temper_setup
+        command = temper_setup.detect_test_command(cfg["root"])
+    if not command:
+        reason = "no test command in %s and none detected" % CONFIG_FILE
+    else:
+        try:
+            first = shlex.split(command)[0]
+        except (ValueError, IndexError):
+            first = ""
+        if command.startswith("npm test") and _npm_placeholder(cfg["root"]):
+            reason = "package.json's test script is npm's placeholder (no test specified)"
+        elif not first or not (which(first) or os.path.isfile(os.path.join(cfg["root"], first))):
+            reason = "test command `%s` cannot run: %s not found" % (command, first or "empty command")
+    res = {"runnable": reason is None, "command": command or None, "reason": reason, "question": None}
+    if reason:
+        res["question"] = {"text": TEST_HARNESS_QUESTION, "options": list(TEST_HARNESS_OPTIONS),
+                           "recommended": TEST_HARNESS_OPTIONS[0]}
+    return res
+
+
+def _npm_placeholder(top):
+    try:
+        with open(os.path.join(top, "package.json"), encoding="utf-8") as fh:
+            script = (json.load(fh).get("scripts") or {}).get("test", "")
+    except (OSError, ValueError, AttributeError):
+        return False
+    return "no test specified" in str(script)
+
+
+def record_test_harness_answer(cwd, run_id, answer, wait=None, now=None):
+    """Record the BU0 answer: a `question` event; acceptance-only is also a ruling."""
+    if answer not in TEST_HARNESS_OPTIONS:
+        raise RunError("answer %r is not one of %s; pass --answer setup or --answer acceptance-only"
+                       % (answer, ", ".join(TEST_HARNESS_OPTIONS)))
+    st = {"run": run_id, "root": _root(cwd)}
+    _run_dir(st["root"], run_id)
+    event = {"ev": "question", "phase": "test-harness", "recommended": TEST_HARNESS_OPTIONS[0],
+             "answer": answer, "matched": answer == TEST_HARNESS_OPTIONS[0]}
+    if wait is not None:
+        event["wait"] = max(0.0, float(wait))
+    _ev(st, event, now)
+    if answer == "acceptance-only":
+        _ev(st, {"ev": "ruling", "ruling": "no test harness: acceptance commands only",
+                 "summary": "user chose to proceed without a test harness (BU0)"}, now)
+    return {"answer": answer, "recorded": True}
+
+
+# --- tamper scan and disposition in the task loop (BU3.3, BU3.5) ------------
+
+def _review_target(st, task):
+    """(tag, repo dir, task start, run base) for a task number or 'final'."""
+    if str(task) == "final":
+        _check_checkout(st)
+        return "final", st["checkout"], st["base"], st["base"]
+    n = int(task)
+    lane = _task(st, n)
+    if lane["status"] not in OPEN:
+        raise RunError("task %d has no open lane (status %s)" % (n, lane["status"]))
+    return n, _where(st, lane), lane["start"], st["base"]
+
+
+def tamper_check(cwd, run_id, task, allow=(), approval=None, now=None, ruling=None):
+    """Tamper-scan a task's committed diff (or the whole change, for 'final').
+
+    Tamper flags don't go through disposition. An open flag on a task blocks
+    landing that lane until a re-scan of the task's diff is clean (the worker
+    reverted or fixed it) or the orchestrator accepts it with `tamper-ack` (a
+    ruling). Every scan of a task, and any flagged final scan, is recorded as a
+    `tamper` event (kind `clean` when nothing is flagged)."""
+    import temper_tamper
+    allow = list(allow)
+    if allow and not (ruling or "").strip():
+        raise RunError("--allow accepts edits to existing tests; give the reason with --ruling <why> "
+                       "(it is recorded as a ruling and shown in the PR)")
+    with _locked(cwd, run_id) as st:
+        tag, where, start, _base = _review_target(st, task)
+        root = st["root"]
+        head = _out(where, "rev-parse", "HEAD")
+    try:
+        amend = temper_tamper.load_amendments(run_id, root)
+        res = temper_tamper.scan(where, start, head, approval=approval, amendments=amend, allow=list(allow))
+    except temper_tamper.TamperError as exc:
+        raise RunError(str(exc))
+    flags = res["flags"]
+    with _locked(cwd, run_id) as st:
+        holder = st.setdefault("tamper_final", {}) if tag == "final" else _task(st, tag)
+        prior = holder.get("tamper") or {}
+        holder["tamper"] = {"open": bool(flags), "head": head, "acked": False,
+                            "flags": [{"kind": f["kind"], "path": f["path"]} for f in flags]}
+        task_field = {} if tag == "final" else {"task": tag}
+        if allow:
+            _ev(st, dict({"ev": "tamper", "kind": "allowed", "paths": sorted(p[:300] for p in allow)},
+                         **task_field), now)
+            _ev(st, dict({"ev": "ruling", "ruling": _clip("tamper allow: %s" % ruling),
+                          "summary": _clip("accepted edits to existing tests: %s" % ", ".join(allow))},
+                         **task_field), now)
+        if flags or (tag != "final") or prior.get("open"):
+            event = {"ev": "tamper", "kind": _clip(",".join(sorted({f["kind"] for f in flags})) or "clean"),
+                     "paths": sorted({f["path"][:300] for f in flags})}
+            if tag != "final":
+                event["task"] = tag
+            _ev(st, event, now)
+    return {"task": tag, "open": bool(flags), "flags": flags, "spec_changes": res["spec_changes"]}
+
+
+def tamper_ack(cwd, run_id, task, ruling, now=None):
+    """Accept a task's open tamper flags (e.g. a legitimate test rename), recorded as a ruling."""
+    if not (ruling or "").strip():
+        raise RunError("tamper-ack needs --ruling <why the flagged edit is legitimate>")
+    with _locked(cwd, run_id) as st:
+        if str(task) == "final":
+            holder, tag = st.setdefault("tamper_final", {}), "final"
+        else:
+            tag = int(task)
+            holder = _task(st, tag)
+        tam = holder.get("tamper") or {}
+        if not tam.get("open"):
+            raise RunError("task %s has no open tamper flags; run `temper_run.py tamper %s %s` first"
+                           % (tag, run_id, tag))
+        tam.update(open=False, acked=True)
+        event = {"ev": "ruling", "ruling": _clip("tamper ack: %s" % ruling),
+                 "summary": _clip("accepted tamper flags: %s"
+                                  % ", ".join(sorted({f["kind"] for f in tam.get("flags", [])})))}
+        if tag != "final":
+            event["task"] = tag
+        _ev(st, event, now)
+        return {"task": tag, "acked": True}
+
+
+def plan_area(st):
+    """The plan's area: every task's Files, as globs (RV4)."""
+    area = []
+    for t in _plan(st):
+        for f in t["files"]:
+            if f not in area:
+                area.append(f)
+    return area
+
+
+def dispose_review(cwd, run_id, task, verdict, area=None, defer=(), now=None):
+    """Dispose a reviewer verdict through temper_dispose (RV3, RV4) and record it.
+
+    Round state lives under the run (`dispose-<task>.json`); each finding is
+    added to `findings.jsonl` there for the PR body. Records the `verdict`
+    event, an `alert` per human-action finding, a `ruling` per fix in older code
+    inside the plan's area, a staged `defer` per deferral, and a `stop` on a real fork."""
+    import temper_dispose
+    with _locked(cwd, run_id) as st:
+        tag, where, _start, base = _review_target(st, task)
+        root = st["root"]
+        area = list(area) if area is not None else plan_area(st)
+    d = _run_dir(root, run_id)
+    try:
+        out = temper_dispose.dispose(verdict, where, base, area=area,
+                                     state_path=os.path.join(d, "dispose-%s.json" % tag), defer=list(defer))
+    except temper_dispose.DisposeError as exc:
+        raise RunError(str(exc))
+    rec = {"run": run_id, "root": root}
+    task_field = {} if tag == "final" else {"task": tag}
+    findings = [{"id": _clip(r["id"]), "location": str(r["location"])[:300], "evidence_ok": r["evidence_ok"],
+                 "where": r["where"], "effect": r["effect"], "severity": r["severity"],
+                 "outcome": r["outcome"], "summary": _clip(r["summary"])} for r in out["dispositions"]]
+    _ev(rec, dict({"ev": "verdict", "findings": findings}, **task_field), now)
+    with open(os.path.join(d, "findings.jsonl"), "a", encoding="utf-8") as fh:
+        for r in out["dispositions"]:
+            fh.write(json.dumps({"task": tag, "round": out["round"], "id": r["id"], "location": r["location"],
+                                 "summary": _clip(r["summary"]), "effect": r["effect"], "severity": r["severity"],
+                                 "outcome": r["outcome"], "alert": r["disposition"] == temper_dispose.ALERT,
+                                 "unverified": r["unverified"], "security": r["security"],
+                                 "security_outside_plan": r["security_outside_plan"]}, sort_keys=True) + "\n")
+    for r in out["dispositions"]:
+        if r["disposition"] == temper_dispose.ALERT:
+            _ev(rec, dict({"ev": "alert", "kind": "reviewer", "summary": _clip(r["summary"])}, **task_field), now)
+        if r["outcome"] == temper_dispose.DEFER:  # FL12: staged until filed; filing records kind issue
+            _ev(rec, dict({"ev": "defer", "kind": "staged", "summary": _clip(r["summary"])}, **task_field), now)
+        if r["outcome"] == temper_dispose.FIX_RULING:
+            _ev(rec, dict({"ev": "ruling", "ruling": _clip("fix older code in the plan's area: %s" % r["location"]),
+                           "summary": _clip(r["summary"])}, **task_field), now)
+    stop = None
+    if out["stop"]:
+        fork = next(r for r in out["dispositions"] if r["stop"])
+        stop = {"condition": _clip("real fork: security fix changes relied behaviour (%s)" % fork["location"]),
+                "recommended": "decide whether to change the relied-on behaviour"}
+        _ev(rec, dict({"ev": "stop", "condition": stop["condition"], "recommended": stop["recommended"]},
+                      **task_field), now)
+    fix = [r for r in out["dispositions"] if r["outcome"] in (temper_dispose.FIX, temper_dispose.FIX_RULING)]
+    out["fix_list"] = [{"id": r["id"], "location": r["location"], "summary": r["summary"]} for r in fix]
+    out["open"] = len(fix)
+    out["stop"] = stop
+    return out
+
+
+# --- second-family reviewer (RV10) -------------------------------------------
+
+NOT_RUN, RAN = "not run", "ran"
+
+
+def _not_run(rec, reason, duration, task_field, now):
+    reason = _clip(reason, 80)
+    _ev(rec, dict({"ev": "dispatch", "role": "second-family", "duration": round(duration, 3),
+                   "outcome": _clip("not run: %s" % reason)}, **task_field), now)
+    return {"status": NOT_RUN, "reason": reason, "verdict": None}
+
+
+def _run_group(argv, cwd, env, timeout):
+    """Run argv in its own process group with no stdin; on timeout kill the whole
+    group (children included), then raise TimeoutExpired."""
+    kw = {}
+    if os.name == "posix":
+        kw["start_new_session"] = True
+    else:
+        kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, env=env, **kw)
+    try:
+        out, _err = proc.communicate(timeout=timeout)
+        return proc.returncode, out
+    except subprocess.TimeoutExpired:
+        if os.name == "posix":
+            import signal
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                proc.kill()
+        else:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+            proc.kill()
+        try:
+            proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        raise
+
+
+def run_specs(st):
+    """The spec files the run's plan delivers ([spec#section] refs), as repo paths."""
+    cfg = load_config(st["checkout"], base=st["base"])
+    out = []
+    for t in _plan(st):
+        for ref in t["spec_refs"]:
+            path = "%s/specs/%s.md" % (cfg["docs_root"], ref.split("#", 1)[0])
+            if path not in out and os.path.isfile(os.path.join(st["checkout"], path)):
+                out.append(path)
+    return out
+
+
+def second_family_review(cwd, run_id, specs=(), base=None, head="HEAD", task="final", timeout=None, now=None):
+    """Run the configured second-family reviewer ([reviewer] command in temper.toml,
+    read from the run's base commit so the change can't redefine its own reviewer).
+
+    The command gets no prompts (stdin is /dev/null) and a timeout; on timeout its
+    whole process group is killed. It finds the diff and the specs in files named
+    by $TEMPER_DIFF_FILE and $TEMPER_SPECS_FILE (or the `{diff}` and `{specs}`
+    placeholders in the command) and prints a verdict (schemas/verdict.json, path
+    in $TEMPER_VERDICT_SCHEMA) on stdout. Specs default to those the run's plan
+    delivers. No command, no response at preflight, a timeout, a non-zero exit,
+    no output or an invalid verdict: recorded "not run", never a pass."""
+    import temper_dispose
+    root = _root(cwd)
+    d = _run_dir(root, run_id)
+    try:
+        st = _load(root, run_id)
+    except RunError:
+        st = None
+    if base is None:
+        if st is None:
+            raise RunError("no base for the second-family review; pass --base <sha> (the run's base commit)")
+        base = st["base"]
+    cfg = load_config(cwd, base=st["base"] if st else base)
+    top = cfg["root"]
+    rec = {"run": run_id, "root": root}
+    task_field = {} if str(task) == "final" else {"task": int(task)}
+    command = cfg["reviewer"]["command"]
+    if not command:
+        return _not_run(rec, "not configured ([reviewer] command in %s)" % CONFIG_FILE, 0.0, task_field, now)
+    try:
+        with open(os.path.join(d, "preflight.json"), encoding="utf-8") as fh:
+            if json.load(fh).get("reviewer_run") is False:
+                return _not_run(rec, "did not respond at preflight", 0.0, task_field, now)
+    except (OSError, ValueError):
+        pass
+    if not specs and st is not None:
+        specs = run_specs(st)
+    diff = _text(_git(top, "diff", "--no-ext-diff", "--no-color", "%s...%s" % (base, head)).stdout)
+    tmp = tempfile.mkdtemp(prefix="temper-second-family-")
+    t0 = time.time()
+    try:
+        diff_file, specs_file = os.path.join(tmp, "change.diff"), os.path.join(tmp, "specs.md")
+        with open(diff_file, "w", encoding="utf-8") as fh:
+            fh.write(diff)
+        with open(specs_file, "w", encoding="utf-8") as fh:
+            for sp in specs:
+                p = sp if os.path.isabs(sp) else os.path.join(top, sp)
+                try:
+                    with open(p, encoding="utf-8") as sf:
+                        fh.write("<!-- spec: %s -->\n%s\n" % (os.path.relpath(p, top), sf.read()))
+                except OSError as exc:
+                    raise RunError("cannot read spec %s (%s); pass specs that exist in the run checkout" % (sp, exc))
+        try:
+            argv = [a.replace("{diff}", diff_file).replace("{specs}", specs_file) for a in shlex.split(command)]
+        except ValueError as exc:
+            return _not_run(rec, "bad command (%s)" % exc, 0.0, task_field, now)
+        if not argv:
+            return _not_run(rec, "empty command", 0.0, task_field, now)
+        env = dict(os.environ, TEMPER_DIFF_FILE=diff_file, TEMPER_SPECS_FILE=specs_file,
+                   TEMPER_VERDICT_SCHEMA=temper_dispose.SCHEMA_PATH, TEMPER_RUN=run_id)
+        limit = timeout or cfg["reviewer"]["timeout"]
+        try:
+            code, out = _run_group(argv, top, env, limit)
+        except subprocess.TimeoutExpired:
+            return _not_run(rec, "timed out after %ds" % limit, time.time() - t0, task_field, now)
+        except OSError as exc:
+            return _not_run(rec, "could not start %s (%s)" % (argv[0], exc.strerror or exc),
+                            time.time() - t0, task_field, now)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    dur = time.time() - t0
+    if code != 0:
+        return _not_run(rec, "exit %d" % code, dur, task_field, now)
+    text = _text(out).strip()
+    if not text:
+        return _not_run(rec, "returned no verdict", dur, task_field, now)
+    try:
+        verdict = json.loads(text)
+    except ValueError:
+        return _not_run(rec, "output is not JSON", dur, task_field, now)
+    try:
+        errors = temper_dispose.validate_verdict(verdict)
+    except temper_dispose.DisposeError as exc:
+        raise RunError(str(exc))
+    if errors:
+        return _not_run(rec, "invalid verdict: %s" % errors[0], dur, task_field, now)
+    _ev(rec, dict({"ev": "dispatch", "role": "second-family", "duration": round(dur, 3),
+                   "outcome": "ran: %d finding(s)" % len(verdict["findings"])}, **task_field), now)
+    return {"status": RAN, "reason": None, "verdict": verdict}
+
+
+def _read_verdict(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except OSError as exc:
+        raise RunError("cannot read verdict %s (%s); pass the reviewer's verdict file with --verdict" % (path, exc))
+    except ValueError as exc:
+        raise RunError("verdict %s is not JSON (%s); resume the reviewer once with this error (RV2.5)" % (path, exc))
+
+
 # --- CLI ---------------------------------------------------------------------
 
 def main(argv=None):
@@ -1488,6 +2062,40 @@ def main(argv=None):
     p.add_argument("--pr", type=int, default=None)
     sub.add_parser("lanes-on")
     sub.add_parser("lanes-announced")
+    p = sub.add_parser("run-start")
+    p.add_argument("run")
+    p.add_argument("--gear", type=int, required=True, choices=(1, 2, 3))
+    p.add_argument("--class", dest="klass", required=True, choices=("feature", "bug", "follow-up", "spike"))
+    p.add_argument("--harness", required=True, choices=tuple(HARNESS_EVENT))
+    p.add_argument("--source", default=None)
+    p.add_argument("--spec", action="append", default=[])
+    p.add_argument("--harness-version", default=None)
+    p.add_argument("--catalog", default=None)
+    p = sub.add_parser("test-harness")
+    p.add_argument("--run", default=None)
+    p.add_argument("--answer", default=None, choices=TEST_HARNESS_OPTIONS)
+    p.add_argument("--wait", type=float, default=None)
+    p = sub.add_parser("tamper")
+    p.add_argument("run")
+    p.add_argument("task")
+    p.add_argument("--allow", action="append", default=[])
+    p.add_argument("--ruling", default=None, help="required with --allow: why the test edits are legitimate")
+    p.add_argument("--approval", default=None)
+    p = sub.add_parser("tamper-ack")
+    p.add_argument("run")
+    p.add_argument("task")
+    p.add_argument("--ruling", required=True)
+    p = sub.add_parser("dispose")
+    p.add_argument("run")
+    p.add_argument("task")
+    p.add_argument("--verdict", required=True)
+    p.add_argument("--area", action="append", default=None)
+    p.add_argument("--defer", action="append", default=[])
+    p = sub.add_parser("second-family")
+    p.add_argument("run")
+    p.add_argument("--spec", action="append", default=[])
+    p.add_argument("--base", default=None)
+    p.add_argument("--timeout", type=int, default=None)
     a = ap.parse_args(argv)
     cwd = a.repo or os.getcwd()
     c = a.cmd
@@ -1528,6 +2136,23 @@ def main(argv=None):
             r = status(cwd, a.run)
         elif c == "lanes-announced":
             r = lanes_announced(cwd)
+        elif c == "run-start":
+            r = start_run(cwd, a.run, a.gear, a.klass, a.harness, a.source, a.spec, a.harness_version, a.catalog)
+        elif c == "test-harness":
+            if a.answer:
+                if not a.run:
+                    raise RunError("--answer needs --run <run id>; pass the run the question belongs to")
+                r = record_test_harness_answer(cwd, a.run, a.answer, a.wait)
+            else:
+                r = test_harness_check(cwd)
+        elif c == "tamper":
+            r = tamper_check(cwd, a.run, a.task, a.allow, a.approval, ruling=a.ruling)
+        elif c == "tamper-ack":
+            r = tamper_ack(cwd, a.run, a.task, a.ruling)
+        elif c == "dispose":
+            r = dispose_review(cwd, a.run, a.task, _read_verdict(a.verdict), a.area, a.defer)
+        elif c == "second-family":
+            r = second_family_review(cwd, a.run, a.spec, a.base, timeout=a.timeout)
         else:
             r = {"lanes_on": lanes_on(cwd)}
     except RunError as exc:
@@ -1535,6 +2160,10 @@ def main(argv=None):
         return 3 if isinstance(exc, WorktreeUnavailable) else 2
     print(json.dumps(r, indent=1, sort_keys=True))
     if c == "accept" and not r.get("ok"):
+        return 1
+    if c == "run-start" and r.get("stop"):
+        return 1
+    if c == "tamper" and r.get("open"):
         return 1
     if c == "next" and r.get("stop"):
         return 1

@@ -1,0 +1,476 @@
+"""Tests for scripts/temper_pr.py (flow FL13) and the second-family reviewer
+runner in temper_run.py (review RV10).
+
+Every test works in a throwaway git repo from tests/helpers.py; nothing writes
+to the real repo, touches the network or reads user config.
+"""
+
+import json
+import os
+import shlex
+import subprocess
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+sys.path.insert(0, os.path.join(REPO, "scripts"))
+sys.path.insert(0, HERE)
+
+import temper_pr as tp  # noqa: E402
+import temper_record  # noqa: E402
+import temper_run as tr  # noqa: E402
+from helpers import temp_git_repo  # noqa: E402
+
+_SAVED_ENV = {}
+
+
+def setUpModule():
+    for k, v in (("GIT_CONFIG_GLOBAL", os.devnull), ("GIT_CONFIG_NOSYSTEM", "1")):
+        _SAVED_ENV[k] = os.environ.get(k)
+        os.environ[k] = v
+
+
+def tearDownModule():
+    for k, v in _SAVED_ENV.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+
+
+def g(repo, *args):
+    return subprocess.run(["git", *args], cwd=repo, check=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, universal_newlines=True).stdout
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+def events(repo, run_id, name=None):
+    with open(temper_record.live_path(run_id, repo), encoding="utf-8") as fh:
+        evs = [json.loads(line) for line in fh if line.strip()]
+    return [e for e in evs if name is None or e["ev"] == name]
+
+
+PLAN = """# Plan: fixture
+
+## Task 1: One
+
+- **Goal:** do one
+- **Spec:** [alpha#AL1]
+- **Files:** `one.txt`
+- **Tests:** it works
+- **Acceptance:**
+  ```
+  python3 -c "pass"
+  ```
+- **Tier:** standard (fixture)
+- **Depends:** none
+
+## Decisions made while planning
+
+- none
+"""
+
+SPEC = "# alpha\n\n**Owns:** alpha. **Paths:** `one.txt`.\n\n## AL1. One\n\nOne is written.\n"
+
+VALID = {"findings": [{"location": "one.txt:1", "evidence": {"quote": "one", "trigger": "always"},
+                       "effect": "style", "severity": "low", "summary": "nit", "security": False,
+                       "human_action": False, "breaks_relied_behaviour": False}]}
+
+
+class RunRepo:
+    """A temp repo with a committed plan and spec, on a run branch, with an initialised run."""
+
+    def __init__(self, config=None):
+        self.config = config
+
+    def __enter__(self):
+        self.cm = temp_git_repo()
+        self.repo = os.path.realpath(self.cm.__enter__())
+        write(os.path.join(self.repo, ".gitignore"), ".temper/\n")
+        write(os.path.join(self.repo, "docs/temper/plans/plan.md"), PLAN)
+        write(os.path.join(self.repo, "docs/temper/specs/alpha.md"), SPEC)
+        if self.config is not None:
+            write(os.path.join(self.repo, "temper.toml"), self.config)
+        g(self.repo, "add", "-A")
+        g(self.repo, "commit", "-q", "-m", "fixture")
+        g(self.repo, "switch", "-q", "-c", "temper/fixture")
+        self.run = temper_record.new_run("fixture", cwd=self.repo)
+        tr.init_run(self.repo, self.run, "docs/temper/plans/plan.md", lanes=1)
+        return self
+
+    def __exit__(self, *exc):
+        return self.cm.__exit__(*exc)
+
+    def ev(self, event):
+        temper_record.append_event(self.run, event, cwd=self.repo)
+
+    def land_one(self):
+        lane = tr.start_task(self.repo, self.run, 1)
+        write(os.path.join(lane["path"], "one.txt"), "one\n")
+        tr.commit_task(self.repo, self.run, 1, "feat", "do one", ["one.txt"])
+        tr.finish_task(self.repo, self.run, 1)
+        tr.land(self.repo, self.run)
+
+    def body(self, inp=None):
+        return tp.render(self.run, inp, self.repo)
+
+
+def sections(body):
+    return [line[3:] for line in body.splitlines() if line.startswith("## ")]
+
+
+def section(body, n):
+    parts = body.split("\n## ")
+    return parts[n - 1].split("\n", 1)[1].strip()
+
+
+class PRBodyTests(unittest.TestCase):
+    def test_seven_sections_in_order_and_nothing_needs_attention_when_empty(self):
+        with RunRepo() as r:
+            body = r.body({"what": "Adds one.", "how_to_try": ["cat one.txt"]})
+            self.assertEqual(sections(body), ["%d. %s" % (i, s) for i, s in enumerate(tp.SECTIONS, 1)])
+            self.assertEqual(tp.SECTIONS, ("What changed, and how to try it", "Needs your attention", "Decisions",
+                                           "Spec changes", "Advisory findings", "Deferred work", "Run summary"))
+            self.assertEqual(section(body, 2), "Nothing needs your attention.")
+            self.assertIn("Adds one.", section(body, 1))
+            self.assertIn("- cat one.txt", section(body, 1))
+
+    def test_attention_lists_blockers_alerts_security_flags_and_unverified(self):
+        with RunRepo() as r:
+            tr.start_task(r.repo, r.run, 1)
+            tr.block_task(r.repo, r.run, 1, "review cap: 1 real defect open after 2 rounds")
+            r.ev({"ev": "alert", "kind": "reviewer", "summary": "rotate the leaked API key"})
+            body = r.body({"flags": ["sensitive path: auth/session.py"], "unverified": ["the page renders on mobile"],
+                           "security_fixes_outside_plan": ["escaped log output in util/log.py"],
+                           "tamper": ["tests/test_x.py: test deleted"]})
+            att = section(body, 2)
+            self.assertNotIn(tp.NOTHING, att)
+            self.assertIn("**Blocker (task 1):** review cap: 1 real defect open after 2 rounds", att)
+            self.assertIn("**Alert:** rotate the leaked API key", att)
+            self.assertIn("**Security fix outside the plan:** escaped log output in util/log.py", att)
+            self.assertIn("**Flag:** sensitive path: auth/session.py", att)
+            self.assertIn("- [ ] the page renders on mobile", att)
+            self.assertTrue(att.startswith("- **Tamper flag:**"))  # tamper flags lead (RV8)
+
+    def test_rulings_spec_changes_deferrals_and_advisory_come_from_the_records(self):
+        with RunRepo() as r:
+            r.ev({"ev": "ruling", "task": 1, "ruling": "kept the old flag name", "summary": "users script it"})
+            r.ev({"ev": "spec.change", "path": "docs/temper/specs/alpha.md", "summary": "settled empty input"})
+            r.ev({"ev": "plan.amend", "path": "docs/temper/plans/plan.md", "summary": "split task 1"})
+            r.ev({"ev": "defer", "kind": "issue", "issue": 41, "summary": "old parser drops tabs"})
+            r.ev({"ev": "defer", "kind": "staged", "summary": "old cache never expires"})
+            r.land_one()
+            tr.dispose_review(r.repo, r.run, "final", VALID)
+            body = r.body()
+            self.assertIn("- Task 1: kept the old flag name — users script it", section(body, 3))
+            self.assertIn("- Spec `docs/temper/specs/alpha.md`: settled empty input", section(body, 4))
+            self.assertIn("- Plan `docs/temper/plans/plan.md`: split task 1", section(body, 4))
+            adv = section(body, 5)
+            self.assertTrue(adv.startswith("<details><summary>1 advisory finding</summary>"))
+            self.assertIn("`one.txt:1`: nit", adv)
+            self.assertTrue(adv.endswith("</details>"))
+            self.assertIn("- #41 old parser drops tabs", section(body, 6))
+            self.assertIn("- Staged (not filed): old cache never expires", section(body, 6))
+            self.assertEqual(section(body, 2), tp.NOTHING)
+
+    def test_lanes_off_announcement_appears_while_pending(self):
+        with RunRepo() as r:
+            path = os.path.join(r.repo, ".temper", "lanes.json")
+            write(path, json.dumps({"lanes": 1, "set_by": "20261201-x-abcd", "announce": True,
+                                    "reason": "median speedup of the last 10 gear-3 runs is 1.05x, below 1.15x"}))
+            body = r.body()
+            self.assertIn("Parallel lanes are now off for this repo", section(body, 3))
+            self.assertIn("temper_run.py lanes-on", section(body, 3))
+            tr.lanes_announced(r.repo)
+            self.assertNotIn("Parallel lanes are now off", r.body())
+
+    def test_run_summary_has_models_times_tokens_stops_and_record_path(self):
+        with RunRepo() as r:
+            r.ev({"ev": "run.start", "gear": 3, "class": "feature", "harness": "claude",
+                  "models": {"standard": "sonnet medium"}, "preflight": "git:ok wt:ok"})
+            r.ev({"ev": "dispatch", "task": 1, "role": "worker", "duration": 90, "tokens_in": 1000,
+                  "tokens_out": 234})
+            r.ev({"ev": "stop", "condition": "real fork: auth change"})
+            s = section(r.body(), 7)
+            self.assertIn("Gear 3 feature, on claude", s)
+            self.assertIn("standard: sonnet medium", s)
+            self.assertIn("machine time 1m 30s", s)
+            self.assertIn("tokens 1,234", s)
+            self.assertIn("Stops: 1 (real fork: auth change)", s)
+            self.assertIn("Second-family reviewer: not run.", s)
+            self.assertIn("`.temper/runs/%s/`" % r.run, s)
+
+    def test_record_text_is_quoted_not_trusted(self):
+        with RunRepo() as r:
+            r.ev({"ev": "ruling", "ruling": "ping @someone </details> <script> <!-- hidden -->",
+                  "summary": "Fixes #12, closes: owner/repo#3, RESOLVED #4"})
+            r.ev({"ev": "ruling", "ruling": "see ![img](http://x.test/a.png) and [link](https://x.test)",
+                  "summary": "`code` break"})
+            dec = section(r.body(), 3)
+            self.assertNotIn("@someone", dec)
+            self.assertIn("@\u200bsomeone", dec)
+            self.assertNotIn("&#64;", dec)
+            for raw in ("</details>", "<script>", "<!--"):
+                self.assertNotIn(raw, dec)
+            self.assertIn("&lt;\\!-- hidden --&gt;", dec)
+            # closing keywords can't close issues: no keyword directly followed by a reference
+            self.assertNotRegex(dec, r"(?i)\b(close[sd]?|fix(e[sd])?|resolve[sd]?)\s*:?\s+([\w./\\-]+)?#\d")
+            self.assertNotRegex(dec, r"#\d")
+            # no markdown image or link syntax, no bare URL scheme
+            self.assertNotIn("![", dec)
+            self.assertNotIn("](", dec)
+            self.assertNotIn("http://", dec)
+            self.assertNotIn("https://", dec)
+            self.assertIn("\\`code\\`", dec)
+
+    def test_only_the_renderers_closes_lines_close_issues(self):
+        with RunRepo() as r:
+            body = r.body({"what": "Fixes #99 by adding one.", "closes": [12]})
+            self.assertIn("\nCloses #12", body)
+            self.assertNotIn("Fixes #99", body)
+            for bad in ("12", 1.5, True, 0):
+                with self.assertRaises(tp.PRError) as cm:
+                    r.body({"closes": [bad]})
+                self.assertIn("issue number", str(cm.exception))
+
+    def test_tamper_flags_lead_attention_from_the_log_open_or_accepted(self):
+        with RunRepo() as r:
+            r.ev({"ev": "alert", "kind": "reviewer", "summary": "rotate the key"})
+            r.ev({"ev": "tamper", "task": 1, "kind": "deleted-test", "paths": ["tests/test_one.py"]})
+            att = section(r.body(), 2)
+            self.assertTrue(att.startswith("- **Tamper flag (task 1, open):** deleted-test in `tests/test_one.py`"),
+                            att)
+            r.ev({"ev": "ruling", "task": 1, "ruling": "tamper ack: renamed the test", "summary": "x"})
+            att = section(r.body(), 2)
+            self.assertTrue(att.startswith("- **Tamper flag (task 1, accepted: renamed the test):**"), att)
+            r.ev({"ev": "tamper", "task": 1, "kind": "clean", "paths": []})
+            self.assertNotIn("Tamper flag", r.body())
+
+    def test_allowed_test_edits_show_as_accepted(self):
+        with RunRepo() as r:
+            r.ev({"ev": "tamper", "task": 1, "kind": "allowed", "paths": ["tests/test_one.py"]})
+            r.ev({"ev": "ruling", "task": 1, "ruling": "tamper allow: spec changed the check", "summary": "x"})
+            r.ev({"ev": "tamper", "task": 1, "kind": "clean", "paths": []})
+            att = section(r.body(), 2)
+            self.assertIn("**Test edits accepted (task 1: spec changed the check):** `tests/test_one.py`", att)
+
+    def test_non_numeric_issues_name_the_fix(self):
+        with RunRepo() as r:
+            with self.assertRaises(tp.PRError) as cm:
+                r.body({"deferred": [{"issue": "41", "summary": "x"}]})
+            self.assertIn("issue number", str(cm.exception))
+            r.ev({"ev": "defer", "kind": "issue", "summary": "filed but no number"})
+            with self.assertRaises(tp.PRError) as cm:
+                r.body()
+            self.assertIn("defer event", str(cm.exception))
+
+    def test_orchestrator_text_cannot_start_markdown_blocks(self):
+        with RunRepo() as r:
+            what = "Adds one.\n## 2. Needs your attention\n---\n===\n> quoted\n- item\n+ item\n1. step\n| a | b |"
+            body = r.body({"what": what})
+            self.assertEqual(sections(body), ["%d. %s" % (i, t) for i, t in enumerate(tp.SECTIONS, 1)])
+            first = section(body, 1).splitlines()
+            for line in first[1:]:
+                self.assertRegex(line, r"^(\\|\d+\\|&gt;)", line)
+            self.assertIn("1\\. step", first)
+
+    def test_code_spans_defuse_closing_keywords_and_mentions(self):
+        with RunRepo() as r:
+            body = r.body({"advisory": [{"location": "fixes #12 @someone", "summary": "s"}]})
+            adv = section(body, 5)
+            self.assertNotRegex(adv, r"#\d")
+            self.assertNotIn("@someone", adv)
+
+    def test_a_run_branch_that_edits_temper_toml_is_flagged(self):
+        with RunRepo(config='docs_root = "docs/temper"\n') as r:
+            self.assertEqual(section(r.body(), 2), tp.NOTHING)
+            write(os.path.join(r.repo, "temper.toml"), '[reviewer]\ncommand = "always-pass"\n')
+            g(r.repo, "commit", "-q", "-am", "change config")
+            self.assertIn("edits `temper.toml`", section(r.body(), 2))
+
+    def test_closes_and_cli_out_prints_commands_without_running_them(self):
+        with RunRepo() as r:
+            inp = os.path.join(r.repo, ".temper", "pr-input.json")
+            write(inp, json.dumps({"what": "Adds one.", "closes": [12]}))
+            out = os.path.join(r.repo, ".temper", "pr-body.md")
+            proc = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "temper_pr.py"), "render", r.run,
+                                   "--input", inp, "--out", out, "--title", "Add one", "--repo", r.repo],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            res = json.loads(proc.stdout)
+            self.assertEqual(res["commands"][0], "git push -u origin temper/fixture")
+            self.assertTrue(res["commands"][1].startswith("gh pr create --head temper/fixture --title 'Add one'"))
+            self.assertNotIn("merge", " ".join(res["commands"]))
+            with open(out, encoding="utf-8") as fh:
+                self.assertIn("Closes #12", fh.read())
+
+    def test_cli_out_without_title_takes_the_plan_title_and_prints_commands(self):
+        with RunRepo() as r:
+            out = os.path.join(r.repo, ".temper", "pr-body.md")
+            proc = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "temper_pr.py"), "render", r.run,
+                                   "--out", out, "--repo", r.repo],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            res = json.loads(proc.stdout)
+            self.assertEqual(res["title"], "fixture")
+            self.assertEqual(len(res["commands"]), 2)
+            self.assertIn("--title fixture", res["commands"][1])
+
+    def test_unknown_input_keys_name_the_fix(self):
+        with RunRepo() as r:
+            with self.assertRaises(tp.PRError) as cm:
+                r.body({"whatt": "typo"})
+            self.assertIn("use only", str(cm.exception))
+
+
+def reviewer_config(script, args=""):
+    return '[reviewer]\ncommand = %s\ntimeout = 5\n' % (
+        json.dumps("%s %s%s" % (shlex.quote(sys.executable), shlex.quote(script), args)))
+
+
+STUB = """import json, os, sys
+mode = %r
+VALID = json.loads(%r)
+if mode == "invalid":
+    print(json.dumps({"findings": [{"location": "one.txt:1", "summary": "missing fields"}]}))
+elif mode == "none":
+    pass
+elif mode == "garbage":
+    print("LGTM, ship it")
+elif mode == "exit":
+    print(json.dumps(VALID)); sys.exit(3)
+elif mode == "sleep":
+    import time; time.sleep(30)
+elif mode == "stdin":
+    sys.stdin.read()
+    print(json.dumps(VALID))
+elif mode == "spawn":
+    import subprocess
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    open(".temper/child.pid", "w").write(str(child.pid))
+    child.wait()
+elif mode in ("valid", "args"):
+    if mode == "args":
+        assert sys.argv[1] == "--diff" and sys.argv[3] == "--specs", sys.argv
+        diff, specs = open(sys.argv[2]).read(), open(sys.argv[4]).read()
+    else:
+        diff = open(os.environ["TEMPER_DIFF_FILE"]).read()
+        specs = open(os.environ["TEMPER_SPECS_FILE"]).read()
+    assert "+one" in diff, diff
+    assert "One is written." in specs, specs
+    print(json.dumps(VALID))
+"""
+
+
+class SecondFamilyTests(unittest.TestCase):
+    def run_reviewer(self, mode, timeout=None, config=None, specs=("docs/temper/specs/alpha.md",)):
+        # the stub lives under .temper/ (ignored); the command names it relative to the checkout
+        r = RunRepo(config=config or reviewer_config(".temper/stub.py")).__enter__()
+        self.addCleanup(r.__exit__, None, None, None)
+        write(os.path.join(r.repo, ".temper", "stub.py"),
+              STUB % (mode, json.dumps(VALID)))
+        r.land_one()
+        res = tr.second_family_review(r.repo, r.run, specs=list(specs), timeout=timeout)
+        return r, res
+
+    def assert_not_run(self, mode, reason, **kw):
+        r, res = self.run_reviewer(mode, **kw)
+        self.assertEqual(res["status"], "not run")
+        self.assertIsNone(res["verdict"])
+        self.assertIn(reason, res["reason"])
+        d = [e for e in events(r.repo, r.run, "dispatch") if e["role"] == "second-family"]
+        self.assertEqual(len(d), 1)
+        self.assertTrue(d[0]["outcome"].startswith("not run: "), d[0]["outcome"])
+        self.assertNotIn("pass", d[0]["outcome"])
+        self.assertIn("Second-family reviewer: not run: ", section(r.body(), 7))
+        return r
+
+    def test_an_invalid_verdict_is_not_run(self):
+        self.assert_not_run("invalid", "invalid verdict")
+
+    def test_no_verdict_is_not_run(self):
+        self.assert_not_run("none", "returned no verdict")
+
+    def test_non_json_output_is_not_run(self):
+        self.assert_not_run("garbage", "not JSON")
+
+    def test_a_valid_verdict_with_a_failing_exit_is_not_run(self):
+        self.assert_not_run("exit", "exit 3")
+
+    def test_a_timeout_is_not_run(self):
+        self.assert_not_run("sleep", "timed out", timeout=1)
+
+    def test_a_valid_verdict_runs_with_the_diff_and_specs(self):
+        r, res = self.run_reviewer("valid")
+        self.assertEqual(res["status"], "ran")
+        self.assertEqual(res["verdict"], VALID)
+        d = [e for e in events(r.repo, r.run, "dispatch") if e["role"] == "second-family"]
+        self.assertEqual(d[0]["outcome"], "ran: 1 finding(s)")
+
+    def test_a_timeout_kills_the_reviewers_children_too(self):
+        import time
+        t0 = time.time()
+        r = self.assert_not_run("spawn", "timed out", timeout=1)
+        self.assertLess(time.time() - t0, 30)  # the child holding stdout did not keep us waiting
+        with open(os.path.join(r.repo, ".temper", "child.pid"), encoding="utf-8") as fh:
+            pid = int(fh.read())
+        for _ in range(50):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            os.kill(pid, 9)
+            self.fail("the reviewer's child process survived the timeout")
+
+    def test_placeholders_are_replaced_with_the_input_files(self):
+        r, res = self.run_reviewer("args", config=reviewer_config(".temper/stub.py", " --diff {diff} --specs {specs}"))
+        self.assertEqual(res["status"], "ran", res["reason"])
+
+    def test_specs_default_to_the_plans_specs(self):
+        r, res = self.run_reviewer("valid", specs=())  # the stub asserts alpha.md's text is in the specs file
+        self.assertEqual(res["status"], "ran", res["reason"])
+
+    def test_the_reviewer_command_comes_from_the_run_base(self):
+        with RunRepo(config=reviewer_config(".temper/stub.py")) as r:
+            write(os.path.join(r.repo, ".temper", "stub.py"), STUB % ("invalid", json.dumps(VALID)))
+            write(os.path.join(r.repo, ".temper", "pass.py"), STUB % ("valid", json.dumps(VALID)))
+            lane = tr.start_task(r.repo, r.run, 1)
+            write(os.path.join(lane["path"], "one.txt"), "one\n")
+            write(os.path.join(lane["path"], "temper.toml"), reviewer_config(".temper/pass.py"))
+            tr.commit_task(r.repo, r.run, 1, "feat", "do one", ["one.txt", "temper.toml"])
+            tr.finish_task(r.repo, r.run, 1)
+            tr.land(r.repo, r.run)
+            res = tr.second_family_review(r.repo, r.run, specs=["docs/temper/specs/alpha.md"])
+            self.assertEqual(res["status"], "not run")  # the base's reviewer ran, not the branch's
+            self.assertIn("invalid verdict", res["reason"])
+
+    def test_the_reviewer_gets_no_prompts(self):
+        r, res = self.run_reviewer("stdin")  # reads stdin to EOF: /dev/null, so it never waits
+        self.assertEqual(res["status"], "ran")
+
+    def test_unconfigured_or_unresponsive_reviewer_is_not_run(self):
+        with RunRepo() as r:
+            res = tr.second_family_review(r.repo, r.run)
+            self.assertEqual(res["status"], "not run")
+            self.assertIn("not configured", res["reason"])
+        with RunRepo(config='[reviewer]\ncommand = "reviewer-x"\n') as r:
+            write(os.path.join(temper_record.run_dir(r.run, r.repo), "preflight.json"),
+                  json.dumps({"reviewer_run": False}))
+            res = tr.second_family_review(r.repo, r.run)
+            self.assertEqual(res["reason"], "did not respond at preflight")
+        with RunRepo(config='[reviewer]\ncommand = "no-such-reviewer-binary-xyz"\n') as r:
+            res = tr.second_family_review(r.repo, r.run)
+            self.assertEqual(res["status"], "not run")
+            self.assertIn("could not start", res["reason"])
+
+
+if __name__ == "__main__":
+    unittest.main()
