@@ -49,6 +49,7 @@ DEFAULT_SPECS_DIR = "docs/temper/specs"
 
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _HEADING_RE = re.compile(r"^## (.+)$")
+_TITLE_RE = re.compile(r"^# \S.*$")  # an optional '# Title' line before the first record (setup writes one)
 _FIELD_RE = re.compile(r"^\*\*(Rule|Scope|Because|Source):\*\* ?(.*)$")
 
 
@@ -96,8 +97,12 @@ def render_constraints(records):
 def parse_constraints(text):
     """Strict parse. Fails loud on the first line it cannot read, naming the
     line number and the fix. Field values are not budget-checked here; that is
-    validate_records' job, so every defect is reported in one pass."""
+    validate_records' job, so every defect is reported in one pass.
+
+    One '# Title' line may come first (setup scaffolds a file holding only
+    that title); a file with a title and no records parses as empty."""
     records = []
+    titled = False
     current = None
     start = 0
     seen_ids = {}
@@ -118,6 +123,9 @@ def parse_constraints(text):
 
     for lineno, line in enumerate(text.splitlines(), start=1):
         if line.strip() == "":
+            continue
+        if not titled and current is None and not records and _TITLE_RE.match(line):
+            titled = True
             continue
         m = _HEADING_RE.match(line)
         if m:
@@ -147,7 +155,7 @@ def parse_constraints(text):
             current[name] = m.group(2)
             continue
         raise ConstraintError(
-            "line {}: unreadable line {!r}. Expected '## <id>' or "
+            "line {}: unreadable line {!r}. Expected one '# Title' line first, then '## <id>' or "
             "'**Rule|Scope|Because|Source:** <value>' under a heading. Restore "
             "the line to that form, or make the change with temper_memory.py "
             "instead of editing the file by hand.".format(lineno, line),
@@ -386,6 +394,25 @@ def _marker_afters(marker_dir):
     return afters
 
 
+def _marker_live_ids(marker_dir):
+    """Ids the markers record as added more often than removed: entries the
+    file should still hold."""
+    net = {}
+    if not os.path.isdir(marker_dir):
+        return []
+    for name in os.listdir(marker_dir):
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(marker_dir, name), encoding="utf-8") as fh:
+                body = json.load(fh)
+            action, cid = body["action"], body["id"]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        net[cid] = net.get(cid, 0) + {"add": 1, "remove": -1}.get(action, 0)
+    return sorted(cid for cid, n in net.items() if n > 0)
+
+
 # ---------------------------------------------------------------- operations
 
 
@@ -467,6 +494,16 @@ def check_constraints(path, marker_dir=None):
         records = parse_constraints(text)
     except ConstraintError as exc:
         return ["[format] " + str(exc)]
+    if not records:  # a title and no entries: empty, unless the markers say entries should be there
+        live = _marker_live_ids(marker_dir)
+        if live:
+            return [
+                "[direct-edit] {} has no constraints, but the approval markers in {} record {} "
+                "as added and never removed. Someone emptied the file by hand. Restore the "
+                "entries (git checkout -- {}), or retire each with temper_memory.py remove "
+                "<id>, which writes the marker.".format(path, marker_dir, ", ".join(live), path)
+            ]
+        return []
     problems = list(validate_records(records))
     if _sha(text) not in _marker_afters(marker_dir):
         problems.append(

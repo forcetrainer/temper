@@ -1,4 +1,6 @@
+import contextlib
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -109,6 +111,28 @@ class Scaffold(unittest.TestCase):
             self.assertEqual(read(repo, "docs/temper/security.md"), "mine\n")
 
 
+    def test_brief_works_on_a_freshly_scaffolded_repo(self):
+        import temper_brief
+        import temper_memory
+        with temp_git_repo() as repo:
+            run_setup(repo)
+            path = os.path.join(repo, "docs/temper/constraints.md")
+            self.assertEqual(temper_memory.load_constraints(path), [])
+            self.assertEqual(temper_memory.check_constraints(path), [])
+            write(repo, "docs/temper/specs/alpha.md",
+                  "# alpha\n\n**Owns:** alpha things. **Paths:** `src/alpha/**`.\n\n## AL1. First\n\nIt works.\n")
+            write(repo, "docs/temper/plans/plan.md",
+                  "# Plan: fresh\n\n## Task 1: First\n\n- **Goal:** build it\n- **Spec:** [alpha#AL1]\n"
+                  "- **Files:** `src/alpha/one.py`\n- **Tests:** it works\n- **Acceptance:**\n  ```\n"
+                  "  python3 -c \"pass\"\n  ```\n- **Tier:** standard (fixture)\n- **Depends:** none\n\n"
+                  "## Decisions made while planning\n\n- none\n")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "scaffold, spec and plan")
+            res = temper_brief.brief_for_task(repo, "docs/temper/plans/plan.md", 1)
+            self.assertEqual(res["constraints"], [])
+            self.assertIn("## Constraints\n\nNone recorded.", res["text"])
+
+
 class Adopt(unittest.TestCase):
     def forge_repo(self, repo):
         write(repo, "docs/forge/specs/execution.md", FORGE_SPEC)
@@ -150,6 +174,43 @@ class Adopt(unittest.TestCase):
             run_setup(repo)
             head = read(repo, "docs/forge/specs/execution.md").split("---")[1]
             self.assertEqual(head, FORGE_SPEC.split("---")[1])
+
+    def test_apply_refuses_to_commit_adoption_on_the_default_branch(self):
+        with temp_git_repo() as repo:
+            self.forge_repo(repo)
+            before = git(repo, "rev-parse", "HEAD")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                rc = ts.main(["apply", "--repo", repo, "--harness", "claude-code"])
+            self.assertEqual(rc, 2)
+            self.assertIn("default branch", err.getvalue())
+            self.assertIn("git switch -c temper/setup", err.getvalue())
+            self.assertEqual(git(repo, "rev-parse", "HEAD"), before)
+            self.assertEqual(git(repo, "status", "--porcelain"), "")  # nothing written
+            self.assertFalse(os.path.exists(os.path.join(repo, "temper.toml")))
+            # origin's default decides when there is one
+            git(repo, "switch", "-q", "-c", "trunk")
+            git(repo, "update-ref", "refs/remotes/origin/trunk", "HEAD")
+            git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk")
+            with self.assertRaises(ts.SetupError):
+                ts.check_commit_branch(repo, ts.make_plan(repo, "claude-code"))
+
+    def test_adoption_on_its_own_branch_commits_there(self):
+        with temp_git_repo() as repo:
+            self.forge_repo(repo)
+            default = git(repo, "symbolic-ref", "--short", "HEAD").strip()
+            before = git(repo, "rev-parse", "HEAD")
+            git(repo, "switch", "-q", "-c", "temper/setup")
+            plan = ts.make_plan(repo, "claude-code")
+            ts.check_commit_branch(repo, plan)
+            ts.apply_plan(repo, plan)
+            self.assertEqual(git(repo, "rev-parse", default), before)  # the default branch is untouched
+            self.assertEqual(git(repo, "log", "-1", "--format=%s").strip(),
+                             "docs: adopt temper (adds only; specs marked legacy)")
+
+    def test_scaffold_commits_nothing_so_the_default_branch_is_fine(self):
+        with temp_git_repo() as repo:
+            ts.check_commit_branch(repo, ts.make_plan(repo, "claude-code"))
 
     def test_refuses_while_a_forge_run_is_in_progress(self):
         for status in ("running", None, "something-new"):

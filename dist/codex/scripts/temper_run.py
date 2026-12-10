@@ -427,8 +427,14 @@ def init_run(cwd, run_id, plan, lanes=3, gear=3, hotspots=(), no_worktrees=None,
         raise RunError("HEAD is detached at %s; check out the run branch there (git switch -c <branch>)" % checkout)
     if branch in _default_branches(checkout, branch):
         raise RunError("%s is on the default branch %r; every run gets its own branch and worktree (FL1.5): "
-                       "run `git worktree add -b temper/<slug> <path> %s` and start the run from <path>"
+                       "run `git worktree add -b temper/pr-<run id> <path> %s` and start the run from <path>"
                        % (checkout, branch, branch))
+    lane_ns = "temper/%s/" % run_id  # lane branches: temper/<run>/task-<n> (start_task)
+    if branch.startswith(lane_ns) or lane_ns.startswith(branch + "/"):
+        raise RunError("the run branch %r collides with this run's lane branches (%s<task>): git cannot hold "
+                       "both refs, so every lane would fall back to serial; name the run branch "
+                       "temper/pr-%s instead (in %s: `git branch -m %s temper/pr-%s`), then re-run init"
+                       % (branch, lane_ns, run_id, checkout, branch, run_id))
     plan_abs = os.path.realpath(plan if os.path.isabs(plan) else os.path.join(checkout, plan))
     rel = os.path.relpath(plan_abs, checkout)
     if rel.startswith(".."):
@@ -447,7 +453,9 @@ def init_run(cwd, run_id, plan, lanes=3, gear=3, hotspots=(), no_worktrees=None,
         raise RunError("lanes must be at least 1; pass --lanes 1 for serial")
     if _git(root, "check-ignore", "-q", ".temper/", check=False,
             env={"GIT_LITERAL_PATHSPECS": "0"}).returncode != 0:
-        raise RunError("`.temper/` is not ignored by git; add the line `.temper/` to .gitignore (setup does this)")
+        raise RunError("`.temper/` is not ignored by git; add the line `.temper/` to .gitignore (setup does this). The run checkout "
+                       "comes from origin/<default branch>, so commit and push setup's changes to the default "
+                       "branch (via a PR), then make the run's branch and worktree again")
     if not _is_clean(checkout):
         raise RunError("the working tree at %s is not clean; commit or stash the changes, then re-run (BU7.5)" % checkout)
     base = _out(checkout, "rev-parse", "HEAD")

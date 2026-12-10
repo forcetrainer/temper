@@ -7,7 +7,8 @@ Usage:
   temper_setup.py check [--repo DIR] [--harness H]
 
   plan    print exactly what `apply` will add; change nothing.
-  apply   add it, then run `check`.
+  apply   add it, then run `check`. Adoption commits, so apply refuses on the
+          default branch: switch to a new branch first.
   check   run every probe (HA5) plus python3 and the test command; for each
           failure print the cause (sandbox, network or auth) and the narrowest
           fix for this harness and where it goes. Never applies a fix (X3).
@@ -49,6 +50,7 @@ import tomllib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import temper_models  # noqa: E402
 import temper_preflight  # noqa: E402
+import temper_run  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HARNESSES = ("claude-code", "codex")
@@ -101,7 +103,8 @@ Terms: [GLOSSARY](GLOSSARY.md).
 """
 
 GLOSSARY = "# Glossary\n\nDefine each project term here, once.\n"
-CONSTRAINTS = "# Constraints\n\nRules this project always follows. None recorded yet.\n"
+# Exactly the format temper_memory reads: a title and no entries (add them with temper_memory.py add).
+CONSTRAINTS = "# Constraints\n"
 
 
 # ---------- detection ----------
@@ -439,6 +442,24 @@ def _write_existing(path, text, append=False):
 
 # ---------- apply ----------
 
+def check_commit_branch(repo, plan):
+    """`apply` never commits on the default branch: adoption is a commit, so it
+    must land on a branch of its own and reach the default branch through a PR.
+    Same default-branch detection as temper_run (origin's HEAD, else main and
+    master; init.defaultBranch; the tracked remote's HEAD)."""
+    if plan["mode"] != "adopt" or not (plan["adds"] or plan["edits"] or plan["append_ignore"]):
+        return
+    branch = temper_run._current_branch(repo)
+    if not branch:
+        raise SetupError("HEAD is detached in %s; adoption commits, so switch to a new branch first "
+                         "(`git switch -c temper/setup`), then re-run apply" % repo)
+    if branch in temper_run._default_branches(repo, branch):
+        raise SetupError("%s is on the default branch %r and adoption commits; setup never commits to the "
+                         "default branch. Switch to a new branch first (`git switch -c temper/setup`, or "
+                         "`git switch -c temper/setup-<YYYYMMDD>` if temper/setup already exists), then re-run "
+                         "apply and open a PR for it" % (repo, branch))
+
+
 def apply_plan(repo, plan):
     written = []
     if not (plan["adds"] or plan["edits"] or plan["append_ignore"]):
@@ -569,6 +590,7 @@ def main(argv=None):
             if args.command == "plan":
                 print("\nNothing changed. Show this to the user; apply only after they agree.")
                 return 0
+            check_commit_branch(repo, plan)
             apply_plan(repo, plan)
             print("\napplied.")
         res = run_checks(repo, args.harness)

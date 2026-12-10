@@ -219,7 +219,10 @@ def probe_ignore_rule(repo, git):
         rc, _, err = git(repo, ["check-ignore", "-q", target], timeout=LOCAL_TIMEOUT)
         if rc == 1:
             return _result("ignore_rule", False, "%s is not ignored" % target,
-                           "add `.temper/` to .gitignore (run /temper:setup), then re-run")
+                           "add `.temper/` to .gitignore (run /temper:setup). A run's checkout is made from "
+                           "origin/<default branch>, so setup's changes must be committed and pushed to the "
+                           "default branch first: commit them on a branch, open a PR and merge it (the setup "
+                           "skill offers the branch and PR), then start the run again")
         if rc != 0:
             return _result("ignore_rule", False, _first_line(err) or "git check-ignore failed",
                            "run temper from inside a git repository, then re-run")

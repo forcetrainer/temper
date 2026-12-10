@@ -47,7 +47,7 @@ Every script prints its fix when it refuses. The **records root** `<root>` is th
 5. **Every run gets its own branch and worktree from the current default-branch tip**, except PR follow-ups (section 11), which are new runs on the PR's branch. From the main checkout:
    - create the run: `python3 "$SKILL_DIR/../../scripts/temper_record.py" new <slug>` prints the run id (`<date>-<slug>-<4 hex>`, so a repeated slug can't collide);
    - `git fetch origin` (if it fails, say the base may be stale and continue);
-   - `git worktree add -b temper/<run id> <root>/.temper/worktrees/<run id> origin/<default branch>` (or the local default branch when there is no remote). Spikes use the branch `spike/<run id>`.
+   - `git worktree add -b temper/pr-<run id> <root>/.temper/worktrees/<run id> origin/<default branch>` (or the local default branch when there is no remote). Spikes use the branch `spike/<run id>`.
    - The worktree is the **run checkout**: specs, plans and the build happen there. Records stay under `<root>/.temper/runs/<run id>/`.
 
 Find the owning specs with `python3 "$SKILL_DIR/../../scripts/temper_lint.py" owner <path> --specs <docs root>/specs` for the files the request touches (the docs root is `docs_root` in `temper.toml`, default `docs/temper`). The bug path (section 5) applies at any gear.

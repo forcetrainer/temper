@@ -100,6 +100,12 @@ class PreflightTests(unittest.TestCase):
             self.assertIn(".gitignore", p["fix"])
             self.assertTrue(r["stop"])
 
+    def test_missing_ignore_rule_fix_says_to_commit_and_push_setup(self):
+        with temp_git_repo() as repo:
+            p = probe(pf.run_preflight(repo, gh=gh_ok), "ignore_rule")
+            self.assertIn("committed and pushed to the default branch", p["fix"])
+            self.assertIn("open a PR", p["fix"])
+
     def test_dirty_tree_stops(self):
         with Env() as e:
             with open(os.path.join(e.repo, "README.md"), "a") as fh:

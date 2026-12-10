@@ -680,6 +680,26 @@ class CheckoutTests(unittest.TestCase):
             g(repo, "switch", "-q", "-c", "main")
             self.assertEqual(tr.init_run(repo, run, "docs/plan.md")["branch"], "main")
 
+    def test_init_refuses_a_run_branch_that_collides_with_its_lane_branches(self):
+        with temp_git_repo() as repo:
+            self._repo(repo)
+            run = temper_record.new_run("x", cwd=repo)
+            for bad in ("temper/%s" % run, "temper", "temper/%s/task-1" % run):
+                g(repo, "switch", "-q", "-c", bad)
+                with self.assertRaises(tr.RunError) as cm:
+                    tr.init_run(repo, run, "docs/plan.md")
+                self.assertIn("collides", str(cm.exception))
+                self.assertIn("temper/pr-%s" % run, str(cm.exception))
+                self.assertIn("git branch -m", str(cm.exception))
+                g(repo, "switch", "-q", "--detach")
+                g(repo, "branch", "-q", "-D", bad)
+            # the prompt's name (SKILL.md 1.5): temper/pr-<run id>; its lanes start in worktrees
+            g(repo, "switch", "-q", "-c", "temper/pr-%s" % run)
+            self.assertEqual(tr.init_run(repo, run, "docs/plan.md")["branch"], "temper/pr-%s" % run)
+            lane = tr.start_task(repo, run, 1)
+            self.assertFalse(lane["serial"])
+            self.assertEqual(lane["branch"], "temper/%s/task-1" % run)
+
     def test_nothing_runs_on_a_branch_that_is_not_the_run_branch(self):
         with Run([simple(1)]) as r:
             tr.start_task(r.repo, r.run, 1)

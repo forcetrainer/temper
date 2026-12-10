@@ -211,6 +211,47 @@ class CheckTest(MemoryTestCase):
         self.assertEqual(tm.render_constraints(tm.parse_constraints(text)), text)
 
 
+class TitledFileTest(MemoryTestCase):
+    """Setup scaffolds a file holding only a title: it is empty, not an error."""
+
+    def write(self, text):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        with open(self.path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+    def test_title_and_no_entries_is_empty_and_checks_clean(self):
+        self.write("# Constraints\n")
+        self.assertEqual(tm.load_constraints(self.path), [])
+        self.assertEqual(tm.check_constraints(self.path, self.marker_dir), [])
+
+    def test_add_to_a_titled_file_then_check_passes(self):
+        self.write("# Constraints\n")
+        self.add(make_constraint(1))
+        self.assertEqual([r.id for r in tm.load_constraints(self.path)], [make_constraint(1).id])
+        self.assertEqual(tm.check_constraints(self.path, self.marker_dir), [])
+
+    def test_title_only_file_with_marked_entries_is_a_direct_edit(self):
+        self.add(make_constraint(1))
+        self.add(make_constraint(2, rule="Keep ledger totals reconciled daily."))
+        self.write("# Constraints\n")  # emptied by hand
+        problems = tm.check_constraints(self.path, self.marker_dir)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("[direct-edit]", problems[0])
+        self.assertIn(make_constraint(1).id, problems[0])
+
+    def test_title_only_file_after_every_entry_was_removed_is_clean(self):
+        self.add(make_constraint(1))
+        tm.remove_constraint(self.path, make_constraint(1).id, self.marker_dir)
+        self.write("# Constraints\n")
+        self.assertEqual(tm.check_constraints(self.path, self.marker_dir), [])
+
+    def test_prose_after_the_title_is_still_unreadable(self):
+        self.write("# Constraints\n\nNone recorded yet.\n")
+        problems = tm.check_constraints(self.path, self.marker_dir)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("line 3", problems[0])
+
+
 class CliTest(MemoryTestCase):
     def run_cli(self, *args):
         cmd = [sys.executable, os.path.join(REPO, "scripts", "temper_memory.py"),
