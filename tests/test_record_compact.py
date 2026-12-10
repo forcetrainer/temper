@@ -394,6 +394,32 @@ class ExportTest(unittest.TestCase):
         lines = [json.loads(l) for l in text.splitlines()]
         self.assertEqual(next(l for l in lines if l.get("ev") == "defer")["kind"], "issue")
 
+    def test_strip_summaries_is_an_allowlist(self):
+        h = temper_record._hasher("0123456789abcdef")
+        secret = "SECRETWORD"
+        line = {"k": "t", "task": 2, "tier": "standard", "m": "sonnet", "eff": "high", "newkey": secret,
+                "a": [{"r": "reviewer", "d": 3.5, "i": 10, "o": 4, "y": "ok", "extra": secret, "m": secret + "-model"}],
+                "commits": ["abc1234", secret], "land": {"lane": secret, "match": True, "deep": {"x2": secret}},
+                "nested": {"deeper": [secret, {"k2": secret}]}, secret + "key": 1}
+        out = temper_record.strip_line(line, h, strip_summaries=True)
+        self.assertNotIn(secret, json.dumps(out))
+        self.assertEqual(out["tier"], "standard")
+        self.assertEqual(out["a"][0]["r"], "reviewer")
+        self.assertEqual((out["a"][0]["d"], out["a"][0]["i"], out["a"][0]["o"]), (3.5, 10, 4))
+        self.assertEqual(out["a"][0]["m"], "x")
+        self.assertEqual(out["commits"], ["abc1234", "x"])
+        self.assertEqual(out["m"], "sonnet")
+        head = temper_record.strip_line(
+            {"k": "run", "run": "20260101-%s-abcd" % secret.lower(), "harness": "codex", "gear": 2, "pr": 5,
+             "models": {"standard": "gpt-5.1-sol", secret: "sonnet"}, "pre": secret, "out": secret, "future": secret},
+            h, strip_summaries=True)
+        self.assertNotIn(secret, json.dumps(head))
+        self.assertNotIn(secret.lower(), json.dumps(head))
+        self.assertEqual((head["harness"], head["gear"], head["pr"]), ("codex", 2, 5))
+        self.assertEqual(head["models"]["standard"], "gpt-5.1-sol")
+        self.assertNotIn("future", head)
+        self.assertEqual(temper_record.strip_line({"k": secret}, h, strip_summaries=True), {"k": "x"})
+
     def preview(self):
         return temper_record.export_prepare([self.rid], cwd=self.repo, strip_summaries=True,
                                             resolver=lambda p, c: None)["preview"]

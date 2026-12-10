@@ -906,23 +906,153 @@ def show_run(target, cwd=None):
 
 # --- export -------------------------------------------------------------------
 
-# Free-text fields removed by --strip-summaries: only enums, counts, ids and
-# shas stay.
-FREE_TEXT_KEYS = ("sum", "rec", "ans", "cond", "reason", "from", "to", "ruling", "phase", "pre")
-# Short free-form fields: with --strip-summaries a value stays only if it is in
-# the fixed list of values the specs and temper_dispose.py define; anything else
-# (and every finding id) becomes "x". The audit needs effect, severity, alert
-# kind and outcome, so those survive.
-SCRUB_KEYS = {"e": ("kind", "class", "out"), "f": ("id", "where", "effect", "sev", "out"), "t": ("kind",)}
-ENUM_KEEP = {
-    "kind": ("issue", "staged", "human_action"),
-    "class": ("clarification", "spec-change", "stop"),
-    "effect": ("behaviour", "test-quality", "style", "rule"),
-    "sev": ("high", "medium", "low"),
-    "where": ("branch", "plan-area", "outside"),
-    "out": ("fix", "fix-ruling", "advisory", "alert", "defer", "fork", "stop", "resolved", "unverified"),
-}
+# --strip-summaries is an allowlist: per line kind, only the keys named in
+# KEEP_RULES survive, each through a rule; unknown keys, and any value that
+# fails its rule, become "x". Nothing from the original text passes through by
+# default, so a future field is stripped until it is listed here.
 HASH_VALUE_KEYS = ("src", "base")  # hashed whole, with either strip flag
+TIERS = ("trivial", "standard", "complex")
+EFFORTS = ("low", "medium", "high", "xhigh", "max")  # as temper_models.py
+HARNESSES = ("claude", "claude-code", "codex")
+OUTCOMES_RUN = ("pr-open", "merged", "stopped", "blocked", "failed", "abandoned", "unfinished", "complete")
+OUTCOMES_ATTEMPT = ("ok", "fail", "failed", "pass", "passed", "blocked", "stopped", "timeout", "error",
+                    "escalated", "cancelled")
+ROLES = ("builder", "reviewer", "gap-finder", "gapfinder", "planner", "orchestrator", "fixer")
+DISPOSITIONS = ("fix", "fix-ruling", "advisory", "alert", "defer", "fork", "stop", "resolved", "unverified")
+MODEL_RE = re.compile(r"^(?:sonnet|opus|haiku|fable|gpt-\d+(?:\.\d+)*-[a-z]+|claude-[a-z0-9.-]{1,40})$")
+SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+VERSION_RE = re.compile(r"^[0-9][0-9.]{0,20}$")
+SALT_RE = re.compile(r"^[0-9a-f]{16}$")
+EVENT_NAMES = EVENT_KINDS
+GATE_WHICH = ("spec", "plan", "pr", "design")
+FINDING_WHERE = ("branch", "plan-area", "outside")
+EFFECTS = ("behaviour", "test-quality", "style", "rule")
+SEVERITIES = ("high", "medium", "low")
+ALERT_KINDS = ("issue", "staged", "human_action")
+REDIRECT_CLASSES = ("clarification", "spec-change", "stop")
+
+
+def _enum(*values):
+    return lambda v, h, paths: v if not isinstance(v, (dict, list)) and v in values and \
+        (not isinstance(v, bool)) else "x"
+
+
+def _count(v, h, paths):
+    if isinstance(v, bool):
+        return v
+    return v if isinstance(v, (int, float)) and math.isfinite(v) else "x"
+
+
+def _flag(v, h, paths):
+    return v if isinstance(v, bool) else "x"
+
+
+def _sha(v, h, paths):
+    return v if isinstance(v, str) and SHA_RE.fullmatch(v) else "x"
+
+
+def _model(v, h, paths):
+    return v if isinstance(v, str) and MODEL_RE.fullmatch(v) else "x"
+
+
+def _version(v, h, paths):
+    return v if isinstance(v, str) and VERSION_RE.fullmatch(v) else "x"
+
+
+def _hashed(v, h, paths):  # always hashed
+    return _hash_path(v, h) if isinstance(v, str) else "x"
+
+
+def _path(v, h, paths):  # hashed only when --strip-paths asked for it
+    if isinstance(v, list):
+        return [_path(x, h, paths) for x in v]
+    if not isinstance(v, str):
+        return "x"
+    return _hash_path(v, h) if paths else v
+
+
+def _merged(v, h, paths):
+    return v if isinstance(v, str) and (v in ("unknown", "none") or SHA_RE.fullmatch(v)) else "x"
+
+
+def _runid(v, h, paths):
+    if isinstance(v, str) and RUN_ID_RE.fullmatch(v):
+        date, rest = v.split("-", 1)
+        slug, tail = rest.rsplit("-", 1)
+        return "%s-%s-%s" % (date, h(slug)[2:], tail)
+    return "x"
+
+
+def _list_of(rule):
+    return lambda v, h, paths: [rule(x, h, paths) for x in v] if isinstance(v, list) else "x"
+
+
+def _dict_of(**rules):
+    """A nested object: only the keys in `rules` survive."""
+    return lambda v, h, paths: _apply(v, rules, h, paths) if isinstance(v, dict) else "x"
+
+
+def _models(v, h, paths):
+    if not isinstance(v, dict):
+        return "x"
+    return {(k if k in TIERS else "x"): _model(x, h, paths) for k, x in v.items()}
+
+
+def _counts(v, h, paths):
+    if not isinstance(v, dict):
+        return "x"
+    return {(k if k in ("finding_summaries", "findings", "events", "protected_events", "tasks") else "x"):
+            _count(x, h, paths) for k, x in v.items()}
+
+
+def _apply(obj, rules, h, paths):
+    out = {}
+    for key, val in obj.items():
+        if key in rules:
+            kept = rules[key](val, h, paths)
+            if kept is not DROP:
+                out[key] = kept
+        else:
+            out["x"] = "x"
+    return out
+
+
+DROP = object()
+_drop = lambda v, h, paths: DROP  # noqa: E731  free text removed outright
+
+KEEP_RULES = {
+    "run": {
+        "k": _enum("run"), "v": _count, "run": _runid, "gear": _enum(1, 2, 3), "cls": _enum("feature", "bug", "follow-up", "spike"),
+        "harness": _enum(*HARNESSES), "hv": _version, "base": _hashed, "src": _hashed,
+        "specs": _list_of(_path), "specs_n": _count, "models": _models, "models_n": _count, "pre": _drop,
+        "skipped": _count, "plan_tasks": _count, "lanes": _count, "gap_findings": _count, "grill_q": _count,
+        "resumes_warm": _count, "resumes_cold": _count, "grills": _count, "explains": _count, "gapfinders": _count,
+        "out": _enum(*OUTCOMES_RUN), "pr": _count, "mb": _sha, "tok": _count, "stops": _count, "rulings": _count,
+        "deferrals": _count, "wall": _count, "machine": _count, "speedup": _count, "tin": _count, "tout": _count,
+        "dispatches": _count, "tasks": _count, "findings": _count, "events": _count, "n_events": _count,
+        "dropped": _counts, "merged": _merged,
+    },
+    "t": {
+        "k": _enum("t"), "task": _count, "tier": _enum(*TIERS), "m": _model, "eff": _enum(*EFFORTS),
+        "a": _list_of(_dict_of(r=_enum(*ROLES), d=_count, i=_count, o=_count, x=_count, y=_enum(*OUTCOMES_ATTEMPT),
+                               n=_count, tr=_enum(*TIERS), m=_model, eff=_enum(*EFFORTS))),
+        "a_n": _count, "retry": _count, "env": _count, "commits": _list_of(_sha), "c_n": _count,
+        "tamper": _list_of(_dict_of(kind=_enum(), paths=_list_of(_path), n=_count)),
+        "land": _dict_of(lane=_hashed, match=_flag, rereview=_flag),
+    },
+    "f": {
+        "k": _enum("f"), "task": _count, "round": _count, "t": _count, "id": _enum(), "loc": _path, "ok": _flag,
+        "where": _enum(*FINDING_WHERE), "effect": _enum(*EFFECTS), "sev": _enum(*SEVERITIES),
+        "out": _enum(*DISPOSITIONS), "sum": _drop,
+    },
+    "e": {
+        "k": _enum("e"), "ev": _enum(*EVENT_NAMES), "t": _count, "task": _count, "match": _flag, "wait": _count,
+        "assumed": _count, "corrected": _count, "which": _enum(*GATE_WHICH), "out": _enum(*DISPOSITIONS),
+        "kind": _enum(*ALERT_KINDS), "class": _enum(*REDIRECT_CLASSES), "path": _path, "issue": _count,
+        "phase": _drop, "rec": _drop, "ans": _drop, "cond": _drop, "reason": _drop, "from": _drop, "to": _drop,
+        "ruling": _drop, "sum": _drop,
+    },
+}
 
 
 def _hasher(salt):
@@ -946,45 +1076,35 @@ def _hash_any(value, h):
 
 def strip_line(line, h, strip_summaries=False, strip_paths=False):
     """A copy of one compact line with free text and/or paths removed. `h` is
-    the salted hash function of one export."""
+    the salted hash function of one export.
+
+    With strip_summaries the line goes through the KEEP_RULES allowlist (and
+    paths are hashed only if strip_paths). With only strip_paths, paths are
+    hashed and the slug, base and source are anonymised; the rest is kept."""
+    if strip_summaries:
+        rules = KEEP_RULES.get(line.get("k") if isinstance(line, dict) else None)
+        if rules is None:
+            return {"k": "x"}
+        return _apply(line, rules, h, strip_paths)
     line = json.loads(json.dumps(line))  # deep copy
-    anon = strip_summaries or strip_paths
 
     def walk(node):
         if isinstance(node, dict):
-            if strip_summaries:
-                for key in FREE_TEXT_KEYS:
-                    node.pop(key, None)
             for key in list(node):
                 val = node[key]
                 if strip_paths and key in PATH_KEYS and key != "src":
                     node[key] = _hash_any(val, h)
-                elif anon and key in HASH_VALUE_KEYS and isinstance(val, str):
+                elif strip_paths and key in HASH_VALUE_KEYS and isinstance(val, str):
                     node[key] = h(val)
                 else:
                     walk(val)
         elif isinstance(node, list):
             for item in node:
                 walk(item)
-    walk(line)
-    if strip_summaries:
-        def scrub(node, keys):
-            if isinstance(node, dict):
-                for key in list(node):
-                    if key in keys and isinstance(node[key], str) and node[key] not in ENUM_KEEP.get(key, ()):
-                        node[key] = "x"
-                    else:
-                        scrub(node[key], keys)
-            elif isinstance(node, list):
-                for item in node:
-                    scrub(item, keys)
-        scrub(line, SCRUB_KEYS.get(line.get("k"), ()))
-    if anon and line.get("k") == "run" and isinstance(line.get("run"), str):
-        m = RUN_ID_RE.fullmatch(line["run"])
-        if m:  # <date>-<slug>-<4 hex>: the slug can name the work
-            date, rest = line["run"].split("-", 1)
-            slug, tail = rest.rsplit("-", 1)
-            line["run"] = "%s-%s-%s" % (date, h(slug)[2:], tail)
+    if strip_paths:
+        walk(line)
+        if line.get("k") == "run" and isinstance(line.get("run"), str) and RUN_ID_RE.fullmatch(line["run"]):
+            line["run"] = _runid(line["run"], h, True)
     return line
 
 
@@ -1087,7 +1207,8 @@ def export_prepare(run_ids=(), since=None, strip_summaries=False, strip_paths=Fa
     for n in notes:
         preview.append("Note: " + n)
     if anon:
-        preview.append("Still identifying after stripping: PR numbers, merge shas, commit shas and issue numbers. "
+        preview.append("Still identifying after stripping: PR numbers, merge shas, commit shas and issue numbers; "
+                       "with --strip-summaries only counts, flags, shas and known values are kept, everything else becomes x. "
                        "Hashes stop one bundle being linked to another, but common paths and names can still be guessed from them.")
     preview.append("Sample lines:")
     preview += ["  " + _dumps(l)[:200] for l in lines[:3]]
