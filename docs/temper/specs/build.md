@@ -54,7 +54,7 @@ For each task, when it is scheduled (BU5):
 ## BU5. Parallel lanes
 
 1. Up to **3** lanes at once (configurable; 1 means serial).
-2. A task may start when: all its Depends have landed; its Files don't overlap any running lane's Files; and it touches no **hotspot** (lockfiles, migrations, generated files, files listed as hotspots in config). Otherwise it waits.
+2. A task may start when: all its Depends have landed; its Files don't overlap any running lane's Files; and it touches no **hotspot** (lockfiles, migrations, generated files such as `dist/**`, files listed as hotspots in config). Otherwise it waits. A task that touches a hotspot starts only when no other lane is running, and no other task starts until it lands.
 3. Each lane is a git worktree created by the orchestrator from the run branch's current tip (never the harness's own worktree default). Its review base is that start commit.
 4. Worktrees unavailable (preflight): serial, noted in the run summary.
 5. Read-only work (gap-finder, scouts, final reviewers, security pass) runs in parallel freely.
