@@ -137,112 +137,6 @@ class LintTests(unittest.TestCase):
         self.assertTrue(tasks)
 
 
-def mk(i, files, depends=()):
-    return {"id": i, "files": files, "depends": list(depends)}
-
-
-class ScheduleTests(unittest.TestCase):
-    def test_lanes_3(self):
-        tasks = [mk(1, ["a.py"]), mk(2, ["b.py"], [1]), mk(3, ["src/x.py"]),
-                 mk(4, ["src/**"]), mk(5, ["package-lock.json"]), mk(6, ["c.py"]),
-                 mk(7, ["d.py"]), mk(8, ["e.py"])]
-        # 1 landed, 3 running: 2 ok; 4 overlaps 3; 5 hotspot; 6 ok; lanes cap = 3
-        self.assertEqual(tp.schedule(tasks, [1], [3], 3), [2, 6])
-        self.assertEqual(tp.schedule(tasks, [], [], 3), [1, 3, 6])  # 2 unmet, 4 overlaps 3
-        self.assertEqual(tp.schedule(tasks, [1], [3, 6, 7], 3), [])
-
-    def test_extra_hotspot_and_glob(self):
-        tasks = [mk(1, ["docs/gen/a.md"]), mk(2, ["dist/x"]), mk(3, ["dist/**"])]
-        # extra hotspot: task 1 waits for an idle run, then starts alone
-        self.assertEqual(tp.schedule(tasks, [], [], 3, ["docs/gen/**"]), [1])
-        self.assertEqual(tp.schedule(tasks, [], [2], 3, ["docs/gen/**"]), [])
-        self.assertTrue(tp.paths_overlap("dist/**", "dist/x"))
-        self.assertFalse(tp.paths_overlap("src/a.py", "src/b.py"))
-        self.assertTrue(tp.paths_overlap("src/", "src/b.py"))
-
-    def test_hotspot_runs_alone(self):
-        tasks = [mk(1, ["a"]), mk(2, ["package-lock.json"]), mk(3, ["c"])]
-        # nothing running: the ready hotspot task starts, alone
-        self.assertEqual(tp.schedule(tasks, [1], [], 3), [2])
-        # while anything runs it waits; others may start
-        self.assertEqual(tp.schedule(tasks, [1], [3], 3), [])
-        self.assertEqual(tp.schedule(tasks, [], [], 3), [1, 3])
-        # while it runs, nothing else starts
-        self.assertEqual(tp.schedule(tasks, [1], [2], 3), [])
-        # lanes = 1: it simply runs in its turn
-        self.assertEqual(tp.schedule(tasks, [1], [], 1), [2])
-
-    def test_overlap_with_running_blocks(self):
-        tasks = [mk(1, ["src/a.py"]), mk(2, ["src/**"]), mk(3, ["docs/x.md"])]
-        self.assertEqual(tp.schedule(tasks, [], [1], 3), [3])
-
-    def test_overlap_segment_aware(self):
-        o = tp.paths_overlap
-        self.assertFalse(o("src/**", "package-lock.json"))
-        self.assertFalse(o("**/package-lock.json", "src/a.py"))
-        self.assertFalse(o("*.lock", "src/**"))
-        self.assertTrue(o("src/**", "**/package-lock.json"))  # src/package-lock.json
-        self.assertTrue(o("**/package-lock.json", "web/package-lock.json"))
-        self.assertTrue(o("dist", "dist/**"))
-        self.assertTrue(o("src", "src/**"))
-        self.assertTrue(o("dist/**", "dist/x"))
-        self.assertFalse(o("dist/**", "distant/x"))
-        self.assertTrue(o("a/*/c.py", "a/b/*.py"))
-        self.assertFalse(o("a/*/c.py", "a/b/d.py"))
-
-    def test_hotspot_rule_is_stricter_than_overlap(self):
-        hs = tp.DEFAULT_HOTSPOTS
-        def hot(*files):
-            return tp.touches_hotspot(mk(1, list(files)), hs)
-        self.assertFalse(hot("src/**"))
-        self.assertFalse(hot("tests/fixtures/specs/"))
-        self.assertFalse(hot("src/"))
-        self.assertTrue(hot("dist/"))
-        self.assertTrue(hot("dist/**"))
-        self.assertTrue(hot("dist"))
-        self.assertTrue(hot("web/package-lock.json"))
-        self.assertTrue(hot("package-lock.json"))
-        self.assertTrue(hot("db/migrations"))
-        self.assertTrue(hot("src/generated/x.py"))
-        self.assertTrue(hot("src/generated/"))
-        self.assertTrue(tp.touches_hotspot(mk(1, ["docs/gen/a.md"]), ["docs/gen/**"]))
-        # parallel plans stay parallel: broad globs do not serialise
-        tasks = [mk(1, ["src/**"]), mk(2, ["tests/fixtures/"])]
-        self.assertEqual(tp.schedule(tasks, [], [], 3), [1, 2])
-
-    def test_lanes_1_unready_first_blocks_free_later(self):
-        tasks = [mk(1, ["a"], [2]), mk(2, ["b"])]
-        self.assertEqual(tp.schedule(tasks, [], [], 1), [])
-
-    def test_trailing_slash_dir_vs_glob(self):
-        o = tp.paths_overlap
-        self.assertTrue(o("src/", "src/**/x.py"))
-        self.assertTrue(o("src/", "**/x.py"))
-        self.assertFalse(o("src/", "tests/**"))
-        self.assertTrue(o("src/", "src/*.py"))
-
-    def test_glob_vs_glob_segments(self):
-        self.assertFalse(tp.paths_overlap("a/*/c.py", "a/*/d.py"))
-        self.assertTrue(tp.paths_overlap("a/*/c.py", "a/*/*.py"))
-
-    def test_plain_src_task_is_not_hotspot(self):
-        t = mk(1, ["scripts/x.py", "tests/test_x.py", "build/y"])
-        self.assertFalse(tp.touches_hotspot(t, tp.DEFAULT_HOTSPOTS))
-
-    def test_lanes_1_strict_order(self):
-        tasks = [mk(1, ["a"]), mk(2, ["b"], [1]), mk(3, ["c"])]
-        self.assertEqual(tp.schedule(tasks, [], [], 1), [1])
-        self.assertEqual(tp.schedule(tasks, [1], [], 1), [2])
-        self.assertEqual(tp.schedule(tasks, [], [1], 1), [])
-        # task 3 is free, but task 2 comes first and is not landed
-        self.assertEqual(tp.schedule(tasks, [1], [2], 1), [])
-
-    def test_unordered_numbers_use_plan_order(self):
-        tasks = [mk(5, ["a"]), mk(2, ["b"])]
-        self.assertEqual(tp.schedule(tasks, [], [], 3), [5, 2])
-        self.assertEqual(tp.schedule(tasks, [], [], 1), [5])
-
-
 FIXTURE = (task(1, files="`a.py`") + task(2, depends="1", files="`b.py`")
            + task(3, files="`c.py`") + task(4, files="`c.py`"))
 
@@ -263,16 +157,11 @@ class CliTests(unittest.TestCase):
         r = self.run_cli("lint", REAL_PLAN)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
-    def test_next(self):
-        path = self.fixture()
-        r = self.run_cli("next", path, "--lanes", "3")
-        self.assertEqual((r.returncode, r.stdout.split()), (0, ["1", "3"]))
-        r = self.run_cli("next", path, "--landed", "1", "--running", "3", "--lanes", "3")
-        self.assertEqual(r.stdout.split(), ["2"])
-        r = self.run_cli("next", path, "--lanes", "1")
-        self.assertEqual(r.stdout.split(), ["1"])
-        r = self.run_cli("next", path, "--lanes", "3", "--hotspot", "a.py")
-        self.assertEqual(r.stdout.split(), ["1"])
+    def test_the_scheduler_and_next_command_are_gone(self):
+        for name in ("schedule", "touches_hotspot", "DEFAULT_HOTSPOTS"):
+            self.assertFalse(hasattr(tp, name), name)
+        r = self.run_cli("next", self.fixture())
+        self.assertEqual(r.returncode, 2)
 
     def test_lint_failure_exit(self):
         r = self.run_cli("lint", self.fixture(task(1, depends="7")))

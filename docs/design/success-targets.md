@@ -27,7 +27,7 @@ After the first **10 gear-3 runs**, across at least 2 repos and both harnesses. 
 | S6 | First-review pass rate | 30% (Codex); 60% (Claude, 4ogs) | ≥ 50% on Codex, and no worse on Claude |
 | S7 | Machine minutes per task | About 27 (#160) | ≤ 20 |
 | S8 | Input tokens per task | From `run-evidence.md` | 30% lower |
-| S9 | Parallel speedup per gear-3 plan | Not applicable (serial) | Median ≥ 1.15×, or parallel tasks turn off |
+| S9 | ~~Parallel speedup per gear-3 plan~~ **Dropped 2026-12-10** (tasks run serially; no speedup is measured) | Not applicable (serial) | Dropped |
 
 ## Usage signals (no target; watched)
 

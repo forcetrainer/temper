@@ -101,7 +101,7 @@ class RunRepo:
         g(self.repo, "commit", "-q", "-m", "fixture")
         g(self.repo, "switch", "-q", "-c", "temper/fixture")
         self.run = temper_record.new_run("fixture", cwd=self.repo)
-        tr.init_run(self.repo, self.run, "docs/temper/plans/plan.md", lanes=1)
+        tr.init_run(self.repo, self.run, "docs/temper/plans/plan.md")
         return self
 
     def __exit__(self, *exc):
@@ -110,12 +110,11 @@ class RunRepo:
     def ev(self, event):
         temper_record.append_event(self.run, event, cwd=self.repo)
 
-    def land_one(self):
+    def finish_one(self):
         lane = tr.start_task(self.repo, self.run, 1)
         write(os.path.join(lane["path"], "one.txt"), "one\n")
         tr.commit_task(self.repo, self.run, 1, "feat", "do one", ["one.txt"])
         tr.finish_task(self.repo, self.run, 1)
-        tr.land(self.repo, self.run)
 
     def body(self, inp=None):
         return tp.render(self.run, inp, self.repo)
@@ -165,7 +164,7 @@ class PRBodyTests(unittest.TestCase):
             r.ev({"ev": "plan.amend", "path": "docs/temper/plans/plan.md", "summary": "split task 1"})
             r.ev({"ev": "defer", "kind": "issue", "issue": 41, "summary": "old parser drops tabs"})
             r.ev({"ev": "defer", "kind": "staged", "summary": "old cache never expires"})
-            r.land_one()
+            r.finish_one()
             tr.dispose_review(r.repo, r.run, "final", VALID)
             body = r.body()
             self.assertIn("- Task 1: kept the old flag name — users script it", section(body, 3))
@@ -178,17 +177,6 @@ class PRBodyTests(unittest.TestCase):
             self.assertIn("- #41 old parser drops tabs", section(body, 6))
             self.assertIn("- Staged (not filed): old cache never expires", section(body, 6))
             self.assertEqual(section(body, 2), tp.NOTHING)
-
-    def test_lanes_off_announcement_appears_while_pending(self):
-        with RunRepo() as r:
-            path = os.path.join(r.repo, ".temper", "lanes.json")
-            write(path, json.dumps({"lanes": 1, "set_by": "20261201-x-abcd", "announce": True,
-                                    "reason": "median speedup of the last 10 gear-3 runs is 1.05x, below 1.15x"}))
-            body = r.body()
-            self.assertIn("Parallel lanes are now off for this repo", section(body, 3))
-            self.assertIn("temper_run.py lanes-on", section(body, 3))
-            tr.lanes_announced(r.repo)
-            self.assertNotIn("Parallel lanes are now off", r.body())
 
     def test_run_summary_has_models_times_tokens_stops_and_record_path(self):
         with RunRepo() as r:
@@ -205,6 +193,8 @@ class PRBodyTests(unittest.TestCase):
             self.assertIn("Stops: 1 (real fork: auth change)", s)
             self.assertIn("Second-family reviewer: not run.", s)
             self.assertIn("`.temper/runs/%s/`" % r.run, s)
+            self.assertNotIn("speedup", s.lower())
+            self.assertNotIn("Lanes", s)
 
     def test_record_text_is_quoted_not_trusted(self):
         with RunRepo() as r:
@@ -322,33 +312,14 @@ class PRBodyTests(unittest.TestCase):
             self.assertEqual(len(res["commands"]), 2)
             self.assertIn("--title fixture", res["commands"][1])
 
-    def test_cli_after_lists_lanes_announced_until_the_cli_clears_it(self):
+    def test_cli_render_has_no_after_commands(self):
         with RunRepo() as r:
-            write(os.path.join(r.repo, ".temper", "lanes.json"),
-                  json.dumps({"lanes": 1, "set_by": "20261201-x-abcd", "announce": True,
-                              "reason": "median speedup of the last 10 gear-3 runs is 1.05x, below 1.15x"}))
             out = os.path.join(r.repo, ".temper", "pr-body.md")
-            render = [sys.executable, os.path.join(REPO, "scripts", "temper_pr.py"), "render", r.run,
-                      "--out", out, "--repo", r.repo]
-
-            def run(args):
-                proc = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
-                self.assertEqual(proc.returncode, 0, proc.stderr)
-                return proc.stdout
-
-            res = json.loads(run(render))
-            self.assertEqual(res["after"], ["temper_run.py lanes-announced"])
-            with open(out, encoding="utf-8") as fh:
-                self.assertIn("Parallel lanes are now off", fh.read())
-            # the orchestrator runs the `after` command once the PR is opened (build.md 8.4)
-            run([sys.executable, os.path.join(REPO, "scripts", "temper_run.py"), "--repo", r.repo,
-                 "lanes-announced"])
-            with open(os.path.join(r.repo, ".temper", "lanes.json"), encoding="utf-8") as fh:
-                self.assertFalse(json.load(fh)["announce"])
-            res = json.loads(run(render))
-            self.assertNotIn("after", res)
-            with open(out, encoding="utf-8") as fh:
-                self.assertNotIn("Parallel lanes are now off", fh.read())
+            proc = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "temper_pr.py"), "render", r.run,
+                                   "--out", out, "--repo", r.repo],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertNotIn("after", json.loads(proc.stdout))
 
     def test_unknown_input_keys_name_the_fix(self):
         with RunRepo() as r:
@@ -365,7 +336,7 @@ class FollowUpBodyTests(unittest.TestCase):
             r.ev({"ev": "ruling", "task": 1, "ruling": "kept the old flag name", "summary": "users script it"})
             r.ev({"ev": "spec.change", "path": "docs/temper/specs/alpha.md", "summary": "settled empty input"})
             r.ev({"ev": "defer", "kind": "issue", "issue": 41, "summary": "old parser drops tabs"})
-            r.land_one()
+            r.finish_one()
             tr.dispose_review(r.repo, r.run, "final", VALID)
             tr.end_run(r.repo, r.run, "pr-open", pr=7)
             temper_record.compact_run(r.run, cwd=r.repo)
@@ -373,7 +344,7 @@ class FollowUpBodyTests(unittest.TestCase):
             follow = temper_record.new_run("fixture-follow", cwd=r.repo)
             plan = os.path.join(r.repo, ".temper", "plan-%s.md" % follow)
             write(plan, PLAN)
-            tr.init_run(r.repo, follow, plan, lanes=1, gear=2)
+            tr.init_run(r.repo, follow, plan, gear=2)
             temper_record.append_event(follow, {"ev": "ruling", "ruling": "renamed per review",
                                                 "summary": "collaborator asked"}, cwd=r.repo)
             body = tp.render(follow, {}, r.repo, earlier=[first])
@@ -408,7 +379,7 @@ class FollowUpBodyTests(unittest.TestCase):
             follow = temper_record.new_run("fixture-follow", cwd=r.repo)
             plan = os.path.join(r.repo, ".temper", "plan-%s.md" % follow)
             write(plan, PLAN)
-            tr.init_run(r.repo, follow, plan, lanes=1, gear=2)
+            tr.init_run(r.repo, follow, plan, gear=2)
             later = {"version": 2, "round": 2, "deferrals": [], "findings": {
                 "one.txt#abc": {"base_id": "one.txt#abc", "status": "resolved", "outcome": "fix"}}}
             d2 = temper_record.run_dir(follow, r.repo)
@@ -470,7 +441,7 @@ class SecondFamilyTests(unittest.TestCase):
         self.addCleanup(r.__exit__, None, None, None)
         write(os.path.join(r.repo, ".temper", "stub.py"),
               STUB % (mode, json.dumps(VALID)))
-        r.land_one()
+        r.finish_one()
         res = tr.second_family_review(r.repo, r.run, specs=list(specs), timeout=timeout)
         return r, res
 
@@ -542,7 +513,6 @@ class SecondFamilyTests(unittest.TestCase):
             write(os.path.join(lane["path"], "temper.toml"), reviewer_config(".temper/pass.py"))
             tr.commit_task(r.repo, r.run, 1, "feat", "do one", ["one.txt", "temper.toml"])
             tr.finish_task(r.repo, r.run, 1)
-            tr.land(r.repo, r.run)
             res = tr.second_family_review(r.repo, r.run, specs=["docs/temper/specs/alpha.md"])
             self.assertEqual(res["status"], "not run")  # the base's reviewer ran, not the branch's
             self.assertIn("invalid verdict", res["reason"])
@@ -580,16 +550,15 @@ class GatedRunRepo(RunRepo):
         g(self.repo, "commit", "-q", "-m", "fixture")
         g(self.repo, "switch", "-q", "-c", "temper/fixture")
         self.run = temper_record.new_run("fixture", cwd=self.repo)
-        tr.init_run(self.repo, self.run, "docs/temper/plans/plan.md", lanes=1, tamper_gate=True)
+        tr.init_run(self.repo, self.run, "docs/temper/plans/plan.md", tamper_gate=True)
         return self
 
-    def land_one(self):
+    def finish_one(self):
         lane = tr.start_task(self.repo, self.run, 1)
         write(os.path.join(lane["path"], "one.txt"), "one\n")
         tr.commit_task(self.repo, self.run, 1, "feat", "do one", ["one.txt"])
         tr.tamper_check(self.repo, self.run, 1)
         tr.finish_task(self.repo, self.run, 1)
-        tr.land(self.repo, self.run)
 
 
 class FinalCoverageTests(unittest.TestCase):
@@ -601,7 +570,7 @@ class FinalCoverageTests(unittest.TestCase):
 
     def test_render_refuses_until_the_final_review_covers_head(self):
         with GatedRunRepo() as r:
-            r.land_one()
+            r.finish_one()
             with self.assertRaises(tp.PRError) as cm:
                 r.body()
             self.assertIn("tamper %s final" % r.run, str(cm.exception))
@@ -622,7 +591,7 @@ class FinalCoverageTests(unittest.TestCase):
 
     def test_a_docs_tagged_commit_outside_the_docs_root_is_refused(self):
         with GatedRunRepo() as r:
-            r.land_one()
+            r.finish_one()
             self.final_review(r)
             write(os.path.join(r.repo, "one.txt"), "sneaky\n")
             g(r.repo, "commit", "-q", "-am", "docs: x", "--trailer", "Temper-Run: %s" % r.run,
@@ -633,7 +602,7 @@ class FinalCoverageTests(unittest.TestCase):
 
     def test_a_reviewer_that_disposed_before_head_moved_is_refused(self):
         with GatedRunRepo() as r:
-            r.land_one()
+            r.finish_one()
             tr.dispose_review(r.repo, r.run, "final", VALID, reviewer="security")
             write(os.path.join(r.repo, "one.txt"), "fixed\n")
             tr.commit_task(r.repo, r.run, "final", "fix", "fix", ["one.txt"])
@@ -644,7 +613,7 @@ class FinalCoverageTests(unittest.TestCase):
 
     def test_gears_2_and_3_need_the_main_final_reviewer(self):
         with GatedRunRepo() as r:  # gear 3
-            r.land_one()
+            r.finish_one()
             tr.tamper_check(r.repo, r.run, "final")
             tr.dispose_review(r.repo, r.run, "final", VALID, reviewer="second-family")
             with self.assertRaises(tp.PRError) as cm:
@@ -655,7 +624,7 @@ class FinalCoverageTests(unittest.TestCase):
         with GatedRunRepo() as r:
             with tr._locked(r.repo, r.run) as st:  # a gear 1 run has no main final reviewer (FL2)
                 st["gear"] = 1
-            r.land_one()
+            r.finish_one()
             tr.tamper_check(r.repo, r.run, "final")
             r.body()
 
@@ -718,7 +687,7 @@ class SecondFamilySpecPathTests(unittest.TestCase):
     def test_spec_paths_outside_the_checkout_or_through_symlinks_are_refused(self):
         with RunRepo(config=reviewer_config(".temper/stub.py")) as r:
             write(os.path.join(r.repo, ".temper", "stub.py"), STUB % ("valid", json.dumps(VALID)))
-            r.land_one()
+            r.finish_one()
             outside = os.path.join(os.path.dirname(r.repo), "secret-%s.md" % r.run)
             write(outside, "secret\n")
             self.addCleanup(os.remove, outside)

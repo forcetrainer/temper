@@ -64,12 +64,6 @@ class ScriptTokenTests(unittest.TestCase):
             self.assertEqual(strip(line)["a"][0]["y"], kept)
             self.assertEqual(strip(line)["a"][0]["r"], "second-family")
 
-    def test_redirect_class_emitted_by_hold(self):
-        found = re.findall(r'"ev": "redirect", "classification": "([^"]+)"', script_text())
-        self.assertTrue(found)
-        for c in found:
-            self.assertIn(c, temper_record.REDIRECT_CLASSES)
-
 
 class SkillTokenTests(unittest.TestCase):
     def setUp(self):

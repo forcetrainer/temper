@@ -542,7 +542,7 @@ def compact_events(events, run_id, skipped=0):
             for src, dst in (("outcome", "out"), ("pr", "pr"), ("merge_base", "mb"), ("tokens", "tok"),
                              ("stops", "stops"), ("rulings", "rulings"), ("deferrals", "deferrals")):
                 _put(header, dst, ev.get(src))
-            for src in ("wall", "machine", "speedup"):
+            for src in ("wall", "machine"):
                 n = _num(ev.get(src))
                 if n is not None:
                     header[src] = n
@@ -556,7 +556,6 @@ def compact_events(events, run_id, skipped=0):
                 header["grill_q"] = header.get("grill_q", 0) + n
         elif name == "plan":
             _put(header, "plan_tasks", ev.get("tasks"))
-            _put(header, "lanes", ev.get("lanes"))
         elif name == "dispatch":
             row = get_task(task_of(ev))
             a = {}
@@ -603,14 +602,9 @@ def compact_events(events, run_id, skipped=0):
             row = get_task(task_of(ev))
             if isinstance(ev.get("sha"), str):
                 row["_c"].append(_clip(ev["sha"], 40))
-        elif name == "land":
-            row = get_task(task_of(ev))
-            land = {}
-            _put(land, "lane", ev.get("lane"))
-            for src, dst in (("patch_id_match", "match"), ("re_review", "rereview")):
-                if isinstance(ev.get(src), bool):
-                    land[dst] = ev[src]
-            row["land"] = land
+        elif name == "finish":
+            if task_of(ev):
+                get_task(task_of(ev))["fin"] = True  # RC5: whether the task finished
         elif name == "resume":
             key = "resumes_" + str(ev.get("mode"))[:5]
             header[key] = header.get(key, 0) + 1
@@ -867,7 +861,7 @@ def render_lines(lines):
             head = "Run %s: outcome=%s" % (l.get("run"), l.get("out", "?"))
             for key, label in (("gear", "gear"), ("cls", "class"), ("harness", "harness"), ("hv", "harness version"),
                                ("pr", "PR"), ("mb", "merge-base"), ("wall", "wall seconds"),
-                               ("machine", "machine seconds"), ("speedup", "speedup")):
+                               ("machine", "machine seconds")):
                 if key in l:
                     head += ", %s=%s" % (label, l[key])
             out.append(head)
@@ -890,6 +884,8 @@ def render_lines(lines):
                 head += " verdict_retries=%s" % l["vretry"]
             if l.get("env"):
                 head += " env_failures=%s" % l["env"]
+            if l.get("fin"):
+                head += " finished"
             out.append(head)
             for i, a in enumerate(l.get("a", []), 1):
                 row = "  attempt %s: role=%s duration=%s" % (a.get("n", i), a.get("r", "?"), _secs(a.get("d")))
@@ -905,8 +901,6 @@ def render_lines(lines):
                 out.append("  tamper: %s %s" % (tm.get("kind", "?"), " ".join(tm.get("paths", []))))
             if l.get("commits"):
                 out.append("  commits: %s" % " ".join(l["commits"]))
-            if "land" in l:
-                out.append("  land: %s" % _dumps(l["land"]))
         elif k == "f":
             row = "  finding %s task=%s round=%s" % (l.get("id", "?"), l.get("task", 0), l.get("round", 1))
             for key in ("loc", "where", "effect", "sev", "out"):
@@ -976,7 +970,8 @@ FINDING_WHERE = ("branch", "plan-area", "outside")
 EFFECTS = ("behaviour", "test-quality", "style", "rule")
 SEVERITIES = ("high", "medium", "low")
 ALERT_KINDS = ("issue", "staged", "human_action", "reviewer", "preflight")
-# "spec change" is the form `temper_run.py hold` records (FL9.2); "spec-change" the skill's.
+# "spec-change" is the skill's form (FL9.2); "spec change" stays readable in records written before
+# `temper_run.py hold` was removed.
 REDIRECT_CLASSES = ("clarification", "spec-change", "spec change", "stop")
 ATTEMPT_PREFIXES = ("not run", "ran")  # second-family outcomes: "not run: <reason>", "ran: <n> finding(s)"
 
@@ -1085,10 +1080,10 @@ KEEP_RULES = {
         "k": _enum("run"), "v": _count, "run": _runid, "gear": _enum(1, 2, 3), "cls": _enum("feature", "bug", "follow-up", "spike"),
         "harness": _enum(*HARNESSES), "hv": _version, "base": _hashed, "src": _hashed,
         "specs": _list_of(_path), "specs_n": _count, "models": _models, "models_n": _count, "pre": _drop,
-        "skipped": _count, "plan_tasks": _count, "lanes": _count, "gap_findings": _count, "grill_q": _count,
+        "skipped": _count, "plan_tasks": _count, "gap_findings": _count, "grill_q": _count,
         "resumes_warm": _count, "resumes_cold": _count, "grills": _count, "explains": _count, "gapfinders": _count,
         "out": _enum(*OUTCOMES_RUN), "pr": _count, "mb": _sha, "tok": _count, "stops": _count, "rulings": _count,
-        "deferrals": _count, "wall": _count, "machine": _count, "speedup": _count, "tin": _count, "tout": _count,
+        "deferrals": _count, "wall": _count, "machine": _count, "tin": _count, "tout": _count,
         "dispatches": _count, "tasks": _count, "findings": _count, "events": _count, "n_events": _count,
         "dropped": _counts, "merged": _merged,
     },
@@ -1098,7 +1093,7 @@ KEEP_RULES = {
                                n=_count, tr=_enum(*TIERS), m=_model, eff=_enum(*EFFORTS))),
         "a_n": _count, "retry": _count, "vretry": _count, "env": _count, "commits": _list_of(_sha), "c_n": _count,
         "tamper": _list_of(_dict_of(kind=_enum(), paths=_list_of(_path), n=_count)),
-        "land": _dict_of(lane=_hashed, match=_flag, rereview=_flag),
+        "fin": _flag,
     },
     "f": {
         "k": _enum("f"), "task": _count, "round": _count, "t": _count, "id": _enum(), "loc": _path, "ok": _flag,

@@ -26,7 +26,7 @@ spec review    one cold pass that walks unconsidered situations → fix → resu
                → leftovers become test cases
 ▶ GATE 1       user approves the spec
 plan           written + linted; one contradiction-only review; tiers with a one-line reason; no gate
-build loop     per task, up to 3 in parallel when independent: worker (tier model; anti-hard-coding brief; tests from the spec)
+build loop     per task, one at a time in the run checkout: worker (tier model; anti-hard-coding brief; tests from the spec)
                → orchestrator commits → cold reviewer (evidence-gated findings)
                → script decides fix / advisory / defer → resumed re-review of new changes only (max 2)
                anything not on the stop list → a ruling, logged
@@ -105,6 +105,7 @@ The PR body contains, in order:
 | 2026-12-10 | **Reversible adoption.** Adopting a repo is one commit that only adds (spec index, glossary, ownership headers, security file) and never moves or rewrites. It reads `docs/forge/` in place (the docs location is a setting). Splits and "as built" sections come later as normal changes. Forge's in-flight plans finish under forge first. Backing out: revert the adoption commit and reinstall forge. Trial order: temper's own repo, then one low-stakes repo. Verify at build time that forge's lint tolerates the added headers. | User concern: "if I migrate and hate it, what then?" |
 | 2026-12-10 | **temper's spec approved (gate 1)** at `docs/temper/specs/` (index plus 7 specs), after a cold spec review (16 findings, 13 fixed). User's calls, all taking the recommendation: PR conflicts are merged, never rebased or force-pushed; PR comments act only from the user or collaborators, and behaviour changes go through gear 2 approval; parallel lanes switch off automatically below 1.15× over 10 runs (a ruling, reversible); adopted forge specs are marked legacy and adoption lands as its own PR. Assumptions confirmed: stdlib Python; `docs/temper/` (or `docs/forge/` when adopted); 30-min dispatch timeout plus one retry; forge's constraints rules unchanged; dependency bumps without API change are gear 1; finding identity is location plus summary hash. | User approval. |
 | 2026-12-10 | **User guide** for everyone: plain language first, a developer layer, and dated evidence pages. Written alongside the design. | User requirement |
+| 2026-12-10 | **Tasks run serially; parallel workers are optional.** This supersedes the "Speed: parallel tasks in v1" decision above. Tasks run one at a time in the run checkout. `finish` replaces landing. The orchestrator may run up to 3 side-by-side workers only when it judges them clearly independent (no dependency, no overlapping Files, no shared file), recorded as a ruling. There is no speedup measurement and no lanes-off setting; success target S9 is dropped. | Lanes removed to keep the flow simpler; the speed gain was an estimate, never measured in a real run. Serial runs keep one checkout and one landing order. |
 
 ## Security
 
@@ -150,7 +151,6 @@ These are kept from the audit with no design change and are placed at build time
 - Destructive-command guard: an irreversible action slips past stop item 1.
 - One skills tree generated for both harnesses: the two copies drift.
 - Per-control triggers from the audit: A3, A8, A9, B8, E3, G6, J6, and the TDD revisit triggers from decision 1.
-- Parallel tasks turn off if measured speedup stays below 1.15×.
 - From the gap pass: cost ceiling per run; promoting recurring findings to constraints; performance checks; changes spanning several repos; user-facing docs and changelog.
 
 ## Open for step 3

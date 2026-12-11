@@ -10,7 +10,7 @@ No agent reviews work it wrote. Every reviewer is a fresh agent at the reviewed 
 ## RV2. Task reviewer
 
 1. Input: the task diff against its start commit, including new and untracked files; the task's spec sections; the acceptance results.
-2. Checks: the change does what the task's spec sections promise; real bugs; each new test fails without the change (by reverting or mutating the change in a scratch copy, never in the lane).
+2. Checks: the change does what the task's spec sections promise; real bugs; each new test fails without the change (by reverting or mutating the change in a scratch copy, never in the run checkout).
 3. Output: a verdict in the schema `schemas/verdict.json`. Every finding is reported, none filtered. Each finding has: location, evidence (glossary), effect (`behaviour`, `test-quality`, `style`, `rule`), severity (high, medium, low), a summary of at most 100 characters, and three flags: `security` (a security problem), `human_action` (needs an action only a human can take), `breaks_relied_behaviour` (the fix would change behaviour users rely on). The schema `schemas/verdict.json` is owned here.
 4. The reviewer writes nothing to the repo.
 5. An invalid verdict gets one retry, by resuming the reviewer with the validation error.
@@ -49,7 +49,7 @@ One contradiction-only pass by a cold reviewer: does the plan contradict the spe
 
 ## RV7. Final review
 
-Runs after the last task lands. In parallel, all read-only:
+Runs after the last task finishes. In parallel, all read-only:
 1. **Main reviewer** at the plan's highest tier: the whole change against its specs, focused on the seams between tasks, seeded with every finding from the task reviews. Its prompt includes the security line (RV9.1).
 2. **Security pass** (RV9.2), when triggered.
 3. **Second-family reviewer** (RV10), when configured and responding.
@@ -61,7 +61,7 @@ Findings go through RV3–RV4 and the same fix loop, at most 2 rounds: fixes go 
 
 ## RV8. Tamper scan
 
-`temper_tamper.py` flags, in a diff: deleted, skipped or disabled tests; edits to existing tests outside the task's spec sections; loosened assertions or thresholds; edits to acceptance commands; special-casing of test inputs in implementation code (best effort). Edits that match a recorded `plan.amend` or `spec.change` event are not flags; they are listed in Spec changes. Other flags in the task loop are not disposition findings: they block landing the lane until a re-scan of the task is clean or a `tamper-ack` ruling accepts them ([build](build.md) BU6.5). Flags at final review lead the PR.
+`temper_tamper.py` flags, in a diff: deleted, skipped or disabled tests; edits to existing tests outside the task's spec sections; loosened assertions or thresholds; edits to acceptance commands; special-casing of test inputs in implementation code (best effort). Edits that match a recorded `plan.amend` or `spec.change` event are not flags; they are listed in Spec changes. Other flags in the task loop are not disposition findings: they block finishing the task until a re-scan of the task is clean or a `tamper-ack` ruling accepts them ([build](build.md) BU6.2). Flags at final review lead the PR.
 
 ## RV9. Security
 

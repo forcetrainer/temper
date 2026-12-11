@@ -11,15 +11,15 @@
 - **Gate:** a point where the run waits for the user's approval. Gate 1 is the spec; gate 2 is the PR.
 - **Gear:** the size of the work. 1 is trivial, 2 is a change inside a system that has a spec, 3 is new or architectural.
 - **Gap-finder:** a separate agent that lists what a request leaves unclear, before the user is asked anything.
-- **Lane:** one task running in its own worktree, in parallel with others.
-- **Landing:** the orchestrator applying a finished lane onto the run branch as one commit.
 - **Live log:** the full per-event record of a running run. Local; deleted when the run ends.
 - **Orchestrator:** the top-level session that drives a run. The only role that commits, pushes, or calls `gh`.
 - **Playback:** the statement at the end of design questions listing decisions and assumptions separately. It doesn't wait.
 - **Preflight:** the automatic quick environment check at the start of every build.
 - **Ruling:** a decision temper made on the user's behalf: `what — why — cost if wrong`. Logged and shown in the PR.
 - **Run:** one execution of the flow for one request, from approval (or go, for gear 1) to the PR.
+- **Run checkout:** the run's own worktree, on the run branch, where specs, plans and every task are built and committed.
 - **Run record (compact):** the small, permanent, local summary of a run, written at the end.
+- **Side-by-side worker:** an optional worker that builds a task in its own throwaway worktree while another task is in progress; its result still goes through the task loop one task at a time ([build](build.md) BU5).
 - **Spike:** an experiment with no spec or gates, on a branch marked not for merge.
 - **Stop:** the run waiting on the user. Only for the four conditions on the stop list.
 - **Tier:** a task's model strength: trivial, standard or complex.

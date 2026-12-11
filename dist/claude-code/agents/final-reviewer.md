@@ -1,6 +1,6 @@
 ---
 name: final-reviewer
-description: "temper's final reviewer. A fresh, read-only agent at the plan's highest tier that reviews the whole change against its specs after the last task lands, focused on the seams between tasks, and always reviews security. Returns a verdict in schemas/verdict.json."
+description: "temper's final reviewer. A fresh, read-only agent at the plan's highest tier that reviews the whole change against its specs after the last task finishes, focused on the seams between tasks, and always reviews security. Returns a verdict in schemas/verdict.json."
 model: opus
 effort: high
 tools: Read, Grep, Glob, Bash

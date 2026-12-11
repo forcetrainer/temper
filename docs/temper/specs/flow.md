@@ -60,7 +60,7 @@
 The run waits on the user only when:
 1. an action is irreversible, or reaches outside the run's own branch, worktrees, PR and filed issues;
 2. a real fork comes up (glossary);
-3. a limit is hit: no independent reviewer can start, or a blocker blocks the next task to start ([build](build.md) BU4);
+3. a limit is hit: no independent reviewer can start, or every task left depends on an open blocker ([build](build.md) BU4);
 4. the environment is broken and temper can't fix it; the stop names the exact command.
 
 Each stop states the condition, the options, a recommended answer, and what happens meanwhile. Wait time and the answer are recorded.
@@ -75,7 +75,7 @@ Each stop states the condition, the options, a recommended answer, and what happ
 
 temper classifies what the user said, and states the classification:
 1. **Clarification** that fits the spec: a ruling; work continues.
-2. **Spec change:** no new tasks start; running lanes finish but don't land; the amendment goes to the user for approval; affected tasks are re-planned; committed work that conflicts is fixed by new tasks, never by rewriting history.
+2. **Spec change:** no new task starts; the current task finishes its loop; side-by-side workers are stopped and their work not yet brought in is discarded, recorded as a ruling naming the tasks; the amendment goes to the user for approval; affected tasks are re-planned; committed work that conflicts is fixed by new tasks, never by rewriting history.
 3. **Stop:** the branch is kept, the reason recorded, and the run is resumable.
 
 ## FL10. Spike
@@ -105,7 +105,7 @@ The orchestrator pushes and opens the PR; it never merges (X3). The "explain in 
 4. **Spec changes** since approval.
 5. **Advisory findings** (collapsed).
 6. **Deferred work:** issues filed or staged.
-7. **Run summary:** gear, tiers and resolved models, wall and machine time, tokens, stops, parallel speedup, and the local run-record path.
+7. **Run summary:** gear, tiers and resolved models, wall and machine time, tokens, stops, and the local run-record path.
 
 If the push or PR creation can't be done, the run ends with the branch committed locally and the exact commands to push and open the PR, with the body saved to a file.
 

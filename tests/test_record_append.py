@@ -128,12 +128,18 @@ class AppendTest(unittest.TestCase):
             proc = cli(repo, "append", "../../etc", json.dumps(DISPATCH))
             self.assertNotEqual(proc.returncode, 0)
 
+    def test_removed_lanes_and_speedup_fields_are_rejected(self):
+        for ex in ({"ev": "plan", "path": "docs/temper/plans/x.md", "tasks": 8, "lanes": 2},
+                   {"ev": "run.end", "outcome": "pr", "wall": 900, "speedup": 1.3}):
+            with self.subTest(ev=ex["ev"]):
+                self.assertNotEqual(temper_record.validate_event(dict(ex, v=1, t=1.0)), [])
+
     def test_every_rc4_event_type_has_a_valid_example(self):
         examples = [
             {"ev": "explain", "where": "gate 1"}, {"ev": "grill", "questions": 4},
             {"ev": "run.start", "gear": 3, "class": "feature", "harness": "claude",
              "models": {"builder": "sonnet"}, "specs": ["docs/temper/specs/flow.md"]},
-            {"ev": "plan", "path": "docs/temper/plans/x.md", "tasks": 8, "lanes": 2},
+            {"ev": "plan", "path": "docs/temper/plans/x.md", "tasks": 8},
             {"ev": "gapfinder", "findings": 2},
             {"ev": "question", "phase": "design", "recommended": "a", "answer": "a", "matched": True, "wait": 3.2},
             {"ev": "playback", "assumptions": 3, "corrected": 1},
@@ -144,17 +150,29 @@ class AppendTest(unittest.TestCase):
             {"ev": "alert", "summary": "dependency flagged"}, {"ev": "plan.amend", "summary": "split task"},
             {"ev": "spec.change", "path": "docs/temper/specs/flow.md", "summary": "clarify"},
             {"ev": "commit", "task": 2, "sha": "abc1234"},
-            {"ev": "land", "lane": "a", "patch_id_match": True, "re_review": False},
+            {"ev": "finish", "task": 2},
             {"ev": "defer", "kind": "issue", "issue": 12}, {"ev": "blocker", "summary": "x"},
             {"ev": "escalate", "from": "2", "to": "3", "reason": "design"},
             {"ev": "redirect", "classification": "bug"}, {"ev": "resume", "mode": "warm", "from": "task 4"},
-            {"ev": "run.end", "outcome": "pr", "pr": 7, "merge_base": "abc1234", "wall": 900, "speedup": 1.3},
+            {"ev": "run.end", "outcome": "pr", "pr": 7, "merge_base": "abc1234", "wall": 900},
         ]
         for ex in examples:
             with self.subTest(ev=ex["ev"]):
                 self.assertEqual(temper_record.validate_event(dict(ex, v=1, t=1.0)), [])
         schema_evs = {b["properties"]["ev"]["const"] for b in temper_record.load_schema()["oneOf"]}
         self.assertEqual(schema_evs, {e["ev"] for e in examples} | {"verdict", "dispatch"})
+
+
+    def test_finish_needs_its_task_and_land_is_rejected(self):
+        self.assertEqual(temper_record.validate_event({"ev": "finish", "task": 3, "v": 1, "t": 1.0}), [])
+        self.assertTrue(temper_record.validate_event({"ev": "finish", "v": 1, "t": 1.0}))
+        land = {"ev": "land", "task": 1, "lane": "a", "patch_id_match": True, "re_review": False}
+        self.assertTrue(temper_record.validate_event(dict(land, v=1, t=1.0)))
+        with temp_git_repo() as repo:
+            rid = new_run(repo)
+            proc = cli(repo, "append", rid, json.dumps(land))
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse(os.path.exists(os.path.join(repo, ".temper", "runs", rid, "live.jsonl")))
 
 
 class RunIdTest(unittest.TestCase):

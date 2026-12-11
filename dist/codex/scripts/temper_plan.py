@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
-"""temper_plan: plan lint and lane scheduler (build#BU1, build#BU5).
+"""temper_plan: plan parser and lint (build#BU1).
 
 Python 3 standard library only. Every error names its fix.
 
 CLI:
   temper_plan.py lint <plan> [--changed-sections a#b,c#d ...]
-  temper_plan.py next <plan> --landed 1,2 --running 3 --lanes 3 [--hotspot GLOB ...]
 """
 
 import argparse
-import fnmatch
 import os
 import re
 import sys
@@ -22,17 +20,6 @@ SPEC_REF_RE = re.compile(r"\[([A-Za-z0-9_-]+#[A-Za-z0-9_.-]+)\]")
 DECISIONS_RE = re.compile(r"^##\s+Decisions made while planning\s*$", re.I)
 CHAIN_LINE_RE = re.compile(r"^-\s+\*\*Chain:\*\*\s*(\S.*)$")
 DEPENDS_RE = re.compile(r"^(none|\d+(?:\s*[,\s]\s*\d+)*)\s*\.?$", re.I)
-
-DEFAULT_HOTSPOTS = (
-    "package-lock.json", "**/package-lock.json", "yarn.lock", "**/yarn.lock",
-    "pnpm-lock.yaml", "**/pnpm-lock.yaml", "Cargo.lock", "**/Cargo.lock",
-    "poetry.lock", "**/poetry.lock", "uv.lock", "**/uv.lock",
-    "Gemfile.lock", "**/Gemfile.lock", "go.sum", "**/go.sum",
-    "composer.lock", "**/composer.lock", "*.lock",
-    "migrations/**", "**/migrations/**",
-    "dist/**", "**/generated/**", "*.generated.*", "**/*.generated.*",
-)
-
 
 class PlanError(Exception):
     pass
@@ -243,155 +230,7 @@ def lint(tasks, plan_text="", changed_sections=None):
     return errors, warnings
 
 
-# ---- scheduling -----------------------------------------------------------
-
-def _norm(p):
-    p = p.strip().replace("\\", "/")
-    while p.startswith("./"):
-        p = p[2:]
-    return p
-
-
-def _has_glob(p):
-    return bool(re.search(r"[*?\[]", p))
-
-
-def _segs(p):
-    parts = [x for x in p.split("/") if x]
-    if p.endswith("/"):
-        parts.append("**")  # 'src/' means everything under src
-    return parts
-
-
-def _seg_match(a, b):
-    ga, gb = _has_glob(a), _has_glob(b)
-    if ga and gb:
-        return True  # conservative
-    if ga:
-        return fnmatch.fnmatchcase(b, a)
-    if gb:
-        return fnmatch.fnmatchcase(a, b)
-    return a == b
-
-
-def _seg_overlap(sa, sb):
-    """Could some path match both segment lists? '**' spans any segments;
-    a path that ends where the other has only '**' left matches (dist vs dist/**)."""
-    if not sa or not sb:
-        rest = sa or sb
-        return all(x == "**" for x in rest)
-    if sa[0] == "**":
-        return _seg_overlap(sa[1:], sb) or _seg_overlap(sa, sb[1:])
-    if sb[0] == "**":
-        return _seg_overlap(sa, sb[1:]) or _seg_overlap(sa[1:], sb)
-    if not _seg_match(sa[0], sb[0]):
-        return False
-    return _seg_overlap(sa[1:], sb[1:])
-
-
-def paths_overlap(a, b):
-    """Glob-aware overlap of two declared file patterns (segment-aware)."""
-    a, b = _norm(a), _norm(b)
-    if not a or not b:
-        return False
-    if not _has_glob(a) and not _has_glob(b):
-        da, db = a.rstrip("/") + "/", b.rstrip("/") + "/"
-        return da.startswith(db) or db.startswith(da)  # directory contains file
-    return _seg_overlap(_segs(a), _segs(b))
-
-
-def _any_overlap(fa, fb):
-    return any(paths_overlap(x, y) for x in fa for y in fb)
-
-
-def _glob_segs(h, e):
-    """Segment glob h (with '**') against literal path segments e."""
-    if not h:
-        return not e
-    if h[0] == "**":
-        return _glob_segs(h[1:], e) or (bool(e) and _glob_segs(h, e[1:]))
-    return bool(e) and fnmatch.fnmatchcase(e[0], h[0]) and _glob_segs(h[1:], e[1:])
-
-
-def _entry_touches(entry, hotspot):
-    """Stricter than lane overlap: an entry touches a hotspot only if it names a
-    path the hotspot matches, or the hotspot's literal segments lie under the
-    entry. A '**' in the hotspot never stands in for the entry's unknown contents."""
-    d = _segs(_norm(entry))
-    while d and d[-1] == "**":
-        d.pop()
-    h = _segs(_norm(hotspot))
-    if not d:
-        return True  # the entry is the whole tree
-    if not any(_has_glob(x) for x in d) and _glob_segs(h, d):
-        return True
-    if len(d) > len(h):
-        return False
-    for x, y in zip(d, h):
-        if y == "**":
-            return False
-        if _has_glob(y):
-            if x != y:
-                return False
-        elif not _seg_match(x, y):
-            return False
-    return True
-
-
-def touches_hotspot(task, hotspots):
-    return any(_entry_touches(f, h) for f in task["files"] for h in hotspots)
-
-
-def schedule(tasks, landed, running, lanes, hotspots=()):
-    """Return task ids that may start now, in plan order (build#BU5.2).
-
-    A hotspot task starts only when nothing is running, and nothing else
-    starts while it runs."""
-    by_id = {t["id"]: t for t in tasks}
-    landed, running = set(landed), set(running)
-    for i in list(landed) + list(running):
-        if i not in by_id:
-            raise PlanError("unknown task %s in landed/running; use task numbers from the plan" % i)
-    if lanes < 1:
-        raise PlanError("lanes must be at least 1; pass --lanes 1 for serial")
-    hs = list(DEFAULT_HOTSPOTS) + list(hotspots)
-    if any(touches_hotspot(by_id[i], hs) for i in running):
-        return []
-    slots = lanes - len(running)
-    if slots <= 0:
-        return []
-    if lanes == 1:
-        for t in tasks:  # strictly ascending plan order: only the first unlanded task
-            if t["id"] in landed:
-                continue
-            ok = not running and all(d in landed for d in t["depends"])
-            return [t["id"]] if ok else []
-        return []
-    active = [by_id[i]["files"] for i in running]
-    out = []
-    for t in tasks:
-        if slots <= 0:
-            break
-        if t["id"] in landed or t["id"] in running:
-            continue
-        if not all(d in landed for d in t["depends"]):
-            continue
-        if touches_hotspot(t, hs):
-            if not running and not out:
-                return [t["id"]]
-            continue
-        if any(_any_overlap(t["files"], f) for f in active):
-            continue
-        out.append(t["id"])
-        active.append(t["files"])
-        slots -= 1
-    return out
-
-
 # ---- CLI ------------------------------------------------------------------
-
-def _ids(s):
-    return [int(x) for x in re.split(r"[,\s]+", s.strip()) if x] if s else []
 
 
 def main(argv=None):
@@ -400,12 +239,6 @@ def main(argv=None):
     pl = sub.add_parser("lint")
     pl.add_argument("plan")
     pl.add_argument("--changed-sections", default="", help="comma-separated spec#section ids that must each be claimed by a task")
-    pn = sub.add_parser("next")
-    pn.add_argument("plan")
-    pn.add_argument("--landed", default="")
-    pn.add_argument("--running", default="")
-    pn.add_argument("--lanes", type=int, default=3)
-    pn.add_argument("--hotspot", action="append", default=[])
     args = ap.parse_args(argv)
     try:
         tasks = parse(args.plan)
@@ -422,14 +255,8 @@ def main(argv=None):
                 return 1
             print("ok: %d tasks" % len(tasks))
             return 0
-        for i in schedule(tasks, _ids(args.landed), _ids(args.running), args.lanes, args.hotspot):
-            print(i)
-        return 0
     except PlanError as e:
         print("error: %s" % e, file=sys.stderr)
-        return 2
-    except ValueError as e:
-        print("error: %s; pass comma-separated task numbers like 1,2" % e, file=sys.stderr)
         return 2
 
 

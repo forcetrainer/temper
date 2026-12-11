@@ -9,7 +9,7 @@ Answer later, without transcripts: where time and tokens went, what stopped and 
 
 ## RC2. Storage
 
-1. Everything is under `.temper/runs/<run id>/` at the **main checkout root** (resolved from `git rev-parse --git-common-dir`, never inside a run or lane worktree), so removing worktrees never removes records. Gitignored: `setup` adds the rule, and preflight stops (FL7.4) if it is missing. Never committed.
+1. Everything is under `.temper/runs/<run id>/` at the **main checkout root** (resolved from `git rev-parse --git-common-dir`, never inside a worktree), so removing worktrees never removes records. Gitignored: `setup` adds the rule, and preflight stops (FL7.4) if it is missing. Never committed.
 2. **Live log** `live.jsonl`: every event as it happens. Used for warm resume and crash recovery. Deleted when the run ends with a written compact record.
 3. **Compact record** `run.jsonl`: written when the run ends: a PR opened, a spike complete, unfinished (no PR could be opened), or abandoned by the user. A stop leaves the live log in place so the run can resume ([build](build.md) BU8); it is compacted only when the run ends. Kept permanently.
 4. Run id: `<yyyymmdd>-<slug>-<4 hex>`.
@@ -23,13 +23,13 @@ Answer later, without transcripts: where time and tokens went, what stopped and 
 ## RC4. Live-log events
 
 Each: `t` (seconds since run start), `ev`, and `task` where relevant.
-`explain` (where) · `grill` · `run.start` (gear, class, source, specs, base, harness and version, resolved models, preflight) · `plan` (path, tasks, lanes) · `gapfinder` · `question` (phase, recommended, answer, matched, wait) · `playback` (assumptions, corrected) · `gate` (which, wait, outcome) · `dispatch` (role, tier, model, effort, attempt, resumed, session id, duration, tokens in/out when reported, outcome) · `acceptance` (exit, duration, env failure) · `tamper` · `verdict` (findings: id, location, evidence ok, where, effect, severity, outcome, summary) · `ruling` · `stop` (condition, recommended, answer, matched, wait) · `alert` · `plan.amend` · `spec.change` · `commit` (sha, task) · `land` (lane, patch-id match, re-review) · `defer` (issue or staged) · `blocker` · `escalate` · `redirect` (classification) · `resume` (warm or cold, from) · `run.end` (outcome, PR number, merge-base, wall, machine, tokens, stops, rulings, deferrals, speedup).
+`explain` (where) · `grill` · `run.start` (gear, class, source, specs, base, harness and version, resolved models, preflight) · `plan` (path, tasks) · `gapfinder` · `question` (phase, recommended, answer, matched, wait) · `playback` (assumptions, corrected) · `gate` (which, wait, outcome) · `dispatch` (role, tier, model, effort, attempt, resumed, session id, duration, tokens in/out when reported, outcome) · `acceptance` (exit, duration, env failure) · `tamper` · `verdict` (findings: id, location, evidence ok, where, effect, severity, outcome, summary) · `ruling` · `stop` (condition, recommended, answer, matched, wait) · `alert` · `plan.amend` · `spec.change` · `commit` (sha, task) · `finish` (task) · `defer` (issue or staged) · `blocker` · `escalate` · `redirect` (classification) · `resume` (warm or cold, from) · `run.end` (outcome, PR number, merge-base, wall, machine, tokens, stops, rulings, deferrals).
 
 ## RC5. Compact record
 
 Written by `temper_record.py compact`. Target 5–15 KB for an 8-task run.
 1. One header line: run facts and totals.
-2. One line per task: tier, model, and attempts as a list (role, duration, tokens, resumed, outcome); validation retries; tamper flags; landing result.
+2. One line per task: tier, model, and attempts as a list (role, duration, tokens, resumed, outcome); validation retries; tamper flags; whether it finished.
 3. One line per finding.
 4. One line per question, playback correction, gate, stop, alert, ruling, plan amendment, spec change, deferral, blocker, escalation and redirect.
 Times are seconds from run start; defaults omitted; enum values short-coded. `temper_record.py show` expands a record for reading.

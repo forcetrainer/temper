@@ -7,7 +7,7 @@ temper is a Claude Code and Codex CLI plugin. It takes a request to a reviewed p
 | Spec | Owns (rules) | Owns (paths, in the temper repo) |
 |---|---|---|
 | [flow](flow.md) | Intake, gears, design stage, gates, stop list, rulings, alerts, redirects, spike, bug path, PR follow-up, issues, PR body | `src/skills/**`, `!src/skills/setup/**`, `!src/skills/export/**`, `src/agents/gap-finder*`, `scripts/temper_pr.py` |
-| [build](build.md) | Plan format, task loop, parallel lanes, landing, warm resume, commits and trailers | `scripts/temper_run.py`, `scripts/temper_plan.py`, `scripts/temper_brief.py`, `src/agents/worker*` |
+| [build](build.md) | Plan format, task loop, optional parallel workers, warm resume, commits and trailers | `scripts/temper_run.py`, `scripts/temper_plan.py`, `scripts/temper_brief.py`, `src/agents/worker*` |
 | [review](review.md) | Reviewer contracts, evidence gate, disposition, caps, spec review, plan review, final review, security pass, second-family reviewer, tamper scan | `scripts/temper_dispose.py`, `scripts/temper_tamper.py`, `src/agents/**`, `!src/agents/worker*`, `!src/agents/gap-finder*`, `schemas/verdict.json` |
 | [docs-model](docs-model.md) | Living specs, ownership headers, the index, glossary, spec lint, doc-sync, constraints, security file, approval classes, adoption | `scripts/temper_lint.py`, `scripts/temper_memory.py` |
 | [records](records.md) | Live log, compact run record, event schema, export | `scripts/temper_record.py`, `scripts/temper_audit.py`, `schemas/event.json`, `src/skills/export/**` |
@@ -21,7 +21,7 @@ Terms: [GLOSSARY](GLOSSARY.md).
 - **X2. Fail loud.** Every script error names the fix (the command, file or setting). Nothing fails silently or degrades without being recorded.
 - **X3. Never merge, never touch settings.** temper never merges a PR, never edits the user's harness settings or permissions, and never disables a sandbox.
 - **X4. Plain language.** Every message to the user is plain language. "Explain this simply" is honoured at any point.
-- **X5. Determinism where it matters.** Disposition, lint, tamper scanning, scheduling and record validation are scripts, not prompts.
+- **X5. Determinism where it matters.** Disposition, lint, tamper scanning, the acceptance gate and record validation are scripts, not prompts.
 
 ## Out of scope for v1 (recorded triggers in the design doc)
 

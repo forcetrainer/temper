@@ -261,11 +261,46 @@ class ScriptCallsTest(unittest.TestCase):
         # bare subcommand mentions after a run_cmd call, e.g. "`tamper-ack <run> ...`"
         run_choices = self._choices("temper_run.py")
         for must in ("run-start", "init", "next", "start", "commit", "accept", "tamper", "tamper-ack",
-                     "dispose", "reviewed", "finish", "land", "second-family", "end", "resume", "hold",
-                     "release", "test-harness", "reviewer-unavailable", "dispatch-failed", "status"):
+                     "dispose", "reviewed", "finish", "second-family", "end", "resume",
+                     "test-harness", "reviewer-unavailable", "dispatch-failed", "status"):
             with self.subTest(must=must):
                 self.assertIn(must, run_choices)
                 self.assertRegex(text, r"(?<![\w-])%s(?![\w-])" % re.escape(must))
+
+    def test_generated_prompts_name_no_land_hold_or_release_command(self):
+        bad = re.compile(r"temper_run\.py\"?(?: --repo <[^>]+>)? (?:land|hold|release)\b"
+                         r"|(?<![\w-])(?:land|hold|release) <run>")
+        self.assertRegex('"x/temper_run.py" --repo <checkout> land <run>', bad)
+        self.assertRegex("then `release <run>`", bad)
+        self.assertNotRegex("rules that always hold", bad)
+        for tree in ("claude-code", "codex"):
+            for sub in ("skills", "agents"):
+                top = os.path.join(DIST, tree, sub)
+                for dirpath, _, files in os.walk(top):
+                    for f in files:
+                        path = os.path.join(dirpath, f)
+                        with open(path, encoding="utf-8") as fh:
+                            text = fh.read()
+                        with self.subTest(path=os.path.relpath(path, DIST)):
+                            self.assertNotRegex(text, bad)
+
+    def test_generated_prompts_have_no_lane_words_and_state_side_by_side_limits(self):
+        lane = re.compile(r"\blanes?\b|lanes-on|--lanes|--no-worktrees|--hotspot", re.I)
+        for tree in ("claude-code", "codex"):
+            for sub in ("skills", "agents"):
+                for dirpath, _, files in os.walk(os.path.join(DIST, tree, sub)):
+                    for f in files:
+                        path = os.path.join(dirpath, f)
+                        with open(path, encoding="utf-8") as fh:
+                            text = fh.read()
+                        with self.subTest(path=os.path.relpath(path, DIST)):
+                            self.assertNotRegex(text, lane)
+        build = read(SRC, "skills", "temper", "build.md")
+        self.assertIn("<checkout> finish <run> <n>`, the task's last step", build)
+        for phrase in ("at most 3 workers building at once, counting the one in the run checkout",
+                       "When in doubt, serial", "shared file", "detached", "ruling"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, build)
 
     def test_runs_start_with_run_start(self):
         build = read(SRC, "skills", "temper", "build.md")

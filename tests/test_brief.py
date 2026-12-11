@@ -458,7 +458,7 @@ class TaskLoopTests(unittest.TestCase):
     def start(self, f, files=None, gate=None):
         g(f.repo, "switch", "-q", "-c", "run-branch")
         run = temper_record.new_run("loop", cwd=f.repo)
-        tr.init_run(f.repo, run, "docs/temper/plans/plan.md", lanes=1, tamper_gate=gate)
+        tr.init_run(f.repo, run, "docs/temper/plans/plan.md", tamper_gate=gate)
         lane = tr.start_task(f.repo, run, 1)
         for name, text in (files or {}).items():
             write(os.path.join(lane["path"], name), text)
@@ -506,7 +506,7 @@ class TaskLoopTests(unittest.TestCase):
     TESTS_FILE = ("import unittest\n\nclass T(unittest.TestCase):\n    def test_two(self):\n"
                   "        self.assertEqual(2, 2)\n")
 
-    def test_an_open_tamper_flag_blocks_landing_until_acknowledged(self):
+    def test_an_open_tamper_flag_blocks_finishing_until_acknowledged(self):
         with Fixture(plan=self.PLAN1, extra={"tests/test_two.py": self.TESTS_FILE}) as f:
             run, lane = self.tampered(f)
             res = tr.tamper_check(f.repo, run, 1)
@@ -515,19 +515,18 @@ class TaskLoopTests(unittest.TestCase):
             t = events(f.repo, run, "tamper")
             self.assertEqual((len(t), t[0]["task"]), (1, 1))
             self.assertIn("tests/test_two.py", t[0]["paths"])
-            tr.finish_task(f.repo, run, 1)
             with self.assertRaises(tr.RunError) as cm:
-                tr.land(f.repo, run)
+                tr.finish_task(f.repo, run, 1)
             self.assertIn("tamper-ack", str(cm.exception))
             self.assertIn("temper_run.py tamper %s 1" % run, str(cm.exception))
-            self.assertEqual(tr.status(f.repo, run)["tasks"]["1"]["status"], "finished")
+            self.assertEqual(tr.status(f.repo, run)["tasks"]["1"]["status"], "running")
             with self.assertRaises(tr.RunError):
                 tr.tamper_ack(f.repo, run, 1, "  ")
             tr.tamper_ack(f.repo, run, 1, "the test moved to tests/test_alpha.py")
             self.assertEqual(events(f.repo, run, "ruling")[-1]["ruling"],
                              "tamper ack: the test moved to tests/test_alpha.py")
-            tr.land(f.repo, run)
-            self.assertEqual(tr.status(f.repo, run)["tasks"]["1"]["status"], "landed")
+            tr.finish_task(f.repo, run, 1)
+            self.assertEqual(tr.status(f.repo, run)["tasks"]["1"]["status"], "finished")
 
     def test_a_clean_rescan_after_the_worker_reverts_clears_the_flag(self):
         with Fixture(plan=self.PLAN1, extra={"tests/test_two.py": self.TESTS_FILE}) as f:
@@ -539,10 +538,9 @@ class TaskLoopTests(unittest.TestCase):
             self.assertFalse(res["open"])
             self.assertEqual(events(f.repo, run, "tamper")[-1]["kind"], "clean")
             tr.finish_task(f.repo, run, 1)
-            tr.land(f.repo, run)
-            self.assertEqual(tr.status(f.repo, run)["tasks"]["1"]["status"], "landed")
+            self.assertEqual(tr.status(f.repo, run)["tasks"]["1"]["status"], "finished")
 
-    def test_a_clean_task_is_recorded_clean_and_lands(self):
+    def test_a_clean_task_is_recorded_clean(self):
         with Fixture(plan=self.PLAN1) as f:
             run, lane = self.start(f, {"src/alpha/two.py": "def two():\n    return 2\n"})
             res = tr.tamper_check(f.repo, run, 1)
@@ -551,17 +549,16 @@ class TaskLoopTests(unittest.TestCase):
             with self.assertRaises(tr.RunError):
                 tr.tamper_ack(f.repo, run, 1, "nothing to accept")
 
-    def test_a_never_scanned_task_cannot_land(self):
+    def test_a_never_scanned_task_cannot_finish(self):
         with Fixture(plan=self.PLAN1) as f:
             run, lane = self.start(f, {"src/alpha/two.py": "def two():\n    return 2\n"}, gate=True)
-            tr.finish_task(f.repo, run, 1)
             with self.assertRaises(tr.RunError) as cm:
-                tr.land(f.repo, run)
+                tr.finish_task(f.repo, run, 1)
             self.assertIn("never tamper-scanned", str(cm.exception))
             self.assertIn("temper_run.py tamper %s 1" % run, str(cm.exception))
             tr.tamper_check(f.repo, run, 1)
-            tr.land(f.repo, run)
-            self.assertEqual(tr.status(f.repo, run)["tasks"]["1"]["status"], "landed")
+            tr.finish_task(f.repo, run, 1)
+            self.assertEqual(tr.status(f.repo, run)["tasks"]["1"]["status"], "finished")
 
     def test_a_commit_after_a_clean_scan_needs_a_new_scan(self):
         with Fixture(plan=self.PLAN1, extra={"tests/test_two.py": self.TESTS_FILE}) as f:
@@ -569,13 +566,13 @@ class TaskLoopTests(unittest.TestCase):
             self.assertFalse(tr.tamper_check(f.repo, run, 1)["open"])
             os.remove(os.path.join(lane["path"], "tests/test_two.py"))  # a fix round deletes a test
             tr.commit_task(f.repo, run, 1, "fix", "fix round", ["tests/test_two.py"], round_=1)
-            tr.finish_task(f.repo, run, 1)
             with self.assertRaises(tr.RunError) as cm:
-                tr.land(f.repo, run)
+                tr.finish_task(f.repo, run, 1)
             self.assertIn("commits after its last tamper scan", str(cm.exception))
+            self.assertIn("temper_run.py tamper %s 1" % run, str(cm.exception))
             self.assertTrue(tr.tamper_check(f.repo, run, 1)["open"])
             with self.assertRaises(tr.RunError) as cm:
-                tr.land(f.repo, run)
+                tr.finish_task(f.repo, run, 1)
             self.assertIn("open tamper flags", str(cm.exception))
 
     def test_an_ack_covers_only_the_head_it_was_given_at(self):
@@ -585,9 +582,8 @@ class TaskLoopTests(unittest.TestCase):
             tr.tamper_ack(f.repo, run, 1, "renamed")
             write(os.path.join(lane["path"], "src/alpha/two.py"), "def two():\n    return 2  # again\n")
             tr.commit_task(f.repo, run, 1, "fix", "more", ["src/alpha/two.py"], round_=1)
-            tr.finish_task(f.repo, run, 1)
             with self.assertRaises(tr.RunError) as cm:
-                tr.land(f.repo, run)
+                tr.finish_task(f.repo, run, 1)
             self.assertIn("commits after its last tamper scan", str(cm.exception))
 
     def test_the_gate_is_on_for_runs_started_with_run_start(self):
@@ -595,14 +591,13 @@ class TaskLoopTests(unittest.TestCase):
             g(f.repo, "switch", "-q", "-c", "run-branch")
             run = temper_record.new_run("loop", cwd=f.repo)
             tr.start_run(f.repo, run, 3, "feature", "claude-code", preflight=RunStartTests().fake_preflight())
-            tr.init_run(f.repo, run, "docs/temper/plans/plan.md", lanes=1)
+            tr.init_run(f.repo, run, "docs/temper/plans/plan.md")
             tr.start_task(f.repo, run, 1)
             lane = tr.status(f.repo, run)["tasks"]["1"]
             write(os.path.join(lane["path"], "src/alpha/two.py"), "x = 2\n")
             tr.commit_task(f.repo, run, 1, "feat", "two", ["src/alpha/two.py"])
-            tr.finish_task(f.repo, run, 1)
             with self.assertRaises(tr.RunError):
-                tr.land(f.repo, run)
+                tr.finish_task(f.repo, run, 1)
 
     def test_allow_needs_a_ruling_and_records_it(self):
         loosened = self.TESTS_FILE.replace("assertEqual(2, 2)", "assertTrue(True)")
@@ -714,7 +709,7 @@ class PinnedPlanBriefTests(unittest.TestCase):
         with Fixture() as f:
             g(f.repo, "switch", "-q", "-c", "run-branch")
             run = temper_record.new_run("pin", cwd=f.repo)
-            tr.init_run(f.repo, run, "docs/temper/plans/plan.md", lanes=1)
+            tr.init_run(f.repo, run, "docs/temper/plans/plan.md")
             plan = os.path.join(f.repo, "docs/temper/plans/plan.md")
             with open(plan, encoding="utf-8") as fh:
                 text = fh.read()
