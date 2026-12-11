@@ -212,6 +212,130 @@ def _threshold_assign(line):
     return any(w.lower() in THRESHOLD_WORDS for w in words)
 
 
+BOUND_CALL_RE = re.compile(
+    r"\b(assertGreater(?:Equal)?|assertLess(?:Equal)?|assert(?:Not)?AlmostEqual|"
+    r"toBeGreaterThan(?:OrEqual)?|toBeLessThan(?:OrEqual)?|toBeCloseTo)\s*\(")
+TOLERANCE_CALL_RE = re.compile(r"\b(approx|isclose|allclose|assert_allclose)\s*\(")
+LOOSER_UP = {"delta", "atol", "rtol", "abs", "rel", "tolerance", "epsilon", "timeout"}  # larger is looser
+LOOSER_DOWN = {"places", "digits", "precision"}  # smaller is looser
+COMPARATOR_RE = re.compile(r"(?<![=<>!\-])(>=|<=|>|<)(?![=<>])")
+
+
+def _masked(text, lang):
+    """(text with strings and comments blanked, bracket depth before each character)."""
+    out, depth, d, i, n = list(text), [0] * len(text), 0, 0, len(text)
+    while i < n:
+        c = text[i]
+        depth[i] = d
+        if c in "'\"`":
+            j = i + 1
+            while j < n and text[j] != c:
+                if text[j] == "\\":
+                    out[j] = "_"
+                    j += 1
+                if j < n:
+                    out[j], depth[j] = ("_" if text[j] != "\n" else "\n"), d
+                j += 1
+            for k in range(i, min(j + 1, n)):
+                depth[k] = d
+            i = j + 1
+            continue
+        if (lang == "python" and c == "#") or (lang in ("js", "go") and text.startswith("//", i)):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            for k in range(i, j):
+                out[k], depth[k] = " ", d
+            i = j
+            continue
+        if c in "([{":
+            d += 1
+        elif c in ")]}":
+            d -= 1
+        i += 1
+    return "".join(out), depth
+
+
+def _call_args(masked, depth, open_at):
+    """The argument texts of the call whose opening bracket is at `open_at`."""
+    inner, args, start = depth[open_at] + 1, [], open_at + 1
+    for k in range(open_at + 1, len(masked)):
+        if depth[k] == inner and masked[k] in ",)]}":
+            args.append(masked[start:k])
+            start = k + 1
+            if masked[k] != ",":
+                break
+    return [a for a in args if a.strip()]
+
+
+def _bound_parts(text, lang):
+    """[(text, 'up'|'down')]: the parts of an assertion holding the bound its comparator
+    governs, with the direction that loosens it ('up': a larger number is looser).
+    Only the assertion's own comparator counts: its kind (assertGreater, toBeLessThan, a
+    tolerance argument) or a comparator at the top level of a bare `assert`, never one
+    nested in a lambda, comprehension or arrow function."""
+    masked, depth = _masked(text.replace("\\\n", "  "), lang)
+    parts = []
+    call = next((m for m in BOUND_CALL_RE.finditer(masked) if depth[m.start()] == 0), None)
+    if call:
+        kind, args = call.group(1), _call_args(masked, depth, call.end() - 1)
+        positional = [a for a in args if not re.match(r"\s*\w+\s*=(?!=)", a)]
+        matcher = kind.startswith("to")
+        bound = positional[0 if matcher else 1:][:1]
+        if "Greater" in kind:
+            parts += [(b, "down") for b in bound]
+        elif "Less" in kind:
+            parts += [(b, "up") for b in bound]
+        elif kind == "toBeCloseTo":
+            parts += [(b, "down") for b in positional[1:2]]
+        elif "AlmostEqual" in kind:
+            parts += [(b, "down") for b in positional[2:3]]
+        tolerances = [args]
+    else:
+        tolerances = []
+        m = re.match(r"\s*assert\b(?!\w)", masked)
+        if m and depth[m.start()] == 0:
+            end = next((k for k in range(m.end(), len(masked)) if masked[k] == "," and depth[k] == 0),
+                       len(masked))
+            cmp_ = next((c for c in COMPARATOR_RE.finditer(masked, m.end(), end) if depth[c.start()] == 0), None)
+            if cmp_ and not re.search(r"\blambda\b", masked[m.end():cmp_.start()]):
+                left, right = masked[m.end():cmp_.start()], masked[cmp_.end():end]
+                greater = cmp_.group(1).startswith(">")
+                if re.fullmatch(r"\s*\(?\s*" + NUM_RE.pattern + r"\s*\)?\s*", left) and \
+                        not re.fullmatch(r"\s*" + NUM_RE.pattern + r"\s*", right):
+                    parts.append((left, "up" if greater else "down"))
+                else:
+                    parts.append((right, "down" if greater else "up"))
+    for m in TOLERANCE_CALL_RE.finditer(masked):
+        tolerances.append(_call_args(masked, depth, m.end() - 1))
+    for args in tolerances:
+        for a in args:
+            kw = re.match(r"\s*(\w+)\s*=(?!=)", a)
+            if kw and kw.group(1).lower() in LOOSER_UP | LOOSER_DOWN:
+                parts.append((a[kw.end():], "up" if kw.group(1).lower() in LOOSER_UP else "down"))
+    return parts
+
+
+def _whole_skeleton(text):
+    return _skeleton(text.replace("\\\n", " "))
+
+
+def _bound_loosened(old, new, lang):
+    """True when two versions of one assertion (any number of lines) differ only in
+    numbers and the bound its own comparator governs got looser."""
+    if _whole_skeleton(old) != _whole_skeleton(new):
+        return False
+    before, after = _bound_parts(old, lang), _bound_parts(new, lang)
+    if len(before) != len(after):
+        return False
+    for (a_text, way), (b_text, _) in zip(before, after):
+        a, b = _numbers(a_text), _numbers(b_text)
+        if len(a) != len(b):
+            continue
+        if any((y < x) if way == "down" else (y > x) for x, y in zip(a, b)):
+            return True
+    return False
+
+
 def def_name(line):
     """The identity of a test definition line: a Python/Go name or a JS title; None if unknown."""
     m = re.search(r"\b(?:def|class|func)\s+(?:\([^)]*\)\s*)?(\w+)", line)
@@ -466,7 +590,8 @@ def assertion_lines(lines, deltas):
 
 def assertion_spans(lines, deltas):
     """{1-based line: (first, last)} of the assertion each line belongs to; a multi-line
-    call spans every line up to its closing bracket. The earliest assertion wins."""
+    call spans every line up to its closing bracket, and a line ending in a backslash
+    runs on to the next. The earliest assertion wins."""
     spans = {}
     for i, line in enumerate(lines, 1):
         if not (ASSERT_RE.search(line) or _threshold_assign(line)):
@@ -475,7 +600,7 @@ def assertion_spans(lines, deltas):
         depth = 0
         for j in range(i, len(lines) + 1):
             depth += deltas[j - 1]
-            if depth <= 0:
+            if depth <= 0 and not (lines[j - 1].rstrip().endswith("\\") and j < len(lines)):
                 for k in range(i, j + 1):
                     spans.setdefault(k, (i, j))
                 break
@@ -897,7 +1022,11 @@ def _scan_test_file(repo, mb, head, f, declared, add, tally):
     support = not named and not (TEST_FILE_NAME_RE.search(path) or TEST_MARK_RE.search(old_text))
     base_defs = head_defs = None
     reported = set()
-    for removed, added, old_start, _ in f["hunks"]:
+    lang = language(path)
+    added_at, judged, new_spans, new_lines = set(), {}, None, None
+    for _, added, _, new_start in f["hunks"]:
+        added_at.update(range(new_start, new_start + len(added)))
+    for removed, added, old_start, new_start in f["hunks"]:
         a_lines = [l for l in added if ASSERT_RE.search(l) or _threshold_assign(l)]
         for idx, old in enumerate(removed):
             if old in added or not old.strip():
@@ -907,21 +1036,31 @@ def _scan_test_file(repo, mb, head, f, declared, add, tally):
             block = old_lay.test_at(lineno) if named else None
             if is_assert:
                 pair = next((n for n in a_lines if _skeleton(n) == _skeleton(old)), None)
-                loose = bool(pair) and _loosened(old, pair)
-                first, last = in_assert.get(lineno, (lineno, lineno))
-                if not loose and first != last:
-                    # a line of a multi-line assertion (the expected value on a continuation
-                    # line, say): judge the bound against the whole assertion's comparator
-                    pair = pair or next((n for n in added if _skeleton(n) == _skeleton(old)), None)
-                    if pair is not None:
-                        whole = old_lines[first - 1:last]
-                        edited = list(whole)
-                        edited[lineno - first] = pair
-                        loose = _loosened("\n".join(whole), "\n".join(edited))
-                if loose:  # precise, wherever it is
+                if pair and _loosened(old, pair):  # precise, wherever it is
                     add("loosened-threshold", path, "%s -> %s" % (old.strip()[:40], pair.strip()[:40]),
                         test=test_name(block), text=old)
                     continue
+                span = in_assert.get(lineno)
+                if span is not None and span not in judged:
+                    # the whole assertion, however its lines break: its new version is the
+                    # assertion of the same shape holding an added line, nearest where it was
+                    if new_spans is None:
+                        new_lines = new_text.replace("\x00", "").split("\n")
+                        new_spans = sorted(set(assertion_spans(new_lines, _line_deltas(new_lines, lang)).values()))
+                    whole = "\n".join(old_lines[span[0] - 1:span[1]])
+                    target = span[0] + new_start - old_start
+                    shape = _whole_skeleton(whole)
+                    cands = [s for s in new_spans if any(s[0] <= k <= s[1] for k in added_at)
+                             and _whole_skeleton("\n".join(new_lines[s[0] - 1:s[1]])) == shape]
+                    news = min(cands, key=lambda s: abs(s[0] - target), default=None)
+                    judged[span] = news is not None and _bound_loosened(
+                        whole, "\n".join(new_lines[news[0] - 1:news[1]]), lang)
+                    if judged[span]:
+                        add("loosened-threshold", path, "loosened bound: " + whole.strip()[:60],
+                            test=test_name(block), text=old)
+                        continue
+                if span is not None and judged.get(span):
+                    continue  # the loosened assertion is one flag
             if support:
                 add("shared-test-code", path, "shared test code changed or removed: " + old.strip()[:60], text=old)
                 continue

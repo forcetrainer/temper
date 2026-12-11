@@ -715,6 +715,42 @@ class DeclaredTestChangesTests(unittest.TestCase):
         self.assertEqual(kinds(self.scan()), ["edited-assertion"])  # tightened: an ordinary rewrite
         self.assertEqual(self.scan(test_changes=declared)["flags"], [])
 
+    def test_a_comparator_nested_in_an_assertion_does_not_govern_its_numbers(self):
+        for rel, text, old, new in (
+                ("web/throw.test.js", "it('t', () => {\n  expect(() => {\n    if (a < b) go(1);\n    setup(2);\n"
+                                      "  }).toThrow();\n});\n", "setup(2)", "setup(7)"),
+                ("web/loop.test.js", "it('t', () => {\n  expect(() => {\n    for (let i = 0; i < 3; i++) go(i);\n"
+                                     "  }).not.toThrow();\n});\n", "i < 3", "i < 5"),
+                ("tests/test_c.py", "import unittest\n\n\nclass C(unittest.TestCase):\n    def test_c(self):\n"
+                                    "        self.assertEqual(\n            [x for x in xs if x > 3],\n"
+                                    "            [4, 5],\n        )\n", "[4, 5]", "[4, 2]")):
+            with self.subTest(rel):
+                name = "test_c" if rel.endswith(".py") else "t"
+                self.base_with(rel, text)
+                self.edit(rel, old, new)
+                self.assertEqual(kinds(self.scan()), ["edited-assertion"])
+                self.assertEqual(self.scan(test_changes=tc(rewrite=[rel + "::" + name]))["flags"], [])
+
+    def test_a_loosened_bound_that_moves_to_another_line_is_a_loosened_threshold(self):
+        rel = "tests/test_mv.py"
+        head = "import unittest\n\n\nclass M(unittest.TestCase):\n    def test_a(self):\n"
+        self.base_with(rel, head + "        self.assertGreaterEqual(\n            score(),\n            0.9,\n        )\n")
+        self.edit(rel, "score(),\n            0.9,\n", "score(), 0.1,\n")
+        self.assertEqual(kinds(self.scan(test_changes=tc(rewrite=[rel + "::test_a"]))), ["loosened-threshold"])
+        self.reset()
+        self.edit(rel, "score(),\n            0.9,\n", "score(), 0.95,\n")  # tightened
+        self.assertEqual(self.scan(test_changes=tc(rewrite=[rel + "::test_a"]))["flags"], [])
+
+    def test_a_backslash_continued_assertion_is_one_assertion(self):
+        rel = "tests/test_bs.py"
+        self.base_with(rel, "def test_a():\n    assert score() >= \\\n        0.9\n")
+        self.edit(rel, "        0.9\n", "        0.1\n")
+        self.assertEqual(kinds(self.scan(test_changes=tc(rewrite=[rel + "::test_a"]))), ["loosened-threshold"])
+        self.reset()
+        self.edit(rel, "        0.9\n", "        0.95\n")
+        self.assertEqual(kinds(self.scan()), ["edited-assertion"])
+        self.assertEqual(self.scan(test_changes=tc(rewrite=[rel + "::test_a"]))["flags"], [])
+
     def test_an_arrow_in_a_multi_line_assertion_is_not_a_comparator(self):
         rel = "web/arrow.test.js"
         self.base_with(rel, "it('doubles', () => {\n  expect(\n    [1, 2].map((x) => x * 2),\n"
