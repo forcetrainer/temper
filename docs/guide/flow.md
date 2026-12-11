@@ -64,7 +64,7 @@ A quick **preflight** check runs right away, while you're still there: can it sa
 Temper does the building on its own branch, named `temper/pr-<run id>`, so your own work is never touched. The run id is the short name temper gives that run.
 
 Then, for each task:
-- **One agent builds it** and writes tests that prove it works.
+- **One agent builds it** and writes tests that prove it works. It may delete or rewrite only the existing tests its task lists; for any other it stops and says so.
 - **A different agent reviews it.** It never reviews its own work ([evidence](evidence/independent-review.md)), and every problem it reports must point to the exact code and explain what goes wrong.
 - **Real problems are fixed.** Style and test-polish suggestions are saved for the PR instead of holding up the work.
 - **Tasks run one at a time,** in the run checkout. Only when two tasks are clearly independent (no dependency between them, no shared files) may a few build side by side, each in its own copy of the code ([evidence](evidence/parallel-execution.md)).
@@ -74,7 +74,7 @@ Then, for each task:
 The whole change is checked once more, as one piece, because problems hide in the seams between tasks. This includes:
 - a security review of anything sensitive ([evidence](evidence/security-pass.md));
 - the full test suite, and your project's CI commands if it has them;
-- a scan for tests that were weakened or skipped ([evidence](evidence/test-gaming.md)).
+- a scan for tests that were weakened or skipped ([evidence](evidence/test-gaming.md)). The scan reads the plan: each task lists the existing tests it expects to delete or rewrite (its **Test changes**). A deleted or rewritten test that the plan doesn't name is flagged, and so is any new skip or loosened threshold, or a changed line in shared test code such as helpers and set-up. A small fix run (gear 1) lists none, so any deleted or rewritten test is flagged. If the agent finds mid-build that another test really must change, it amends the plan, and the pull request names each test added that way. A flag that can't be declared, shared test code the task needs to change, is accepted by temper with a recorded ruling, and the pull request lists it too.
 
 The spec is then updated with anything settled during the build. It's never rewritten to match what got built: if the two disagree, that's a problem reported to you.
 
@@ -105,7 +105,7 @@ This is your second decision point. Temper opens the pull request and never merg
 The PR is ordered so you can tell within seconds whether it needs a close look:
 
 1. **What changed, and how to try it,** in plain terms.
-2. **Needs your attention:** anything blocked, anything only you can do, security fixes outside the plan, changes to sensitive areas, and anything it couldn't check. **If this section is empty, you know at a glance.**
+2. **Needs your attention:** anything blocked, anything only you can do, security fixes outside the plan, changes to sensitive areas, tests deleted or rewritten without being declared, tests added to the plan mid-build, and anything it couldn't check. **If this section is empty, you know at a glance.**
 3. **Decisions made on your behalf,** each with its reason.
 4. **Spec changes since you approved it.**
 5. **Suggestions** (collapsed): style and test polish. Say "fix these" if you want them done.

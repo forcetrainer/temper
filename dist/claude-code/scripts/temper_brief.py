@@ -19,6 +19,10 @@ would be over it, linked specs (last first) are replaced by a pointer to their
 file and sections. Delivered sections, constraints, tests, acceptance and rules
 are never dropped; a brief still over budget says so in its metadata.
 
+Test changes (build BU1.7): a task brief quotes its task's. `adhoc --run RUN` (gear 2 or 3) quotes every
+task's from the run's pinned plan, combined (a final-review fix, a gear 2 follow-up); `adhoc --gear 1`
+quotes none and says so.
+
 With --run RUN, `task` reads the run's pinned plan (sha256 checked), not the working-tree file.
 Config is read from the run's base commit with --run RUN (or --base SHA);
 without either, from the working tree.
@@ -204,13 +208,17 @@ def _constraints(top, docs_root):
 
 
 def assemble(repo, goal, spec_refs, files=(), tests="", acceptance=(), title=None, task_id=None, base=None,
-             request=None):
+             request=None, test_changes=()):
     """Build a brief. Returns {text, words, budget, over_budget, delivered, linked,
     pointers, constraints, notes}. `base`: read temper.toml as of that commit
     (the run's base), so a run's own changes can't alter its brief settings.
 
     `request` (gear 1, flow FL2): the user's request, quoted as data. A gear 1
-    change changes no specified behaviour, so it may deliver no spec section."""
+    change changes no specified behaviour, so it may deliver no spec section
+    and declares no Test changes.
+
+    `test_changes`: the Test changes entries that apply to this brief, as text
+    lines (see `_test_change_lines`), quoted as data (build BU1.7)."""
     cfg, budget, anti = _config(repo, base)
     top = cfg["root"]
     specs_dir = os.path.join(top, cfg["docs_root"], "specs")
@@ -361,6 +369,21 @@ def assemble(repo, goal, spec_refs, files=(), tests="", acceptance=(), title=Non
         out.append("")
         out.append(_data("plan: tests", tests) if tests.strip() else "None listed; cover the goal's behaviour.")
         out.append("")
+        out.append("## Test changes")
+        out.append("")
+        if test_changes:
+            out.append("The existing tests this brief may delete or rewrite, and no others. A rewrite never "
+                       "allows a new skip, disable or focus marker, or a loosened threshold; shared test code "
+                       "(helpers, set-up, expected-data tables) can't be declared.")
+            out.append("")
+            out.append(_data("plan: test changes", "\n".join(test_changes)))
+        elif request is not None:
+            out.append("None: a gear 1 change declares no Test changes, so every existing test deletion or "
+                       "rewrite is a tamper flag. If an existing test needs to change, stop and report it.")
+        else:
+            out.append("None declared: don't edit or delete any existing test. If one needs to change, "
+                       "stop and report it.")
+        out.append("")
         out.append("## Acceptance")
         out.append("")
         if acceptance:
@@ -405,6 +428,17 @@ def assemble(repo, goal, spec_refs, files=(), tests="", acceptance=(), title=Non
     }
 
 
+def _test_change_lines(tasks, with_task):
+    """Test changes entries as lines: `delete: `entry``; with `with_task`, prefixed `task N `
+    (every task's, combined)."""
+    out = []
+    for t in tasks:
+        for line in temper_plan.declared(t):
+            kind, entry = line.split(": ", 1)
+            out.append("%s%s: `%s`" % ("task %d " % t["id"] if with_task else "", kind, entry))
+    return out
+
+
 def brief_for_task(repo, plan_path, task_id, base=None):
     """The brief for task `task_id` of a plan (gear 3)."""
     plan_abs = plan_path if os.path.isabs(plan_path) else os.path.join(repo, plan_path)
@@ -416,7 +450,8 @@ def brief_for_task(repo, plan_path, task_id, base=None):
     if t is None:
         raise BriefError("task %s is not in plan %s; use a task number from the plan" % (task_id, plan_path))
     return assemble(repo, t["goal"], t["spec_refs"], t["files"], t["tests"], t["acceptance"],
-                    title=t["title"], task_id=t["id"], base=base)
+                    title=t["title"], task_id=t["id"], base=base,
+                    test_changes=_test_change_lines([t], False))
 
 
 def _pinned_plan(repo, run_id, plan):
@@ -434,6 +469,17 @@ def _pinned_plan(repo, run_id, plan):
         raise BriefError("%s is not run %s's plan (%s); pass that plan, or re-pin with `temper_run.py amend-plan "
                          "%s --plan %s --ruling <why>`" % (plan, run_id, st["plan"], run_id, plan))
     return temper_run._pin_path(st)
+
+
+def _run_test_changes(repo, run_id):
+    """Every task's Test changes from the run's pinned plan, combined (final-review fixes, a gear 2
+    follow-up's one-task plan)."""
+    try:
+        st = temper_run._load(temper_run._root(repo), run_id)
+        tasks = temper_run._plan(st)
+    except temper_run.RunError as exc:
+        raise BriefError(str(exc))
+    return _test_change_lines(tasks, len(tasks) > 1)
 
 
 def _text_arg(inline, path, flag):
@@ -498,8 +544,9 @@ def main(argv=None):
             if a.gear != 1 and not a.spec:
                 raise BriefError("a gear %d brief needs the spec sections it delivers; pass --spec "
                                  "spec#section (or --gear 1 --request TEXT for a gear 1 change)" % a.gear)
+            tc = _run_test_changes(repo, a.run) if a.run and a.gear != 1 else ()
             res = assemble(repo, a.goal, a.spec, a.file, a.tests, a.acceptance, base=base,
-                           request=a.request if a.gear == 1 else None)
+                           request=a.request if a.gear == 1 else None, test_changes=tc)
     except BriefError as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 2

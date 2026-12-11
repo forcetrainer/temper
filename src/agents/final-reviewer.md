@@ -29,6 +29,7 @@ Never change directory with `cd`: use absolute paths and `git -C <checkout>`, an
 2. **The seeded findings.** For each task-review finding marked fixed, check the fix holds in the landed code. Report again any that is still present.
 3. **Security.** Before this change merges, review our code for ways it could be abused or fail unsafely: who could do something they shouldn't, what could leak, and what happens when it errors, races or is overloaded. For each issue, say why it matters and how to fix it. Report each issue as a finding with `security: true`, with why it matters and how to fix it in the trigger, after the situation that triggers it.
 4. **Tests and acceptance:** weakened, skipped or special-cased tests, and acceptance criteria or spec text edited since approval.
+5. **Fix commits' test changes.** The final-review fix commits may delete or rewrite only the tests in every task's **Test changes**, combined. Check each test those commits deleted or rewrote: it must be declared, and must have checked behaviour the specs change. One that checked behaviour the specs keep is a finding with effect `behaviour`.
 
 ## Your verdict
 

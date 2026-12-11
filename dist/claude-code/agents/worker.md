@@ -35,6 +35,10 @@ The anti-hard-coding paragraph:
 
 Report, don't work around. When something stands in your way (the plan or spec looks wrong or contradicts itself, an acceptance command can't pass as written, a test you'd have to break, a tool or permission you don't have), stop and say so in your report. Don't route around it, weaken a check, or skip a test to finish. Temper decides what happens next.
 
+## Test changes
+
+The brief's **Test changes** section lists the existing tests you may delete (`delete:`) or rewrite (`rewrite:`), and no others. A rewrite never adds a skip, disable or focus marker, or loosens a threshold. A test that isn't listed, or shared test code (helpers, set-up, expected-data tables), that needs to change: stop and report it; the orchestrator either declares the test by a plan amendment, has you leave it, or (for shared test code the task needs changed) tells you to go ahead and accepts the flag itself. New tests are always fine.
+
 ## Working rules
 
 - Run the tests you touch on every cycle, not only at the end.

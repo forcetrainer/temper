@@ -74,7 +74,7 @@ Find the owning specs with `python3 "$SKILL_DIR/../../scripts/temper_lint.py" ow
 1. One task: build, then an independent reviewer. Docs, copy and config changes skip the reviewer, unless they touch a sensitive path or a dependency manifest (the security file, `<docs root>/security.md` on the base branch).
 2. No spec change. If the work turns out to change specified behaviour, escalate to gear 2.
 3. Tell the user what you'll change in one or two lines, and ask them to say go. Preflight runs when they do. If the project has no runnable tests, ask the test-harness question now (see `build.md`, "No test harness").
-4. Then follow `build.md`: the run is one task, whose brief needs no spec section (gear 1 never escalates just to get a brief); a docs, copy or config change that skips the reviewer gets Tier `trivial` in its one-task plan; acceptance is the touched tests plus the full suite; then the final-review checks that apply (security pass when triggered, dependency audit, tamper scan, full suite; no main final reviewer). It ends in a PR.
+4. Then follow `build.md`: the run is one task, whose brief needs no spec section (gear 1 never escalates just to get a brief); a docs, copy or config change that skips the reviewer gets Tier `trivial` in its one-task plan; acceptance is the touched tests plus the full suite; it declares no Test changes (a deleted or rewritten test is a tamper flag; clearing one takes escalating to gear 2, where Test changes are declared, or a `tamper-ack`); then the final-review checks that apply (security pass when triggered, dependency audit, tamper scan, full suite; no main final reviewer). It ends in a PR.
 
 ## 3. Gear 2 (FL3)
 
@@ -82,7 +82,7 @@ Find the owning specs with `python3 "$SKILL_DIR/../../scripts/temper_lint.py" ow
 2. **Code with no owning spec:** first write an **as built** section for only the touched area, from the code and tests, marked descriptive (`<!-- as-built -->`). The user approves the amendment, not the as-built text.
 3. The amendment gets a spec review (section 4, step 8). No gap-finder.
 4. **Gate:** the user approves the amendment (section 6).
-5. One task; its brief is generated from the amendment. No plan file is committed. Same task loop and final review as gear 3 (`build.md`).
+5. One task; its brief is generated from the amendment. No plan file is committed: a one-task plan, kept in the run record, carries its Acceptance and its **Test changes** (the existing tests the task will delete or rewrite; `build.md`, section 3). That task is always reviewed when it has Test changes or a **Subset:**. Same task loop and final review as gear 3 (`build.md`).
 
 ## 4. Gear 3 design (FL4)
 

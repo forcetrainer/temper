@@ -637,5 +637,57 @@ class EnterWorktreeTest(unittest.TestCase):
                       "origin/<default branch>`", self.skill)
 
 
+class TestChangesPromptTest(unittest.TestCase):
+    """Plan-declared Test changes (build BU1.7, review RV2, RV6, RV7) reach every prompt."""
+
+    def setUp(self):
+        self.files = generated()
+
+    def _texts(self, name):
+        return {"src": source_agent(name), "claude-code": claude_prompt(self.files, name),
+                "codex": codex_prompt(self.files, name)}
+
+    def test_worker_and_reviewers_name_test_changes(self):
+        for name in ("worker", "task-reviewer", "plan-reviewer", "final-reviewer"):
+            for where, text in self._texts(name).items():
+                with self.subTest(agent=name, where=where):
+                    self.assertIn("Test changes", text)
+
+    def test_plan_and_task_reviewers_check_subset_coverage(self):
+        for name in ("task-reviewer", "plan-reviewer"):
+            for where, text in self._texts(name).items():
+                with self.subTest(agent=name, where=where):
+                    self.assertIn("**Subset:**", text)
+
+    def test_final_reviewer_checks_fix_commits(self):
+        for where, text in self._texts("final-reviewer").items():
+            with self.subTest(where=where):
+                self.assertIn("fix commits", text)
+                self.assertIn("combined", text)
+
+    def test_skill_names_test_changes_and_no_allow(self):
+        for h in generate.HARNESSES:
+            name = harness_config()[h]["skills"].get("temper", "temper")
+            for f in ("SKILL.md", "build.md"):
+                path = "%s/skills/%s/%s" % (h, name, f)
+                if path not in self.files:
+                    continue
+                text = generated_text(self.files, path)
+                with self.subTest(path=path):
+                    self.assertNotIn("--allow", text)
+                    self.assertNotRegex(text, r"tamper <run> <n> --ruling")
+                    if f == "build.md":
+                        self.assertIn("Test changes", text)
+                        self.assertIn("**Subset:**", text)
+                        self.assertIn("amend-plan", text)
+                    else:
+                        self.assertIn("Test changes", text)
+
+    def test_guide_describes_the_scan(self):
+        text = read(ROOT, "docs", "guide", "flow.md")
+        self.assertIn("Test changes", text)
+        self.assertNotIn("--allow", text)
+
+
 if __name__ == "__main__":
     unittest.main()

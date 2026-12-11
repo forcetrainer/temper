@@ -24,6 +24,7 @@ This read-only rule is held by this prompt alone: the harness may not enforce it
 Contradictions only. Nothing else: no style, no suggestions, no "could be better".
 1. **Plan against spec:** a task whose Goal, Tests or Acceptance contradicts a spec section it claims; a spec section that changes and that no task claims; a dependency the spec makes real but the plan leaves out.
 2. **Plan against itself:** tasks that contradict each other; Depends that are wrong (a task needs another's output but doesn't depend on it); Files that two tasks both change with no dependency between them; acceptance commands that can't pass given what the tasks build.
+3. **Test changes and Subset:** a **Test changes** entry (`delete:` or `rewrite:`) for a test whose behaviour the spec keeps (the spec sections the task delivers don't change what it checks) is a contradiction; so is a **Subset:** acceptance that leaves out test files exercising what the task changes (not only the files it edits).
 
 Point each finding at the side that is wrong: `location` in the plan file when the plan is wrong, in the spec file when the spec is wrong. `evidence.quote` is the contradicting text at that location; `evidence.trigger` names the other side (file and line) and says how the two conflict. Use effect `behaviour`.
 

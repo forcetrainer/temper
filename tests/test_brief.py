@@ -324,6 +324,81 @@ class BriefContentTests(unittest.TestCase):
                 self.assertIn("ALPHA-AL2-MARK", fh.read())
 
 
+TC_PLAN = PLAN.replace("- **Tier:**", "- **Test changes:**\n  - delete: `tests/a.py::test_x`\n  - rewrite: `tests/b.py::test_y`\n- **Tier:**", 1)
+TC_PLAN = TC_PLAN.replace("## Decisions made while planning", """## Task 2: Alpha third
+
+- **Goal:** GOAL2 build the third
+- **Spec:** [alpha#AL3]
+- **Files:** `src/alpha/three.py`
+- **Tests:** third
+- **Test changes:**
+  - delete: `tests/c.py`
+- **Acceptance:**
+  ```
+  python3 -c "print(1)"
+  ```
+- **Tier:** standard (fixture)
+- **Depends:** 1
+
+## Decisions made while planning""")
+
+
+class TestChangesBriefTests(unittest.TestCase):
+    def data_blocks(self, text):
+        return re.findall(r"<temper-data source=\"plan: test changes\">\n(.*?)\n</temper-data>", text, re.S)
+
+    def test_task_brief_quotes_its_own_test_changes_and_the_new_rule(self):
+        with Fixture(plan=TC_PLAN) as f:
+            text = f.brief(1)["text"]
+            blocks = self.data_blocks(text)
+            self.assertEqual(len(blocks), 1)
+            self.assertIn("delete: `tests/a.py::test_x`", blocks[0])
+            self.assertIn("rewrite: `tests/b.py::test_y`", blocks[0])
+            self.assertNotIn("tests/c.py", text)
+            self.assertIn("don't edit or delete existing tests other than those in the task's Test changes", text)
+            self.assertNotIn("unless the task's spec sections change the behaviour they check", text)
+
+    def test_task_without_test_changes_says_none_declared(self):
+        with Fixture() as f:
+            text = f.brief(1)["text"]
+            self.assertEqual(self.data_blocks(text), [])
+            self.assertIn("## Test changes\n\nNone declared", text)
+
+    def run_adhoc(self, repo, *args):
+        proc = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "temper_brief.py"), "adhoc",
+                               "--goal", "Fix the findings", "--repo", repo] + list(args),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout
+
+    def test_adhoc_run_brief_combines_every_tasks_entries(self):
+        with Fixture(plan=TC_PLAN) as f:
+            g(f.repo, "switch", "-q", "-c", "run-branch")
+            run = temper_record.new_run("tc", cwd=f.repo)
+            tr.init_run(f.repo, run, "docs/temper/plans/plan.md")
+            text = self.run_adhoc(f.repo, "--spec", "alpha#AL2", "--run", run)
+            block = self.data_blocks(text)[0]
+            for entry in ("task 1 delete: `tests/a.py::test_x`", "task 1 rewrite: `tests/b.py::test_y`",
+                          "task 2 delete: `tests/c.py`"):
+                self.assertIn(entry, block)
+
+    def test_adhoc_gear_1_declares_none_and_says_so(self):
+        with Fixture(plan=TC_PLAN) as f:
+            g(f.repo, "switch", "-q", "-c", "run-branch")
+            run = temper_record.new_run("tc1", cwd=f.repo)
+            tr.init_run(f.repo, run, "docs/temper/plans/plan.md")
+            text = self.run_adhoc(f.repo, "--gear", "1", "--request", "fix a typo", "--run", run)
+            self.assertEqual(self.data_blocks(text), [])
+            self.assertNotIn("tests/a.py", text)
+            self.assertIn("gear 1 change declares no Test changes", text)
+
+    def test_adhoc_without_a_run_declares_none(self):
+        with Fixture(plan=TC_PLAN) as f:
+            text = self.run_adhoc(f.repo, "--spec", "alpha#AL2")
+            self.assertEqual(self.data_blocks(text), [])
+            self.assertIn("None declared", text)
+
+
 class NoTestHarnessTests(unittest.TestCase):
     def test_no_runnable_tests_asks_the_bu0_question_and_records_the_answer(self):
         with Fixture() as f:
