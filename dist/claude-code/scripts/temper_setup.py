@@ -339,7 +339,7 @@ def make_plan(repo, harness, dist=None, catalog=None):
             gi_lines = [l.strip() for l in fh.read().splitlines()]
     ignore = not any(l in (".temper", ".temper/") for l in gi_lines)
     # Claude Code makes run checkouts with EnterWorktree under .claude/worktrees/ (FL1.5, HA4.1)
-    claude_ignore = harness == "claude-code" and not any(l in CLAUDE_WORKTREES_RULES for l in gi_lines)
+    claude_ignore = harness == "claude-code" and not _claude_worktrees_ignored(repo, gi_lines)
     codex, cnotes = codex_install_items(repo, dist, harness, catalog,
                                         os.path.join(repo, "temper.toml")
                                         if os.path.exists(os.path.join(repo, "temper.toml")) else None)
@@ -381,6 +381,18 @@ def make_plan(repo, harness, dist=None, catalog=None):
 
 
 CLAUDE_WORKTREES_RULES = (".claude/worktrees/", ".claude/worktrees", "/.claude/worktrees/", "/.claude/worktrees")
+
+
+def _claude_worktrees_ignored(repo, gi_lines):
+    """Is a run checkout under .claude/worktrees/ already ignored? Asked of git, as
+    preflight's probe does, so a broader rule (`.claude/`, `**/worktrees/`) counts.
+    The user's personal excludes file is left out: the rule must hold in every
+    clone. Outside a git repository, an exact rule line decides."""
+    rc, _, _ = _git(repo, ["-c", "core.excludesFile=" + os.devnull, "check-ignore", "-q",
+                           ".claude/worktrees/run/README.md"])
+    if rc in (0, 1):
+        return rc == 0
+    return any(l in CLAUDE_WORKTREES_RULES for l in gi_lines)
 
 
 def _ignore_change(plan):

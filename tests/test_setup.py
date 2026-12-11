@@ -562,6 +562,14 @@ class ClaudeWorktreesTests(unittest.TestCase):
             self.assertFalse(plan["append_claude_ignore"])
             self.assertEqual(read(repo, ".gitignore"), ".temper/\n.claude/worktrees/\n")
 
+    def test_a_broader_rule_that_already_ignores_run_checkouts_counts(self):
+        for rule in (".claude/", ".claude", "**/worktrees/"):
+            with self.subTest(rule=rule), temp_git_repo() as repo:
+                write(repo, ".gitignore", ".temper/\n%s\n" % rule)
+                plan = ts.make_plan(repo, "claude-code")
+                self.assertFalse(plan["append_claude_ignore"])
+                self.assertFalse(ts._ignore_change(plan))
+
     def test_adds_only_the_missing_rule(self):
         with temp_git_repo() as repo:
             write(repo, ".gitignore", ".temper/\n")

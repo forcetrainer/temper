@@ -22,12 +22,12 @@ Describe what you want in your own words, or point at a GitHub issue ("work on #
 
 Every run works in its own copy of your code, the **run checkout**, on its own branch. On Claude Code, temper makes it with Claude Code's own worktree tool and moves your session into it. It then checks straight away that it can still save its run records from there. If it can't, the run stops before any design work, tells you which setting is in the way, and leaves nothing behind. Your session stays in the run checkout until the run ends or you stop it, then goes back to where it was. The copy and its branch are kept, so follow-up work on the pull request picks up where it left off.
 
-**Tidying up.** Temper never merges, so it doesn't know when you have. At the start of your next run, it asks GitHub about each earlier run's pull request. When one has been merged, temper removes that run's copy and the branch it made, and tells you in one line per run what it removed. It leaves anything with unsaved changes, anything with commits made after the merge, and branches it didn't make. If GitHub can't be reached, it skips the tidy-up and carries on.
+**Tidying up.** On Claude Code: temper never merges, so it doesn't know when you have. At the start of your next run, it asks GitHub about each earlier run's pull request. When one has been merged, temper removes that run's copy and the branch it made, and tells you in one line per run what it removed. It leaves a copy with unsaved changes, and branches it didn't make. A branch with commits made after the merge is kept, though its copy is still removed if it has no unsaved changes. If GitHub can't be reached, it skips the tidy-up and carries on.
 
 Other ways in:
 - **"This is broken"**: a bug. Temper first shows the bug happening in a test that fails, then fixes it.
 - **"Address the comments on my PR"** or **"CI failed"**: follow-up work on an open pull request.
-- **"Try whether X works"**: an experiment (spike). No spec and no checks, on a branch that is never merged. You get a short write-up of what was learned. When it ends, temper removes its copy of the code but keeps the branch, and the write-up tells you how to delete it.
+- **"Try whether X works"**: an experiment (spike). No spec and no checks, on a branch that is never merged. You get a short write-up of what was learned. On Claude Code, when it ends, temper removes its copy of the code but keeps the branch. The write-up tells you how to delete the branch.
 
 ## 2. Temper sizes the work
 

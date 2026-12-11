@@ -2138,10 +2138,11 @@ def _live_runs_by_branch(root):
 
 
 def _pr_for_branch(root, branch, gh, timeout):
-    """(pr dict or None, error or None). The newest open PR wins; else the
-    newest merged one; else the newest closed one."""
+    """(pr dict or None, error or None). Only PRs from this repository count, never
+    a fork's. The newest open PR wins; else the newest merged one; else the
+    newest closed one."""
     argv = ["gh", "pr", "list", "--head", branch, "--state", "all",
-            "--json", "number,state,headRefOid,url", "--limit", "20"]
+            "--json", "number,state,headRefOid,url,isCrossRepository", "--limit", "20"]
     rc, out, err = gh(argv, root, timeout)
     if rc != 0:
         return None, "`%s` failed: %s" % (_q(argv), _last_line(err) or "exit %d" % rc)
@@ -2151,9 +2152,12 @@ def _pr_for_branch(root, branch, gh, timeout):
             raise ValueError("not a list")
     except ValueError as exc:
         return None, "`%s` printed unreadable JSON (%s)" % (_q(argv), exc)
+    # `--head` matches any PR with that head branch name, forks included: an outsider's
+    # fork PR named like this branch is never this checkout's
+    prs = [pr for pr in prs if isinstance(pr, dict) and pr.get("isCrossRepository") is not True]
     for want in ("OPEN", "MERGED", "CLOSED"):
         for pr in prs:
-            if isinstance(pr, dict) and str(pr.get("state", "")).upper() == want:
+            if str(pr.get("state", "")).upper() == want:
                 return pr, None
     return None, None
 
@@ -2235,14 +2239,14 @@ def _cleanup_one(root, item, live, unknown, here, apply, remote, git):
         looked at again."""
         entry = {"cmd": _q(argv), "ran": False, "ok": None, "error": None}
         item["commands"].append(entry)
-        if not apply:
-            item["removed"].append(what)
-            return True
         if first_failure:
             entry["error"] = ("not run: `%s` failed first; run this after it succeeds: %s"
                               % (first_failure[0], entry["cmd"]))
             item["kept"].append(what)
             return False
+        if not apply:
+            item["removed"].append(what)
+            return True
         entry["ran"] = True
         rc, _, err = git(argv, root, NET_TIMEOUT if "push" in argv else LOCAL_GIT_TIMEOUT)
         entry["ok"] = rc == 0
@@ -2259,18 +2263,18 @@ def _cleanup_one(root, item, live, unknown, here, apply, remote, git):
     if any(_inside(path, h) for h in here):
         item["kept"].append(path)
         item["fix"] = ("%s is the current folder; leave it (ExitWorktree with keep, or `/cd %s`), then remove "
-                       "it with `git -C %s worktree remove %s`" % (path, root, root, path))
+                       "it with `%s`" % (path, shlex.quote(root), _q(["git", "-C", root, "worktree", "remove", path])))
     else:
         rc, out, err = git(["git", "-C", path, "status", "--porcelain", "--untracked-files=all"], root,
                            LOCAL_GIT_TIMEOUT)
         if rc != 0:
             item["kept"].append(path)
-            item["fix"] = "`git -C %s status` failed (%s); check that folder, then remove it yourself" % (
-                path, _last_line(err) or "exit %d" % rc)
+            item["fix"] = "`%s` failed (%s); check that folder, then remove it yourself" % (
+                _q(["git", "-C", path, "status"]), _last_line(err) or "exit %d" % rc)
         elif out.strip():
             item["kept"].append(path)
             item["fix"] = ("%s has uncommitted changes; commit or discard them, or keep it. To remove it: "
-                           "`git -C %s worktree remove %s`" % (path, root, path))
+                           "`%s`" % (path, _q(["git", "-C", root, "worktree", "remove", path])))
         else:
             attempted = True
             step(["git", "-C", root, "worktree", "remove", path], path)
@@ -2293,7 +2297,8 @@ def _cleanup_one(root, item, live, unknown, here, apply, remote, git):
     if tip and tip != head:
         item["kept"].append(branch)
         item["branch_note"] = ("%s has commits after PR #%s's merged head %s; kept. Delete it yourself if they "
-                               "aren't needed: `git -C %s branch -D %s`" % (branch, item["pr"], head[:12], root, branch))
+                               "aren't needed: `%s`" % (branch, item["pr"], head[:12],
+                                                         _q(["git", "-C", root, "branch", "-D", branch])))
         return
     if tip:
         if not attempted:  # the checkout is kept (uncommitted changes, current folder): so is its branch
@@ -2304,11 +2309,17 @@ def _cleanup_one(root, item, live, unknown, here, apply, remote, git):
         step(["git", "-C", root, "branch", "-D", branch], branch)
     # 3. the remote branch, only when its tip there is that commit too
     argv = ["git", "-C", root, "ls-remote", "--heads", remote, "refs/heads/%s" % branch]
+    push = ["git", "-C", root, "push", "--force-with-lease=refs/heads/%s:%s" % (branch, head), remote,
+            "--delete", branch]
     rc, out, err = git(argv, root, NET_TIMEOUT)
     if rc != 0:
-        item["kept"].append("%s/%s" % (remote, branch))
         item["commands"].append({"cmd": _q(argv), "ran": True, "ok": False,
                                  "error": "%s (run it yourself: %s)" % (_last_line(err) or "exit %d" % rc, _q(argv))})
+        if not first_failure:
+            first_failure.append(_q(argv))
+        # still listed, so the retry deletes it: the checkout may be gone, and cleanup would
+        # never look at this run again. The lease refuses it unless the remote tip is the PR's head.
+        step(push, "%s/%s" % (remote, branch))
         return
     rtip = out.split()[0] if out.split() else ""
     if not rtip:
@@ -2318,8 +2329,7 @@ def _cleanup_one(root, item, live, unknown, here, apply, remote, git):
         item["remote_note"] = ("%s/%s has commits after PR #%s's merged head; kept" % (remote, branch, item["pr"]))
         return
     # the lease makes the push refuse if the remote tip moved since ls-remote
-    step(["git", "-C", root, "push", "--force-with-lease=refs/heads/%s:%s" % (branch, head), remote,
-          "--delete", branch], "%s/%s" % (remote, branch))
+    step(push, "%s/%s" % (remote, branch))
 
 
 def _cleanup_line(item, apply):

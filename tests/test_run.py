@@ -1391,11 +1391,26 @@ class RunStartPreflightTests(unittest.TestCase):
 
 class CleanupEnv:
     """A main checkout with a bare origin and run checkouts under .claude/worktrees/
-    (and .temper/worktrees/); gh is a fake answering from `self.prs`."""
+    (and .temper/worktrees/); gh is a fake answering from `self.prs`. With
+    `subdir`, the main checkout is a repo of its own in that folder of the
+    throwaway one (a root whose path has a space, say)."""
+
+    def __init__(self, subdir=None):
+        self.subdir = subdir
 
     def __enter__(self):
         self.cm = temp_git_repo()
         self.root = os.path.realpath(self.cm.__enter__())
+        if self.subdir:
+            self.root = os.path.join(self.root, self.subdir)
+            os.makedirs(self.root)
+            g(self.root, "init", "-q")
+            for k, v in (("user.name", "Temper Test"), ("user.email", "temper-test@example.invalid"),
+                         ("commit.gpgsign", "false")):
+                g(self.root, "config", "--local", k, v)
+            write(os.path.join(self.root, "README.md"), "# throwaway\n")
+            g(self.root, "add", "README.md")
+            g(self.root, "commit", "-q", "-m", "initial commit")
         self.bare = tempfile.mkdtemp(prefix="temper-bare-")
         subprocess.run(["git", "init", "-q", "--bare", self.bare], check=True)
         write(os.path.join(self.root, ".gitignore"), ".temper/\n.claude/worktrees/\n")
@@ -1431,7 +1446,8 @@ class CleanupEnv:
         return run, os.path.realpath(path), branch, g(path, "rev-parse", "HEAD").strip()
 
     def merged(self, branch, head, number=7):
-        self.prs[branch] = [{"number": number, "state": "MERGED", "headRefOid": head, "url": "u"}]
+        self.prs[branch] = [{"number": number, "state": "MERGED", "headRefOid": head, "url": "u",
+                             "isCrossRepository": False}]
 
     def remote_heads(self):
         return g(self.bare, "for-each-ref", "--format=%(refname:short)").split()
@@ -1741,6 +1757,88 @@ class CleanupTests(unittest.TestCase):
                              [(True, False), (False, True)])
             self.assertIn("not run", res["failed"][1]["error"])
             self.assertIn(branch, e.remote_heads())
+
+    def test_a_failed_ls_remote_still_lists_the_remote_delete_after_it(self):
+        with CleanupEnv() as e:
+            run, path, branch, head = e.checkout()
+            e.merged(branch, head)
+
+            def git(argv, cwd, timeout):
+                if "ls-remote" in argv:
+                    return 128, "", "fatal: proxy refused the connection"
+                return tr._run_tool(argv, cwd, timeout)
+
+            res = tr.cleanup(e.root, apply=True, gh=e.gh, git=git)
+            self.assertFalse(os.path.exists(path))
+            self.assertNotIn(branch, e.local_branches())
+            self.assertIn(branch, e.remote_heads())
+            failed = res["failed"]
+            self.assertEqual(len(failed), 2)
+            self.assertIn("ls-remote", failed[0]["cmd"])
+            self.assertIn("proxy refused", failed[0]["error"])
+            self.assertIn("--force-with-lease=refs/heads/%s:%s" % (branch, head), failed[1]["cmd"])
+            self.assertIn("--delete %s" % branch, failed[1]["cmd"])
+            self.assertIn("not run", failed[1]["error"])
+            self.assertFalse(entry(res, run)["commands"][-1]["ran"])
+            self.assertIn("origin/%s" % branch, entry(res, run)["kept"])
+            # the approved retry runs every listed command in order: the remote branch goes too
+            for f in failed:
+                subprocess.run(shlex.split(f["cmd"]), check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertNotIn(branch, e.remote_heads())
+
+    def test_fork_prs_with_the_same_branch_name_are_ignored(self):
+        with CleanupEnv() as e:
+            r1, p1, b1, h1 = e.checkout("blocked")
+            r2, p2, b2, h2 = e.checkout("closed")
+            fork = {"headRefOid": "f" * 40, "url": "u", "isCrossRepository": True}
+            # an outsider's open fork PR must not hold back cleanup of the merged one
+            e.prs[b1] = [dict(fork, number=9, state="OPEN"),
+                         {"number": 7, "state": "MERGED", "headRefOid": h1, "url": "u", "isCrossRepository": False}]
+            # a merged fork PR must not make the user's closed, unmerged one look merged
+            e.prs[b2] = [dict(fork, number=10, state="MERGED"),
+                         {"number": 8, "state": "CLOSED", "headRefOid": h2, "url": "u", "isCrossRepository": False}]
+            res = e.run()
+            self.assertEqual((entry(res, r1)["pr"], entry(res, r1)["state"]), (7, "merged"))
+            self.assertFalse(os.path.exists(p1))
+            self.assertEqual((entry(res, r2)["pr"], entry(res, r2)["action"]), (8, "leave"))
+            self.assertTrue(os.path.isdir(p2))
+            argv = e.gh_calls[0][0]
+            self.assertIn("isCrossRepository", argv[argv.index("--json") + 1].split(","))
+
+    def test_fix_commands_are_quoted_for_a_root_with_spaces(self):
+        def named(text):
+            return shlex.split(text.rsplit("`", 2)[1])
+
+        with CleanupEnv(subdir="my repo; x") as e:
+            r1, p1, b1, h1 = e.checkout("here")
+            r2, p2, b2, h2 = e.checkout("dirty")
+            r3, p3, b3, h3 = e.checkout("later")
+            for b, h in ((b1, h1), (b2, h2), (b3, h3)):
+                e.merged(b, h)
+            write(os.path.join(p2, "scratch.txt"), "unsaved\n")
+            write(os.path.join(p3, "later.txt"), "later\n")
+            g(p3, "add", ".")
+            g(p3, "commit", "-q", "-m", "later")
+            res = e.run(apply=False, here=[p1])
+            for run, path in ((r1, p1), (r2, p2)):
+                self.assertEqual(named(entry(res, run)["fix"]), ["git", "-C", e.root, "worktree", "remove", path])
+            self.assertEqual(named(entry(res, r3)["branch_note"]), ["git", "-C", e.root, "branch", "-D", b3])
+
+    def test_dry_run_never_lists_a_kept_checkouts_branch_for_deletion(self):
+        with CleanupEnv() as e:
+            r1, p1, b1, h1 = e.checkout("dirty")
+            r2, p2, b2, h2 = e.checkout("here")
+            e.merged(b1, h1)
+            e.merged(b2, h2, number=8)
+            write(os.path.join(p1, "scratch.txt"), "unsaved\n")
+            res = e.run(apply=False, here=[p2])
+            for run, path, branch in ((r1, p1, b1), (r2, p2, b2)):
+                c = entry(res, run)
+                self.assertNotIn(branch, c["removed"])
+                self.assertNotIn("origin/%s" % branch, c["removed"])
+                self.assertIn(branch, c["kept"])
+                self.assertFalse([cmd for cmd in res["commands"] if branch in cmd])
+                self.assertTrue(os.path.isdir(path))
 
     def test_a_symlink_named_for_a_run_is_never_a_candidate(self):
         with CleanupEnv() as e:
