@@ -441,6 +441,45 @@
         },
         "kind": {
           "$ref": "#/$defs/short"
+        },
+        "flags": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "$ref": "#/$defs/short"
+              },
+              "path": {
+                "$ref": "#/$defs/path"
+              },
+              "test": {
+                "$ref": "#/$defs/short"
+              },
+              "id": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{16}$"
+              }
+            },
+            "required": [
+              "kind",
+              "path",
+              "id"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "deleted": {
+          "$ref": "#/$defs/count"
+        },
+        "rewritten": {
+          "$ref": "#/$defs/count"
+        },
+        "declared": {
+          "$ref": "#/$defs/count"
+        },
+        "undeclared": {
+          "$ref": "#/$defs/count"
         }
       },
       "required": [

@@ -16,7 +16,8 @@ CLI (run from inside the run checkout; every command prints JSON):
                 (the accept gate, on by default: a task commit needs a passing
                 `accept` on exactly that tree, BU3.3; the review gate, on by
                 default: finish needs the last `reviewed` to cover HEAD with 0
-                open, trivial-tier tasks excepted, BU6.1)
+                open, except trivial-tier tasks with no Test changes and no
+                Subset, BU6.1)
   temper_run.py next <run>                    the next task to start, or a stop
   temper_run.py start <run> <task>            start the task in the run checkout (no worktree)
   temper_run.py commit <run> <task|final|docs> --type T (--subject S | --subject-file F) --path P ...
@@ -472,8 +473,9 @@ def init_run(cwd, run_id, plan, gear=3, timeout=DEFAULT_TIMEOUT, now=None, tampe
     None (default) turns it on when the run was started with `run-start` (BU2,
     which precedes planning); pass True or False to choose explicitly.
 
-    review_gate (BU6.1): finish needs, for a task that is not trivial tier, a
-    `reviewed` with 0 open that covered the task's HEAD. None (default) turns it
+    review_gate (BU6.1): finish needs, for a task that needs review (not trivial
+    tier, or trivial with Test changes or a **Subset:**), a `reviewed` with 0 open
+    that covered the task's HEAD. None (default) turns it
     on when the run was started with `run-start`; the CLI turns it on unless
     --no-review-gate is given.
 
@@ -1138,12 +1140,20 @@ def reviewer_unavailable(cwd, run_id, task, now=None):
         return {"stop": {"condition": cond, "task": int(task), "recommended": rec}}
 
 
+def _needs_review(task):
+    """A task skips review only when it is trivial tier with no Test changes and no
+    **Subset:** (BU1.7, BU3.4, BU6.1)."""
+    return (task.get("tier") != "trivial" or temper_plan.has_test_changes(task)
+            or bool((task.get("subset") or "").strip()))
+
+
 def finish_task(cwd, run_id, task, now=None):
     """A task's last step (BU6): the run checkout is clean, the task has commits, and
     its latest commit has a clean tamper scan or acknowledged flags (RV8). With the
     tamper gate on, a scan is required; an open or stale scan always refuses. With
-    the review gate on, a task that is not trivial tier needs its last `reviewed`
-    to cover HEAD with 0 open (BU6.1).
+    the review gate on, a task that needs review (any but a trivial-tier task with
+    no Test changes and no **Subset:**) needs its last `reviewed` to cover HEAD with
+    0 open (BU6.1).
     Records `finish`; a finished task stays finished."""
     now = _now(now)
     with _locked(cwd, run_id) as st:
@@ -1170,7 +1180,7 @@ def finish_task(cwd, run_id, task, now=None):
                            "or accept it with `temper_run.py tamper-ack %s %d --ruling <why>`"
                            % (n, ", ".join("%s %s" % (f["kind"], f["path"]) for f in tam.get("flags", [])[:3]),
                               scan, run_id, n))
-        if st.get("review_gate") and _plan_task(st, n).get("tier") != "trivial":
+        if st.get("review_gate") and _needs_review(_plan_task(st, n)):
             rev = lane.get("review")
             again = ("review the task (a fresh reviewer, or the same one resumed on the new commits), dispose "
                      "the verdict, then run `temper_run.py reviewed %s %d --round <r> --open <open>`" % (run_id, n))
@@ -1656,14 +1666,40 @@ def _review_target(st, task):
     return n, _where(st, lane), lane["start"], st["base"]
 
 
+def _acked_ids(st, tag):
+    """Flag identities accepted by `tamper-ack` (RV8.3): the task's own for a task
+    scan; every task's and the final scan's for 'final'. Acknowledgements recorded
+    before flags had identities hold none, so they carry nothing forward."""
+    if tag == "final":
+        holders = list(st["tasks"].values()) + [st.get("tamper_final") or {}]
+    else:
+        holders = [_task(st, tag)]
+    return {i for h in holders for i in h.get("tamper_acked") or [] if isinstance(i, str)}
+
+
+def _flag_record(f):
+    """A flag as the state and the `tamper` event hold it: kind, path, test, id (RC4)."""
+    out = {"kind": _clip(f["kind"]), "path": str(f["path"])[:300]}
+    if f.get("test"):
+        out["test"] = _clip(f["test"])
+    if f.get("id"):
+        out["id"] = f["id"]
+    return out
+
+
 def tamper_check(cwd, run_id, task, approval=None, now=None):
     """Tamper-scan a task's committed diff (or the whole change, for 'final').
 
-    Tamper flags don't go through disposition. An open flag on a task blocks
-    finishing it until a re-scan of the task's diff is clean (the worker
-    reverted or fixed it) or the orchestrator accepts it with `tamper-ack` (a
-    ruling). Every scan of a task, and any flagged final scan, is recorded as a
-    `tamper` event (kind `clean` when nothing is flagged)."""
+    The scan reads the Test changes that apply from the pinned plan: the task's
+    for a task scan, every task's combined for 'final' (RV8). Flags whose
+    identity a `tamper-ack` accepted are dropped (the task's own acks for a task
+    scan, every ack for 'final'). Tamper flags don't go through disposition. An
+    open flag on a task blocks finishing it until a re-scan of the task's diff is
+    clean (the worker reverted or fixed it) or the orchestrator accepts it with
+    `tamper-ack` (a ruling). A clean task scan is always recorded as a `tamper`
+    event (kind `clean`); a flagged scan is recorded unless its open flags are
+    the same as the last recorded scan's; a clean final scan is recorded only
+    after a flagged one."""
     import temper_tamper
     with _locked(cwd, run_id) as st:
         tag, where, start, _base = _review_target(st, task)
@@ -1675,28 +1711,44 @@ def tamper_check(cwd, run_id, task, approval=None, now=None):
             orig = _config_base(st)
             if approval is None or not _is_ancestor(where, approval, orig):
                 approval = orig
+        try:
+            test_changes = temper_tamper.plan_test_changes(_plan(st), None if tag == "final" else tag)
+        except temper_tamper.TamperError as exc:
+            raise RunError(str(exc))
     try:
         amend = temper_tamper.load_amendments(run_id, root)
-        res = temper_tamper.scan(where, start, head, approval=approval, amendments=amend)
+        res = temper_tamper.scan(where, start, head, approval=approval, amendments=amend,
+                                 test_changes=test_changes, with_counts=True)
     except temper_tamper.TamperError as exc:
         raise RunError(str(exc))
-    flags = res["flags"]
+    counts = res.get("counts") or {}
     with _locked(cwd, run_id) as st:
+        acked = _acked_ids(st, tag)
+        flags = [f for f in res["flags"] if f.get("id") not in acked]
         holder = st.setdefault("tamper_final", {}) if tag == "final" else _task(st, tag)
         prior = holder.get("tamper") or {}
-        holder["tamper"] = {"open": bool(flags), "head": head, "acked": False,
-                            "flags": [{"kind": f["kind"], "path": f["path"]} for f in flags]}
-        if flags or (tag != "final") or prior.get("open"):
+        records = [_flag_record(f) for f in flags]
+        ids = sorted(f["id"] for f in records)
+        holder["tamper"] = {"open": bool(flags), "head": head, "acked": False, "flags": records,
+                            "counts": counts}
+        # the open flags of the last recorded scan; absent (an older state) always records
+        same = flags and holder.get("tamper_logged") == ids
+        if (flags and not same) or (not flags and (tag != "final" or prior.get("open"))):
             event = {"ev": "tamper", "kind": _clip(",".join(sorted({f["kind"] for f in flags})) or "clean"),
-                     "paths": sorted({f["path"][:300] for f in flags})}
+                     "paths": sorted({f["path"][:300] for f in flags}), "flags": records}
+            event.update(counts)
             if tag != "final":
                 event["task"] = tag
             _ev(st, event, now)
-    return {"task": tag, "open": bool(flags), "flags": flags, "spec_changes": res["spec_changes"]}
+            holder["tamper_logged"] = ids
+    return {"task": tag, "open": bool(flags), "flags": flags, "spec_changes": res["spec_changes"],
+            "counts": counts, "acknowledged": len(res["flags"]) - len(flags)}
 
 
 def tamper_ack(cwd, run_id, task, ruling, now=None):
-    """Accept a task's open tamper flags (e.g. a legitimate test rename), recorded as a ruling."""
+    """Accept a task's open tamper flags (e.g. a legitimate test rename), recorded as a
+    ruling. The accepted flags' identities are kept: later scans of the task, and the
+    final scan, don't raise them again (RV8.3)."""
     if not (ruling or "").strip():
         raise RunError("tamper-ack needs --ruling <why the flagged edit is legitimate>")
     with _locked(cwd, run_id) as st:
@@ -1710,13 +1762,15 @@ def tamper_ack(cwd, run_id, task, ruling, now=None):
             raise RunError("task %s has no open tamper flags; run `temper_run.py tamper %s %s` first"
                            % (tag, run_id, tag))
         tam.update(open=False, acked=True)
+        ids = [f["id"] for f in tam.get("flags", []) if isinstance(f.get("id"), str)]
+        holder["tamper_acked"] = sorted(set(holder.get("tamper_acked") or []) | set(ids))
         event = {"ev": "ruling", "ruling": _clip("tamper ack: %s" % ruling),
                  "summary": _clip("accepted tamper flags: %s"
                                   % ", ".join(sorted({f["kind"] for f in tam.get("flags", [])})))}
         if tag != "final":
             event["task"] = tag
         _ev(st, event, now)
-        return {"task": tag, "acked": True}
+        return {"task": tag, "acked": True, "ids": len(ids)}
 
 
 def plan_area(st):

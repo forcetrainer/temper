@@ -272,6 +272,33 @@ class CompactTest(unittest.TestCase):
             self.assertEqual(head["tasks"], 8)
 
 
+class TamperCountsCompactTest(unittest.TestCase):
+    """RV8.4, RC5: the latest tamper scan's counts stay on the task line."""
+
+    def ev(self, t, task, kind, counts=None):
+        e = {"v": 1, "t": t, "ev": "tamper", "task": task, "kind": kind, "paths": []}
+        e.update(counts or {})
+        return e
+
+    def test_compact_keeps_the_latest_counts_on_the_task_line(self):
+        first = {"deleted": 1, "rewritten": 0, "declared": 0, "undeclared": 1}
+        last = {"deleted": 3, "rewritten": 2, "declared": 4, "undeclared": 1}
+        evs = [self.ev(1, 1, "deleted-test", first), self.ev(2, 1, "clean", last), self.ev(3, 2, "clean")]
+        with temp_git_repo() as repo:
+            rid = make_run(repo, evs)
+            proc = cli(repo, "compact", rid)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            lines = read(os.path.join(rdir(repo, rid), "run.jsonl"))
+            rows = {l["task"]: l for l in lines if l["k"] == "t"}
+            self.assertEqual({k: rows[1][k] for k in last}, last)
+            self.assertFalse(set(last) & set(rows[2]))  # an older event without counts adds none
+            shown = cli(repo, "show", rid).stdout
+            self.assertIn("tests: deleted=3 rewritten=2 declared=4 undeclared=1", shown)
+            stripped = temper_record.strip_line(rows[1], temper_record._hasher("0123456789abcdef"),
+                                                strip_summaries=True)
+            self.assertEqual({k: stripped[k] for k in last}, last)
+
+
 class ExportTest(unittest.TestCase):
     def setUp(self):
         self._ctx = temp_git_repo()

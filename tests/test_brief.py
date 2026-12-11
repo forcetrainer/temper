@@ -610,6 +610,169 @@ class TaskLoopTests(unittest.TestCase):
                              [("staged", "legacy returns None", 1)])
 
 
+TWO_TESTS = """import unittest
+
+
+class T(unittest.TestCase):
+    def test_old(self):
+        self.assertEqual(1, 1)
+
+    def test_a(self):
+        self.assertEqual(2, 2)
+
+    def test_b(self):
+        self.assertEqual(3, 3)
+
+    def test_c(self):
+        self.assertEqual(4, 4)
+"""
+
+
+def plan_with(tier="standard (fixture)", test_changes=None, subset=None):
+    """PLAN with task 1 owning tests/test_two.py, at `tier`, with optional Test changes and Subset lines."""
+    extra = ""
+    if subset:
+        extra += "- **Subset:** %s\n" % subset
+    if test_changes:
+        extra += "- **Test changes:**\n" + "".join("  - %s\n" % line for line in test_changes)
+    return PLAN.replace("- **Tier:** standard (fixture)\n", extra + "- **Tier:** %s\n" % tier)
+
+
+class DeclaredTamperTests(unittest.TestCase):
+    """The run's tamper scan against the plan's Test changes, acknowledgements carried
+    forward by identity, no repeated events, and the review gate for trivial tasks
+    (RV8, BU6, BU3.4, RC4)."""
+
+    def start(self, f, gate=None, review_gate=None):
+        g(f.repo, "switch", "-q", "-c", "run-branch")
+        run = temper_record.new_run("loop", cwd=f.repo)
+        tr.init_run(f.repo, run, "docs/temper/plans/plan.md", tamper_gate=gate, review_gate=review_gate)
+        lane = tr.start_task(f.repo, run, 1)
+        return run, lane
+
+    def commit(self, f, run, lane, text, kind="feat", round_=None):
+        write(os.path.join(lane["path"], "tests/test_two.py"), text)
+        tr.commit_task(f.repo, run, 1, kind, "tests", ["tests/test_two.py"], round_=round_)
+
+    def three_edits(self, f):
+        """Task 1 edits the assertions of test_a, test_b and test_c, none declared: 3 open flags."""
+        run, lane = self.start(f)
+        edited = TWO_TESTS.replace("(2, 2)", "(2, 20)").replace("(3, 3)", "(3, 30)").replace("(4, 4)", "(4, 40)")
+        self.commit(f, run, lane, edited)
+        res = tr.tamper_check(f.repo, run, 1)
+        self.assertTrue(res["open"])
+        self.assertEqual(sorted(x["test"] for x in res["flags"]), ["test_a", "test_b", "test_c"])
+        return run, lane, edited, res
+
+    def test_a_declared_deletion_scans_clean_and_is_counted(self):
+        plan = plan_with(test_changes=["delete: `tests/test_two.py::test_old`"])
+        with Fixture(plan=plan, extra={"tests/test_two.py": TWO_TESTS}) as f:
+            run, lane = self.start(f)
+            self.commit(f, run, lane, TWO_TESTS.replace("    def test_old(self):\n        self.assertEqual(1, 1)\n\n", ""))
+            res = tr.tamper_check(f.repo, run, 1)
+            self.assertEqual((res["open"], res["flags"]), (False, []))
+            t = events(f.repo, run, "tamper")
+            self.assertEqual(len(t), 1)
+            self.assertEqual((t[0]["kind"], t[0]["flags"]), ("clean", []))
+            self.assertEqual({k: t[0][k] for k in ("deleted", "rewritten", "declared", "undeclared")},
+                             {"deleted": 1, "rewritten": 0, "declared": 1, "undeclared": 0})
+
+    def test_the_same_deletion_undeclared_is_flagged_with_its_identity(self):
+        with Fixture(plan=plan_with(), extra={"tests/test_two.py": TWO_TESTS}) as f:
+            run, lane = self.start(f)
+            self.commit(f, run, lane, TWO_TESTS.replace("    def test_old(self):\n        self.assertEqual(1, 1)\n\n", ""))
+            res = tr.tamper_check(f.repo, run, 1)
+            self.assertTrue(res["open"])
+            ev = events(f.repo, run, "tamper")[-1]
+            self.assertEqual([(x["kind"], x["path"], x["test"]) for x in ev["flags"]],
+                             [("deleted-test", "tests/test_two.py", "test_old")])
+            self.assertRegex(ev["flags"][0]["id"], r"^[0-9a-f]{16}$")
+            self.assertEqual((ev["declared"], ev["undeclared"]), (0, 1))
+
+    def test_acknowledged_flags_carry_forward_to_later_scans_and_the_final_scan(self):
+        with Fixture(plan=plan_with(), extra={"tests/test_two.py": TWO_TESTS}) as f:
+            run, lane, edited, first = self.three_edits(f)
+            acked = {x["id"] for x in first["flags"]}
+            tr.tamper_ack(f.repo, run, 1, "the spec changed these values")
+            # a fix commit that adds a test to the same file raises nothing
+            added = edited + "\n    def test_d(self):\n        self.assertEqual(5, 5)\n"
+            self.commit(f, run, lane, added, kind="fix", round_=1)
+            res = tr.tamper_check(f.repo, run, 1)
+            self.assertEqual((res["open"], res["flags"]), (False, []))
+            tr.finish_task(f.repo, run, 1)
+            # the final scan raises none of the 3 acknowledged flags
+            final = tr.tamper_check(f.repo, run, "final")
+            self.assertFalse(final["open"])
+            self.assertFalse(acked & {x["id"] for x in final["flags"]})
+
+    def test_a_new_undeclared_edit_after_an_ack_raises_only_itself(self):
+        with Fixture(plan=plan_with(), extra={"tests/test_two.py": TWO_TESTS}) as f:
+            run, lane, edited, first = self.three_edits(f)
+            acked = {x["id"] for x in first["flags"]}
+            tr.tamper_ack(f.repo, run, 1, "the spec changed these values")
+            self.commit(f, run, lane, edited.replace("(1, 1)", "(1, 10)"), kind="fix", round_=1)
+            res = tr.tamper_check(f.repo, run, 1)
+            self.assertTrue(res["open"])
+            self.assertEqual([(x["kind"], x["test"]) for x in res["flags"]], [("edited-assertion", "test_old")])
+            final = tr.tamper_check(f.repo, run, "final")
+            self.assertEqual([x["test"] for x in final["flags"]], ["test_old"])
+            self.assertFalse(acked & {x["id"] for x in final["flags"]})
+
+    def test_an_unchanged_flag_set_records_no_second_event(self):
+        with Fixture(plan=plan_with(), extra={"tests/test_two.py": TWO_TESTS}) as f:
+            run, lane, edited, first = self.three_edits(f)
+            self.assertTrue(tr.tamper_check(f.repo, run, 1)["open"])
+            t = events(f.repo, run, "tamper")
+            self.assertEqual(len(t), 1)
+            self.assertEqual(len(t[0]["flags"]), 3)
+            # once accepted, the re-scan is clean and recorded; a clean task scan always is
+            tr.tamper_ack(f.repo, run, 1, "the spec changed these values")
+            tr.tamper_check(f.repo, run, 1)
+            tr.tamper_check(f.repo, run, 1)
+            self.assertEqual([e["kind"] for e in events(f.repo, run, "tamper")][1:], ["clean", "clean"])
+
+    def test_an_acknowledgement_without_identities_does_not_carry_forward(self):
+        with Fixture(plan=plan_with(), extra={"tests/test_two.py": TWO_TESTS}) as f:
+            run, lane, edited, first = self.three_edits(f)
+            tr.tamper_ack(f.repo, run, 1, "the spec changed these values")
+            # rewrite the state as an older temper left it: flags without ids, no accepted identities
+            path = os.path.join(temper_record.run_dir(run, f.repo), "state.json")
+            with open(path, encoding="utf-8") as fh:
+                st = json.load(fh)
+            lane_st = st["tasks"]["1"]
+            lane_st.pop("tamper_acked")
+            lane_st.pop("tamper_logged", None)
+            lane_st["tamper"]["flags"] = [{"kind": x["kind"], "path": x["path"]} for x in lane_st["tamper"]["flags"]]
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(st, fh)
+            res = tr.tamper_check(f.repo, run, 1)
+            self.assertTrue(res["open"])
+            self.assertEqual(len(res["flags"]), 3)
+
+    def finish_reviewed(self, plan, needs_review):
+        with Fixture(plan=plan, extra={"tests/test_two.py": TWO_TESTS}) as f:
+            run, lane = self.start(f, gate=True, review_gate=True)
+            write(os.path.join(lane["path"], "src/alpha/two.py"), "def two():\n    return 2\n")
+            tr.commit_task(f.repo, run, 1, "feat", "two", ["src/alpha/two.py"])
+            tr.tamper_check(f.repo, run, 1)
+            if needs_review:
+                with self.assertRaises(tr.RunError) as cm:
+                    tr.finish_task(f.repo, run, 1)
+                self.assertIn("never reviewed", str(cm.exception))
+                tr.reviewed(f.repo, run, 1, 1, 0)
+            tr.finish_task(f.repo, run, 1)
+            self.assertEqual(tr.status(f.repo, run)["tasks"]["1"]["status"], "finished")
+
+    def test_a_trivial_task_with_test_changes_needs_review_to_finish(self):
+        self.finish_reviewed(plan_with("trivial (fixture)", ["rewrite: `tests/test_two.py::test_a`"]), True)
+
+    def test_a_trivial_task_with_a_subset_needs_review_to_finish(self):
+        self.finish_reviewed(plan_with("trivial (fixture)", subset="the full suite is slow"), True)
+
+    def test_a_plain_trivial_task_finishes_unreviewed(self):
+        self.finish_reviewed(plan_with("trivial (fixture)"), False)
+
+
 class GearOneBriefTests(unittest.TestCase):
     """Gear 1 (flow FL2): a brief with no spec section; the request is quoted as data."""
 

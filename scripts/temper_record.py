@@ -448,6 +448,7 @@ CAP_ATTEMPTS = 10
 CAP_COMMITS = 50
 CAP_TAMPER = 3
 CAP_TAMPER_PATHS = 2
+TAMPER_COUNTS = ("deleted", "rewritten", "declared", "undeclared")  # a tamper event's counts, kept on the task line
 EVENT_KINDS = ("question", "playback", "gate", "stop", "alert", "ruling", "plan.amend",
                "spec.change", "defer", "blocker", "escalate", "redirect")
 PATH_KEYS = ("specs", "path", "paths", "loc", "src")
@@ -633,6 +634,11 @@ def compact_events(events, run_id, skipped=0):
                 tm["paths"] = [_clip(p, PATH_MAX) for p in paths[:CAP_TAMPER_PATHS] if isinstance(p, str)]
                 tm["n"] = len(paths)
             row["_tm"].append(tm)
+            # the latest scan's test counts (RV8.4); an older event without them leaves the row as it was
+            got = {k: ev[k] for k in TAMPER_COUNTS
+                   if isinstance(ev.get(k), int) and not isinstance(ev.get(k), bool) and ev[k] >= 0}
+            if len(got) == len(TAMPER_COUNTS):
+                row.update(got)
         elif name == "commit":
             row = get_task(task_of(ev))
             if isinstance(ev.get("sha"), str):
@@ -934,6 +940,9 @@ def render_lines(lines):
                 out.append("  (%s attempts in all, first %s shown)" % (l["a_n"], len(l.get("a", []))))
             for tm in l.get("tamper", []):
                 out.append("  tamper: %s %s" % (tm.get("kind", "?"), " ".join(tm.get("paths", []))))
+            if all(key in l for key in TAMPER_COUNTS):
+                out.append("  tests: deleted=%s rewritten=%s declared=%s undeclared=%s"
+                           % tuple(l[key] for key in TAMPER_COUNTS))
             if l.get("commits"):
                 out.append("  commits: %s" % " ".join(l["commits"]))
         elif k == "f":
@@ -1128,6 +1137,7 @@ KEEP_RULES = {
                                n=_count, tr=_enum(*TIERS), m=_model, eff=_enum(*EFFORTS))),
         "a_n": _count, "retry": _count, "vretry": _count, "env": _count, "commits": _list_of(_sha), "c_n": _count,
         "tamper": _list_of(_dict_of(kind=_enum(), paths=_list_of(_path), n=_count)),
+        "deleted": _count, "rewritten": _count, "declared": _count, "undeclared": _count,
         "fin": _flag,
     },
     "f": {
