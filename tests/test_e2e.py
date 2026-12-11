@@ -808,7 +808,6 @@ class EndToEndRun(unittest.TestCase):
         self.assertEqual((head["out"], head["pr"]), ("pr-open", 7))
         self.assertEqual(head["resumes_warm"], 1)
         self.assertEqual(head["plan_tasks"], 4)
-        self.assertEqual(head["lanes"], 1)  # lanes actually used, from `end`
         self.assertEqual(head["tasks"], 4)
         tasks = {line["task"]: line for line in self.compact("t") if line["task"]}
         self.assertEqual(sorted(tasks), [1, 2, 3, 4])
