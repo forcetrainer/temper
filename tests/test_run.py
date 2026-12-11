@@ -176,8 +176,6 @@ class StartTests(unittest.TestCase):
             self.assertEqual(tr.next_tasks(r.repo, r.run)["start"], [])  # task 1 holds the checkout
             r.do(1, {"f1.txt": "one\n"})
             tr.finish_task(r.repo, r.run, 1)
-            self.assertEqual(tr.next_tasks(r.repo, r.run)["start"], [])  # finished is not landed
-            tr.land(r.repo, r.run)
             self.assertEqual(tr.next_tasks(r.repo, r.run)["start"], [2])
 
     def test_next_skips_a_task_behind_an_open_blocker_then_stops(self):
@@ -189,7 +187,6 @@ class StartTests(unittest.TestCase):
             tr.start_task(r.repo, r.run, 3)
             r.do(3, {"f3.txt": "three\n"})
             tr.finish_task(r.repo, r.run, 3)
-            tr.land(r.repo, r.run)
             nxt = tr.next_tasks(r.repo, r.run)
             self.assertEqual(nxt["start"], [])
             self.assertEqual(nxt["stop"]["task"], 2)
@@ -277,8 +274,6 @@ class LimitTests(unittest.TestCase):
             tr.start_task(r.repo, r.run, 3)
             r.do(3, {"f3.txt": "three\n"})
             tr.finish_task(r.repo, r.run, 3)
-            self.assertIsNone(tr.next_tasks(r.repo, r.run)["stop"])  # task 3 not landed yet
-            tr.land(r.repo, r.run)
             nxt = tr.next_tasks(r.repo, r.run)
             self.assertEqual(nxt["start"], [])
             self.assertFalse(nxt["done"])
@@ -294,7 +289,6 @@ class LimitTests(unittest.TestCase):
             tr.start_task(r.repo, r.run, 2)
             r.do(2, {"f2.txt": "two\n"})
             tr.finish_task(r.repo, r.run, 2)
-            tr.land(r.repo, r.run)
             nxt = tr.next_tasks(r.repo, r.run)
             self.assertTrue(nxt["done"])
             self.assertIsNone(nxt["stop"])
@@ -319,10 +313,9 @@ class ResumeTests(unittest.TestCase):
             tr.start_task(r.repo, r.run, 1)
             r.do(1, {"f1.txt": "one\n"})
             tr.finish_task(r.repo, r.run, 1)
-            tr.land(r.repo, r.run)
             tr.start_task(r.repo, r.run, 2)
             r.do(2, {"f2.txt": "two\n"})
-            tr.finish_task(r.repo, r.run, 2)  # committed and done, crash before landing
+            tr.finish_task(r.repo, r.run, 2)  # committed and finished, then a crash
             write(os.path.join(r.repo, "README.md"), "stray edit\n")
             # --- crash; a new orchestrator resumes from the record ---
             res = tr.resume(r.repo, r.run)
@@ -332,7 +325,7 @@ class ResumeTests(unittest.TestCase):
             with open(os.path.join(r.repo, res["saved"][0])) as fh:
                 self.assertIn("stray edit", fh.read())
             self.assertEqual(g(r.repo, "status", "--porcelain"), "")
-            self.assertEqual([x["task"] for x in res["relanded"]], [2])
+            self.assertEqual(res["finished"], [1, 2])  # finished tasks stay finished
             self.assertEqual(r.subjects(), ["feat: do task 1 (task 1)", "feat: do task 2 (task 2)"])  # 1 not redone
             self.assertEqual(res["resume"], [])
             self.assertEqual(tr.next_tasks(r.repo, r.run)["start"], [3])
@@ -352,34 +345,6 @@ class ResumeTests(unittest.TestCase):
             with open(os.path.join(r.repo, "f3.txt")) as fh:
                 self.assertEqual(fh.read(), "half done\n")
 
-    def test_resume_after_crash_mid_landing_does_not_land_twice(self):
-        with Run([simple(1), simple(2)]) as r:
-            tr.start_task(r.repo, r.run, 1)
-            r.do(1, {"f1.txt": "one\n"})
-            tr.finish_task(r.repo, r.run, 1)  # landed on the run branch; state never saved
-            res = tr.resume(r.repo, r.run)
-            self.assertEqual([(x["task"], x["patch_id_match"]) for x in res["relanded"]], [(1, True)])
-            self.assertEqual(tr.status(r.repo, r.run)["tasks"]["1"]["status"], "landed")
-            self.assertEqual(r.subjects(), ["feat: do task 1 (task 1)"])  # landed once
-
-    def test_unlanded_lane_no_longer_valid_is_replanned(self):
-        with Run([simple(1), simple(2)]) as r:
-            tr.start_task(r.repo, r.run, 1)
-            r.do(1, {"f1.txt": "one\n"})
-            tr.finish_task(r.repo, r.run, 1)
-            tr.land(r.repo, r.run)
-            tr.start_task(r.repo, r.run, 2)
-            r.do(2, {"f2.txt": "two\n"})
-            tr.finish_task(r.repo, r.run, 2)
-            # a plan amendment: task 2 now depends on a new task 3, which has not landed
-            write(os.path.join(r.repo, "docs/plan.md"), plan_text([simple(1), simple(2, depends=[3]), simple(3)]))
-            g(r.repo, "commit", "-q", "-am", "amend plan")
-            res = tr.resume(r.repo, r.run)
-            self.assertEqual(res["replan"], [2])
-            self.assertEqual(res["relanded"], [])
-            self.assertEqual(tr.next_tasks(r.repo, r.run)["replan"], [2])
-
-
 class SpeedupTests(unittest.TestCase):
     def _past(self, repo, name, start, gear, sp, lanes=3):
         d = os.path.join(repo, ".temper", "runs", name)
@@ -393,7 +358,6 @@ class SpeedupTests(unittest.TestCase):
             tr.start_task(r.repo, r.run, n, now=100 + n)
             r.do(n, {"f%d.txt" % n: "x\n"})
             tr.finish_task(r.repo, r.run, n, now=101 + n)
-            tr.land(r.repo, r.run, now=101 + n)
 
     def test_this_run_using_one_lane_is_ignored(self):
         with Run([simple(1), simple(2, depends=[1])]) as r:
@@ -487,7 +451,6 @@ class CheckoutTests(unittest.TestCase):
                 write(os.path.join(lane["path"], "f1.txt"), "one\n")
                 tr.commit_task(wt, run, 1, "feat", "do task 1", ["f1.txt"])
                 tr.finish_task(wt, run, 1)
-                tr.land(wt, run)
                 self.assertEqual(g(wt, "log", "-1", "--format=%s").strip(), "feat: do task 1 (task 1)")
                 self.assertEqual(g(repo, "rev-parse", "HEAD").strip(), main_head)  # main checkout untouched
                 self.assertEqual(g(repo, "symbolic-ref", "--short", "HEAD").strip(), main_branch)
@@ -515,11 +478,10 @@ class CheckoutTests(unittest.TestCase):
         with Run([simple(1)]) as r:
             tr.start_task(r.repo, r.run, 1)
             r.do(1, {"f1.txt": "one\n"})
-            tr.finish_task(r.repo, r.run, 1)
             g(r.repo, "switch", "-q", "-c", "other")
             write(os.path.join(r.repo, "mine.txt"), "user's work\n")
             other_head = g(r.repo, "rev-parse", "HEAD").strip()
-            for call in (lambda: tr.land(r.repo, r.run), lambda: tr.resume(r.repo, r.run),
+            for call in (lambda: tr.finish_task(r.repo, r.run, 1), lambda: tr.resume(r.repo, r.run),
                          lambda: tr.commit_task(r.repo, r.run, "final", "chore", "x", ["mine.txt"])):
                 with self.assertRaises(tr.RunError) as cm:
                     call()
@@ -654,23 +616,6 @@ class FixRoundTests(unittest.TestCase):
             self.assertEqual(g(r.repo, "status", "--porcelain"), "")  # cleared in the run checkout
             self.assertEqual(tr.start_task(r.repo, r.run, 1)["branch"], "run-branch")
 
-    def test_hold_stops_starts_and_landing(self):
-        with Run([simple(1), simple(2), simple(3)]) as r:
-            tr.start_task(r.repo, r.run, 1)
-            r.do(1, {"f1.txt": "one\n"})
-            tr.hold(r.repo, r.run)
-            self.assertEqual(events(r.repo, r.run, "redirect")[-1]["classification"], "spec change")
-            nxt = tr.next_tasks(r.repo, r.run)
-            self.assertEqual((nxt["start"], nxt["hold"], nxt["stop"]), ([], True, None))
-            tr.finish_task(r.repo, r.run, 1)  # the running task may finish
-            self.assertEqual(tr.land(r.repo, r.run)["landed"], [])
-            tr.release(r.repo, r.run)
-            tr.hold(r.repo, r.run, tasks=[1])
-            self.assertEqual(tr.land(r.repo, r.run)["landed"], [])  # held task 1 skipped
-            self.assertEqual(lane_of(r, 1)["status"], "finished")
-            tr.release(r.repo, r.run, tasks=[1])
-            self.assertEqual([x["task"] for x in tr.land(r.repo, r.run)["landed"]], [1])
-
 class FixRound2Tests(unittest.TestCase):
     def test_commit_during_acceptance_discards_the_stale_result(self):
         with Run([simple(1, acceptance=["python3 wait.py"])]) as r:
@@ -716,15 +661,37 @@ class FixRound2Tests(unittest.TestCase):
             with open(os.path.join(lane["path"], "f1.txt")) as fh:
                 self.assertEqual(fh.read(), "precious\n")
 
-    def test_run_level_hold_stops_landing(self):
-        with Run([simple(1)]) as r:
+    def test_finish_records_its_event_and_is_terminal(self):
+        with Run([simple(1), simple(2)]) as r:
             tr.start_task(r.repo, r.run, 1)
+            with self.assertRaises(tr.RunError) as cm:
+                tr.finish_task(r.repo, r.run, 1)
+            self.assertIn("no commits", str(cm.exception))
             r.do(1, {"f1.txt": "one\n"})
-            tr.finish_task(r.repo, r.run, 1)
-            tr.hold(r.repo, r.run)
-            tr.release(r.repo, r.run, tasks=[1])  # lane flag cleared, run still held
-            self.assertEqual(tr.land(r.repo, r.run)["landed"], [])
-            self.assertEqual(lane_of(r, 1)["status"], "finished")  # held: not landed
+            res = tr.finish_task(r.repo, r.run, 1)
+            self.assertEqual(res["status"], "finished")
+            fin = events(r.repo, r.run, "finish")
+            self.assertEqual([{k: v for k, v in e.items() if k not in ("t", "v")} for e in fin],
+                             [{"ev": "finish", "task": 1}])
+            self.assertEqual(lane_of(r, 1)["status"], "finished")
+            for call in (lambda: tr.finish_task(r.repo, r.run, 1), lambda: tr.restart_task(r.repo, r.run, 1),
+                         lambda: tr.reviewed(r.repo, r.run, 1, 1, 0)):
+                with self.assertRaises(tr.RunError):
+                    call()
+            write(os.path.join(r.repo, "f1.txt"), "after finish\n")
+            with self.assertRaises(tr.RunError) as cm:  # a finished task takes no more commits
+                tr.commit_task(r.repo, r.run, 1, "fix", "late", ["f1.txt"])
+            self.assertIn("not running", str(cm.exception))
+
+    def test_land_hold_and_release_are_gone(self):
+        script = os.path.join(os.path.dirname(HERE), "scripts", "temper_run.py")
+        for cmd in ("land", "hold", "release"):
+            out = subprocess.run([sys.executable, script, cmd, "x"], stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, universal_newlines=True)
+            self.assertEqual(out.returncode, 2, cmd)
+            self.assertIn("invalid choice", out.stderr, cmd)
+        for name in ("land", "hold", "release", "LANDED", "REOPENED", "REPLAN"):
+            self.assertFalse(hasattr(tr, name), name)
 
     def test_finish_refuses_a_dirty_lane(self):
         with Run([simple(1)]) as r:
@@ -745,7 +712,6 @@ class FixRound2Tests(unittest.TestCase):
             tr.block_task(r.repo, r.run, 1, "stuck")
             res = tr.restart_task(r.repo, r.run, 1)
             self.assertTrue(res["saved"])
-            self.assertIsNone(res["kept_branch"])  # no lane branch: the commits stay on the run branch
             self.assertEqual(res["commits_on_branch"], [sha[:7]])
             self.assertIn(sha[:7], events(r.repo, r.run, "ruling")[-1]["summary"])
             st = lane_of(r, 1)
@@ -824,15 +790,14 @@ class Round2Tests(unittest.TestCase):
             self.assertIn(ev["role"], temper_record.ROLES)
             self.assertIn(ev["outcome"], temper_record.OUTCOMES_ATTEMPT)
 
-    def _landed(self, r):
+    def _finished(self, r):
         tr.start_task(r.repo, r.run, 1)
         r.do(1, {"f1.txt": "one\n"})
         tr.finish_task(r.repo, r.run, 1)
-        tr.land(r.repo, r.run)
 
     def test_each_final_reviewer_keeps_its_own_state(self):
         with Run([simple(1)]) as r:
-            self._landed(r)
+            self._finished(r)
             tr.dispose_review(r.repo, r.run, "final", _style("f1.txt:1", "one", "nit"), reviewer="main")
             out = tr.dispose_review(r.repo, r.run, "final", {"findings": []}, reviewer="security")
             self.assertEqual(out.get("resolved", []), [])
@@ -904,7 +869,6 @@ class MergeScopeTests(unittest.TestCase):
             tr.start_task(r.repo, r.run, 1)
             r.do(1, {"f1.txt": "one\n"})
             tr.finish_task(r.repo, r.run, 1)
-            tr.land(r.repo, r.run)
             merge = self._merge(r, up)
             self.assertNotEqual(g(r.repo, "rev-parse", "HEAD^1").strip(), r.base)  # base differs from merge^1
             tr.dispose_review(r.repo, r.run, "merge", {"findings": []}, area=["up.txt"])
@@ -1146,7 +1110,7 @@ class FinalReviewRound1Tests(unittest.TestCase):
             with open(os.path.join(r.repo, "README.md"), encoding="utf-8") as fh:
                 self.assertEqual(fh.read(), "mine\n")
 
-    def test_coloured_and_unprefixed_diffs_do_not_break_patch_id_or_salvage(self):
+    def test_coloured_and_unprefixed_diffs_do_not_break_salvage(self):
         with Run([simple(1), simple(2)]) as r:
             g(r.repo, "config", "color.ui", "always")
             g(r.repo, "config", "color.diff", "always")
@@ -1154,9 +1118,6 @@ class FinalReviewRound1Tests(unittest.TestCase):
             tr.start_task(r.repo, r.run, 1)
             r.do(1, {"f1.txt": "one\n"})
             tr.finish_task(r.repo, r.run, 1)
-            res = tr.land(r.repo, r.run)["landed"]
-            self.assertTrue(res[0]["landed"])
-            self.assertTrue(res[0]["patch_id_match"])
             lane = tr.start_task(r.repo, r.run, 2)
             write(os.path.join(lane["path"], "f2.txt"), "two\n")
             write(os.path.join(lane["path"], "README.md"), "edited\n")

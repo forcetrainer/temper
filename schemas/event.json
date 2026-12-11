@@ -710,7 +710,7 @@
       "additionalProperties": false
     },
     {
-      "title": "land",
+      "title": "finish",
       "type": "object",
       "properties": {
         "v": {
@@ -723,22 +723,14 @@
           "$ref": "#/$defs/task"
         },
         "ev": {
-          "const": "land"
-        },
-        "lane": {
-          "$ref": "#/$defs/short"
-        },
-        "patch_id_match": {
-          "type": "boolean"
-        },
-        "re_review": {
-          "type": "boolean"
+          "const": "finish"
         }
       },
       "required": [
         "v",
         "t",
-        "ev"
+        "ev",
+        "task"
       ],
       "additionalProperties": false
     },

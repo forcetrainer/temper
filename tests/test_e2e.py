@@ -364,9 +364,8 @@ class Orchestrator:
         rev = self.run("reviewed", self.run_id, str(n), "--round", str(rnd), "--open", str(disp["open"]))
         return disp, rev
 
-    def finish_and_land(self, n):
-        self.run("finish", self.run_id, str(n))
-        return self.run("land", self.run_id)["landed"]
+    def finish(self, n):
+        return self.run("finish", self.run_id, str(n))
 
 
 class EndToEndRun(unittest.TestCase):
@@ -518,7 +517,7 @@ class EndToEndRun(unittest.TestCase):
         o.commit(1, "fix", "reject anything that is not a number", ["calc/add.py", "tests/test_add.py"], round_=2)
         o.tamper(1)
         r["dispose1b"], r["reviewed1b"] = o.review(1, 2, [], resumed=True)
-        r["land1"] = o.finish_and_land(1)
+        r["finish1"] = o.finish(1)
 
         # --- task 2 ---
         r["next2"] = o.run("next", o.run_id)
@@ -534,7 +533,7 @@ class EndToEndRun(unittest.TestCase):
         r["dispose2"], r["reviewed2"] = o.review(2, 1, [
             finding("calc/mul.py:1", "def mul(a, b):", "mul has no docstring", effect="style", severity="low"),
             finding("calc/legacy.py:4", "total = total + v", "old_total fails on None values")])
-        r["land2"] = o.finish_and_land(2)
+        r["finish2"] = o.finish(2)
 
         # --- task 3 ---
         r["next3a"] = o.run("next", o.run_id)
@@ -560,7 +559,7 @@ class EndToEndRun(unittest.TestCase):
         o.commit(3, "feat", "the mean of a list of numbers", ["calc/stats.py", "tests/test_stats.py"])
         o.tamper(3)
         r["dispose3"], r["reviewed3"] = o.review(3, 1, [])
-        r["land3"] = o.finish_and_land(3)
+        r["finish3"] = o.finish(3)
 
         # --- task 4 ---
         r["next4"] = o.run("next", o.run_id)
@@ -702,7 +701,7 @@ class EndToEndRun(unittest.TestCase):
         self.assertEqual(r["init"]["lanes"], 1)
         self.assertIn("has no passing acceptance run", r["early_commit"])
 
-    def test_tasks_run_one_at_a_time_in_the_run_checkout_and_land_linearly(self):
+    def test_tasks_run_one_at_a_time_in_the_run_checkout_and_finish_linearly(self):
         r = self.r
         self.assertEqual(r["next1"]["start"], [1])
         self.assertEqual(r["next2"]["start"], [2])
@@ -713,10 +712,10 @@ class EndToEndRun(unittest.TestCase):
         self.assertEqual(l1["path"], self.o.checkout)
         self.assertEqual(l1["branch"], self.o.branch)
         self.assertIn("AR1", r["brief1"])
-        self.assertEqual([(x["task"], x["landed"], x["patch_id_match"]) for x in r["land1"] + r["land2"]],
-                         [(1, True, True), (2, True, True)])
-        lands = [e["task"] for e in r["live"] if e["ev"] == "land"]
-        self.assertEqual(lands, [1, 2, 3])
+        self.assertEqual([(x["task"], x["status"]) for x in (r["finish1"], r["finish2"], r["finish3"])],
+                         [(1, "finished"), (2, "finished"), (3, "finished")])
+        finishes = [e["task"] for e in r["live"] if e["ev"] == "finish"]
+        self.assertEqual(finishes, [1, 2, 3])
         self.assertEqual(r["merges"], "")
         self.assertEqual(r["subjects"], [
             "docs: spec for %s" % SLUG,
@@ -743,7 +742,7 @@ class EndToEndRun(unittest.TestCase):
         self.assertEqual(r["reviewed4b"]["status"], "blocked")
         res = r["resume"]
         self.assertEqual(res["mode"], "warm")
-        self.assertEqual(res["landed"], [1, 2])
+        self.assertEqual(res["finished"], [1, 2])
         self.assertEqual(res["resume"], [3])
         self.assertEqual(len(res["saved"]), 1)
         self.assertTrue(os.path.exists(os.path.join(self.o.root, res["saved"][0])))
@@ -819,9 +818,8 @@ class EndToEndRun(unittest.TestCase):
         self.assertEqual(roles(3), [("builder", 0), ("reviewer", 0)])
         self.assertEqual(tasks[3]["a"][0]["n"], 2)  # the fresh worker after the crash
         for n in (1, 2, 3):
-            self.assertTrue(tasks[n]["land"]["match"], n)
-            self.assertFalse(tasks[n]["land"]["rereview"], n)
-        self.assertNotIn("land", tasks[4])
+            self.assertTrue(tasks[n]["fin"], n)
+        self.assertNotIn("fin", tasks[4])
         self.assertEqual(len(tasks[1]["commits"]), 2)  # the task commit and its fix round
         self.assertEqual(len(tasks[4]["commits"]), 2)
         self.assertEqual(len(tasks[3]["commits"]), 1)

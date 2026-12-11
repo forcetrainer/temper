@@ -2,15 +2,15 @@
 """temper_run: the git and state side of the orchestrator (build BU4-BU8, flow FL7).
 
 Run state, commits with trailers and explicit paths, serial task scheduling in
-the run checkout, landing in plan order with a patch-id check, limits (review
-cap, non-converging acceptance, dispatch retries, open blockers), the lanes
-speedup rule, redirect holds and warm resume.
+the run checkout, the finish gate (BU6), limits (review cap, non-converging
+acceptance, dispatch retries, open blockers), the lanes speedup rule and warm
+resume.
 
 Two places matter:
   - the run checkout: the worktree the run was started from (FL1.5), with the
-    run branch checked out. Lanes land there.
-  - the records root: the main checkout root (RC2.1). State, live log, saved
-    patches and lane worktrees live under its `.temper/`.
+    run branch checked out. Every task runs and commits there.
+  - the records root: the main checkout root (RC2.1). State, live log and saved
+    patches live under its `.temper/`.
 
 CLI (run from inside the run checkout; every command prints JSON):
   temper_run.py init <run> --plan P [--gear G] [--timeout SECS] [--no-accept-gate]
@@ -22,15 +22,13 @@ CLI (run from inside the run checkout; every command prints JSON):
                 [--round R] [--fixes-run RUN]
   temper_run.py accept <run> <task>           run the task's acceptance commands
   temper_run.py reviewed <run> <task> --round R --open K
-  temper_run.py finish <run> <task>           mark the lane ready to land
-  temper_run.py land <run>                    land finished lanes in plan order
+  temper_run.py finish <run> <task>           the task's last step: clean tree, commits, and a clean
+                                              or acknowledged tamper scan of HEAD (BU6)
   temper_run.py restart <run> <task> [--reset-limits --ruling TEXT]
                                               re-run a task from the run tip (limits kept)
   temper_run.py block <run> <task> --summary S
   temper_run.py dispatch-failed <run> <task> [--kind timeout|stall|error]
   temper_run.py reviewer-unavailable <run> <task>
-  temper_run.py hold <run> [--task N ...]     redirect (FL9.2): nothing new starts or lands
-  temper_run.py release <run> [--task N ...]
   temper_run.py resume <run> [--mode warm|cold]
   temper_run.py end <run> --outcome O [--pr N]
   temper_run.py status <run>
@@ -43,7 +41,7 @@ CLI (run from inside the run checkout; every command prints JSON):
                                               the no-test-harness question (BU0) and its answer
   temper_run.py tamper <run> <task|final> [--allow PATH ... --ruling TEXT] [--approval SHA]
   temper_run.py tamper-ack <run> <task|final> --ruling TEXT
-                                              accept open tamper flags (a ruling); else they block landing
+                                              accept open tamper flags (a ruling); else they block finish
   temper_run.py dispose <run> <task|final|merge> --verdict FILE [--area GLOB ...] [--defer ID ...]
                 [--reviewer main|security|second-family] [--merge SHA]
   temper_run.py amend-plan <run> --plan P --ruling TEXT [--summary TEXT]
@@ -95,18 +93,13 @@ SPEEDUP_WINDOW = 10            # BU6.4
 SPEEDUP_FLOOR = 1.15
 SETTINGS_FILE = "lanes.json"   # .temper/lanes.json: the automatic lanes setting
 
-PENDING, RUNNING, FINISHED, LANDED, BLOCKED, REPLAN, REOPENED = (
-    "pending", "running", "finished", "landed", "blocked", "replan", "reopened")
-OPEN = (RUNNING, FINISHED, REOPENED)
+PENDING, RUNNING, FINISHED, BLOCKED = ("pending", "running", "finished", "blocked")
+OPEN = (RUNNING,)  # finish is terminal: a finished task takes no more commits, scans or reviews
 LIMIT_KEYS = ("rounds", "acc_fails", "dispatch_failures")
 
 
 class RunError(Exception):
     """An error whose message names the fix (X2)."""
-
-
-class WorktreeUnavailable(RunError):
-    """`git worktree add` failed while re-creating a task's directory at resume."""
 
 
 # --- git ---------------------------------------------------------------------
@@ -129,7 +122,8 @@ def _text(data):
 def _git(cwd, *args, check=True, input_bytes=None, env=None):
     """Run git with bytes in and out (diffs and patches stay byte-exact)."""
     if not os.path.isdir(cwd):
-        raise RunError("directory %s is missing; run `temper_run.py resume <run>` to re-create or drop the lane" % cwd)
+        raise RunError("directory %s is missing; re-create the run checkout there (`git worktree add %s "
+                       "<run branch>`), then run `temper_run.py resume <run>`" % (cwd, cwd))
     try:
         proc = subprocess.run(["git", *args], cwd=cwd, input=input_bytes,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_env(env))
@@ -170,19 +164,6 @@ def _is_clean(cwd):
 # Every diff a script reads or saves: plain, with a/ and b/ prefixes, whatever the
 # user's config says (color.ui=always, diff.noprefix, an external diff driver).
 DIFF_FLAGS = ("--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/")
-
-
-def _patch_id(cwd, a, b):
-    """git patch-id --stable of the diff a..b ('' for an empty diff)."""
-    diff = _git(cwd, "diff", *DIFF_FLAGS, "--binary", a, b).stdout
-    if not diff.strip():
-        return ""
-    out = _text(_git(cwd, "patch-id", "--stable", input_bytes=diff).stdout).split()
-    return out[0] if out else ""
-
-
-def _branch_exists(cwd, name):
-    return _git(cwd, "rev-parse", "--verify", "-q", "refs/heads/" + name, check=False).returncode == 0
 
 
 def _is_ancestor(cwd, a, b):
@@ -401,28 +382,10 @@ def _check_checkout(st):
                        % (co, br or "detached HEAD", st["branch"], st["branch"]))
 
 
-def _check_lane(st, lane):
-    """Guard: a lane worktree exists and has its lane branch checked out."""
-    path = lane.get("path")
-    if not path or not os.path.isdir(path):
-        raise RunError("lane directory %s is missing; run `temper_run.py resume %s`" % (path, st["run"]))
-    br = _current_branch(path)
-    if br != lane["branch"]:
-        raise RunError("lane %s is on %r, not %r; run `git switch %s` there"
-                       % (path, br or "detached HEAD", lane["branch"], lane["branch"]))
-
-
-def _serial_lane(st, lane):
-    return lane.get("path") == st["checkout"]
-
-
 def _where(st, lane):
-    """Where a task's work happens: its worktree, or the run checkout (serial, reopened)."""
-    if lane["status"] == REOPENED or _serial_lane(st, lane):
-        _check_checkout(st)
-        return st["checkout"]
-    _check_lane(st, lane)
-    return lane["path"]
+    """Where a task's work happens: always the run checkout (BU5.1)."""
+    _check_checkout(st)
+    return st["checkout"]
 
 
 # --- settings (BU6.4) --------------------------------------------------------
@@ -478,7 +441,7 @@ def init_run(cwd, run_id, plan, gear=3, timeout=DEFAULT_TIMEOUT, now=None, tampe
     """Create the run state. The run checkout is cwd's own worktree and branch;
     records stay at the main checkout root.
 
-    tamper_gate: landing needs a tamper scan covering each lane's HEAD (RV8).
+    tamper_gate: finish needs a tamper scan covering the task's HEAD (RV8, BU6.2).
     None (default) turns it on when the run was started with `run-start` (BU2,
     which precedes planning); pass True or False to choose explicitly.
 
@@ -517,7 +480,7 @@ def init_run(cwd, run_id, plan, gear=3, timeout=DEFAULT_TIMEOUT, now=None, tampe
         # moves `base`.
         "config_base": base,
         "gear": gear, "lanes": 1, "timeout": timeout,
-        "serial": None, "hold": False, "tasks": {}, "build_start": None, "build_end": None,
+        "serial": None, "tasks": {}, "build_start": None, "build_end": None,
         "stops": [], "max_parallel": 0,
         "tamper_gate": (os.path.exists(os.path.join(d, "models.json")) if tamper_gate is None
                         else bool(tamper_gate)),
@@ -570,7 +533,7 @@ def amend_plan(cwd, run_id, plan, ruling, summary=None, now=None):
                                "run amend-plan again" % (rel, checkout, rel))
         gone = _dropped_tasks(st, tasks)
         if gone:
-            raise RunError("the amended plan drops task(s) %s, which already started or landed; keep them in the "
+            raise RunError("the amended plan drops task(s) %s, which already started or finished; keep them in the "
                            "plan and add new tasks for the change (FL9.2)" % ", ".join(map(str, gone)))
         old = st.get("plan_sha256")
         sha = _pin_plan(st, data)
@@ -603,7 +566,7 @@ def _adopt_committed_plan(st, now=None):
         os.remove(cand)
     gone = _dropped_tasks(st, tasks)
     if gone:
-        raise RunError("the plan committed on the run branch drops task(s) %s, which already started or landed; "
+        raise RunError("the plan committed on the run branch drops task(s) %s, which already started or finished; "
                        "restore them in %s, commit, and resume again" % (", ".join(map(str, gone)), st["plan"]))
     sha = _pin_plan(st, data)
     commit = _out(co, "log", "-1", "--format=%h", "--", st["plan"], check=False) or "HEAD"
@@ -616,8 +579,8 @@ def _adopt_committed_plan(st, now=None):
 
 def _new_lane(attempt=1, keep=None):
     lane = {"status": PENDING, "attempt": attempt, "path": None, "branch": None, "start": None,
-            "t_start": None, "t_end": None, "reviewed_patch_id": None, "rounds": 0,
-            "acc_fails": [], "acc_ok": None, "dispatch_failures": 0, "re_review": False, "held": False}
+            "t_start": None, "t_end": None, "rounds": 0,
+            "acc_fails": [], "acc_ok": None, "dispatch_failures": 0}
     if keep:
         for k in LIMIT_KEYS:
             lane[k] = keep.get(k, lane[k])
@@ -643,22 +606,22 @@ def _closure(tasks, roots):
 
 def _sched(st):
     """Tasks run one at a time, in the run checkout (BU5.1): `start` holds the
-    first task in plan order, not yet started, whose Depends are all landed and
-    that is not behind an open blocker; empty while a task is open or on hold."""
+    first task in plan order, not yet started, whose Depends are all finished and
+    that is not behind an open blocker; empty while a task is running."""
     tasks = _plan(st)
     lanes = st["tasks"]
     for t in tasks:  # a plan amendment may add tasks
         lanes.setdefault(str(t["id"]), _new_lane())
     status = {t["id"]: lanes[str(t["id"])]["status"] for t in tasks}
-    held = {i for i, s in status.items() if s in (BLOCKED, REPLAN)}
+    held = {i for i, s in status.items() if s == BLOCKED}
     waiting = _closure(tasks, held)
-    running = [i for i, s in status.items() if s in (RUNNING, FINISHED)]
+    running = [i for i, s in status.items() if s == RUNNING]
     start = []
-    if not st.get("hold") and not running:
+    if not running:
         for t in tasks:
             if status[t["id"]] != PENDING or t["id"] in waiting:
                 continue
-            if all(status.get(d) == LANDED for d in t["depends"]):
+            if all(status.get(d) == FINISHED for d in t["depends"]):
                 start = [t["id"]]
                 break
     return tasks, status, held, waiting, start, running
@@ -679,14 +642,12 @@ def next_tasks(cwd, run_id, now=None):
     """What may start now; a stop when only tasks behind an open blocker remain."""
     with _locked(cwd, run_id) as st:
         tasks, status, held, waiting, start, running = _sched(st)
-        blocked = sorted(i for i in held if status[i] == BLOCKED)
-        replan = sorted(i for i in held if status[i] == REPLAN)
-        reopened = sorted(i for i, s in status.items() if s == REOPENED)
-        remaining = [t["id"] for t in tasks if status[t["id"]] not in (LANDED, BLOCKED)]
-        res = {"start": start, "running": sorted(running), "reopened": reopened, "blocked": blocked,
-               "replan": replan, "hold": bool(st.get("hold")), "stop": None, "done": not remaining}
-        if not start and not running and not replan and not reopened and not st.get("hold"):
-            behind = [t for t in tasks if t["id"] in waiting and status[t["id"]] not in (LANDED, BLOCKED)]
+        blocked = sorted(held)
+        remaining = [t["id"] for t in tasks if status[t["id"]] not in (FINISHED, BLOCKED)]
+        res = {"start": start, "running": sorted(running), "blocked": blocked, "stop": None,
+               "done": not remaining}
+        if not start and not running:
+            behind = [t for t in tasks if t["id"] in waiting and status[t["id"]] not in (FINISHED, BLOCKED)]
             if behind:
                 t = behind[0]
                 on = sorted(dd for dd in _deps_closure(tasks, t["id"]) if status.get(dd) == BLOCKED)
@@ -719,50 +680,12 @@ def start_task(cwd, run_id, task, now=None):
             raise RunError("the run checkout %s is not clean; run `temper_run.py resume %s` to save and clear it"
                            % (co, run_id))
         lane.update(path=co, branch=st["branch"], start=tip)
-        lane.update(status=RUNNING, t_start=now, t_end=None, reviewed_patch_id=None, re_review=False)
+        lane.update(status=RUNNING, t_start=now, t_end=None)
         st["max_parallel"] = max(st.get("max_parallel", 0), len(running) + 1)
         if st.get("build_start") is None:
             st["build_start"] = now
         return {"task": n, "path": lane["path"], "branch": lane["branch"], "base": tip,
                 "serial": True, "note": None}
-
-
-def _remove_lane(st, lane, drop_branch=True):
-    """Best-effort removal of a lane's worktree (and branch, when it holds no
-    unlanded commits); returns a note naming the fix on failure."""
-    path, branch, co = lane.get("path"), lane.get("branch"), st["checkout"]
-    if not path or path == co:
-        return None
-    note = None
-    if os.path.isdir(path):
-        proc = _git(co, "worktree", "remove", "--force", path, check=False)
-        if proc.returncode != 0:
-            note = "could not remove worktree %s; run `git worktree remove --force %s` outside the sandbox" % (path, path)
-    _git(co, "worktree", "prune", check=False)
-    if drop_branch and branch and branch != st["branch"] and _branch_exists(co, branch) and note is None \
-            and _is_ancestor(co, branch, "HEAD"):
-        _git(co, "branch", "-D", branch, check=False)  # only when every commit is on the run branch
-    return note
-
-
-def _retire_branch(st, lane, n):
-    """Keep a dropped attempt's commits reachable: a lane branch with commits not
-    on the run branch is renamed temper/<run>/task-<n>-attempt-<k> (never deleted).
-    Returns (new name or None, short shas)."""
-    co, branch = st["checkout"], lane.get("branch")
-    if not branch or branch == st["branch"] or not _branch_exists(co, branch):
-        return None, []
-    shas = _out(co, "rev-list", "--abbrev-commit", "--reverse", "HEAD..%s" % branch).split()
-    if not shas:
-        _git(co, "branch", "-D", branch, check=False)
-        return None, []
-    new = "temper/%s/task-%d-attempt-%d" % (st["run"], n, lane["attempt"])
-    proc = _git(co, "branch", "-m", branch, new, check=False)  # -m: never overwrite another branch
-    if proc.returncode != 0:
-        err = (_text(proc.stderr).strip().splitlines() or ["no output"])[-1]
-        raise RunError("cannot keep task %d's commits (%s) on %s: %s; rename or remove that branch "
-                       "(`git branch -m %s <other name>`), then retry" % (n, ",".join(shas), new, err, new))
-    return new, shas
 
 
 def _task_commits(st, n, rng):
@@ -777,9 +700,9 @@ def _task_commits(st, n, rng):
     return list(reversed(out))
 
 
-def _serial_commits_note(st, lane, n):
-    """For a serial task: its commits already on the run branch (BU8, item 8)."""
-    if not _serial_lane(st, lane) or not lane.get("start"):
+def _commits_note(st, lane, n):
+    """A task's commits already on the run branch (BU8.4): they stay; later tasks build on top."""
+    if not lane.get("start"):
         return None, []
     shas = _task_commits(st, n, "%s..HEAD" % lane["start"])
     if not shas:
@@ -788,34 +711,26 @@ def _serial_commits_note(st, lane, n):
 
 
 def restart_task(cwd, run_id, task, reset_limits=False, ruling=None, now=None):
-    """Save and clear the lane's uncommitted edits, drop the lane (its commits stay
-    reachable on an attempt branch), and make the task pending again as a new
-    attempt from the run tip. Limits carry over unless the user ruled otherwise
-    at a stop (FL7): reset_limits needs the ruling text, which is recorded."""
+    """Save and clear the task's uncommitted edits in the run checkout and make the
+    task pending again as a new attempt from the run tip; its commits stay on the
+    run branch. Limits carry over unless the user ruled otherwise at a stop (FL7):
+    reset_limits needs the ruling text, which is recorded."""
     if reset_limits and not (ruling and ruling.strip()):
         raise RunError("resetting limits needs the user's decision; pass --ruling '<what the user decided>' (FL7)")
     with _locked(cwd, run_id) as st:
         n = int(task)
         lane = _task(st, n)
-        if lane["status"] in (LANDED, REOPENED):
-            raise RunError("task %d has landed; fix it with a new task instead (FL9.2)" % n)
+        if lane["status"] == FINISHED:
+            raise RunError("task %d has finished; fix it with a new task instead (FL9.2)" % n)
         saved = None
-        if lane.get("path") and os.path.isdir(lane["path"]):
-            if _serial_lane(st, lane):
-                _check_checkout(st)
-            else:
-                _check_lane(st, lane)
-            saved = _salvage(st, lane["path"], "task-%d" % n, now)
-        note, shas = _serial_commits_note(st, lane, n)
+        if lane.get("start"):
+            _check_checkout(st)
+            saved = _salvage(st, st["checkout"], "task-%d" % n, now)
+        note, shas = _commits_note(st, lane, n)
         if note:
             st["tasks"][str(n)]["commits_on_branch"] = shas
             _ev(st, {"ev": "ruling", "task": n, "ruling": "restart after commits on the run branch",
                      "summary": _clip("task %d restarts; %s" % (n, note))}, now)
-        cleanup = _remove_lane(st, lane, drop_branch=False)
-        kept, kept_shas = _retire_branch(st, lane, n) if cleanup is None else (lane.get("branch"), [])
-        if kept_shas:
-            _ev(st, {"ev": "ruling", "task": n, "ruling": "attempt %d kept on %s" % (lane["attempt"], _clip(kept, 60)),
-                     "summary": _clip("restart; commits %s kept" % ",".join(kept_shas))}, now)
         new = _new_lane(lane["attempt"] + 1, keep=None if reset_limits else lane)
         # a blocker this restart clears no longer belongs in the PR (temper_pr reads this list)
         cleared = list(lane.get("cleared_blockers") or [])
@@ -827,34 +742,8 @@ def restart_task(cwd, run_id, task, reset_limits=False, ruling=None, now=None):
         if reset_limits:
             _ev(st, {"ev": "ruling", "task": n, "ruling": "limits reset for task %d" % n,
                      "summary": _clip(ruling)}, now)
-        return {"task": n, "attempt": lane["attempt"] + 1, "saved": saved, "cleanup": cleanup,
-                "commits_on_branch": shas, "kept_branch": kept if kept_shas else None, "kept_shas": kept_shas,
+        return {"task": n, "attempt": lane["attempt"] + 1, "saved": saved, "commits_on_branch": shas,
                 "limits_reset": bool(reset_limits)}
-
-
-def hold(cwd, run_id, tasks=None, now=None):
-    """Redirect (FL9.2): nothing new starts; held lanes may finish but never land."""
-    with _locked(cwd, run_id) as st:
-        if tasks:
-            for n in tasks:
-                _task(st, n)["held"] = True
-        else:
-            st["hold"] = True
-            for lane in st["tasks"].values():
-                if lane["status"] in (RUNNING, FINISHED):
-                    lane["held"] = True
-        _ev(st, {"ev": "redirect", "classification": "spec change"}, now)
-        return {"hold": st["hold"], "held": sorted(int(k) for k, v in st["tasks"].items() if v.get("held"))}
-
-
-def release(cwd, run_id, tasks=None):
-    with _locked(cwd, run_id) as st:
-        targets = [str(int(n)) for n in tasks] if tasks else list(st["tasks"])
-        for k in targets:
-            st["tasks"][k]["held"] = False
-        if not tasks:
-            st["hold"] = False
-        return {"hold": st["hold"], "held": sorted(int(k) for k, v in st["tasks"].items() if v.get("held"))}
 
 
 # --- commits (BU7) -----------------------------------------------------------
@@ -933,7 +822,7 @@ def commit_task(cwd, run_id, task, kind, subject, paths, round_=None, fixes_run=
         if isinstance(tag, int):
             lane = _task(st, tag)
             if lane["status"] not in OPEN:
-                raise RunError("task %d has no open lane (status %s); start it with `temper_run.py start %s %d`"
+                raise RunError("task %d is not running (status %s); start it with `temper_run.py start %s %d`"
                                % (tag, lane["status"], run_id, tag))
             where = _where(st, lane)
         else:
@@ -1034,7 +923,8 @@ def _run_cmd(cmd, cwd, timeout):
 def _acc_snapshot(st, n):
     lane = _task(st, n)
     if lane["status"] not in OPEN:
-        raise RunError("task %d has no open lane (status %s)" % (n, lane["status"]))
+        raise RunError("task %d is not running (status %s); start it with `temper_run.py start %s %d`"
+                       % (n, lane["status"], st["run"], n))
     t = _plan_task(st, n)
     if not t["acceptance"]:
         raise RunError("task %d has no acceptance commands; add them to the plan's fenced Acceptance block" % n)
@@ -1059,19 +949,19 @@ def _acc_record(st, snap, total, failed, now=None):
     n = snap["task"]
     lane = _task(st, n)
     if lane["attempt"] != snap["attempt"] or lane["status"] not in OPEN:
-        raise RunError("task %d's lane changed while acceptance ran (now %s, attempt %d); run "
+        raise RunError("task %d changed while acceptance ran (now %s, attempt %d); run "
                        "`temper_run.py accept %s %d` again" % (n, lane["status"], lane["attempt"], st["run"], n))
     head = _out(snap["cwd"], "rev-parse", "HEAD") if os.path.isdir(snap["cwd"]) else None
     if head != snap["head"]:
         return {"task": n, "ok": False, "discarded": True, "exit": None, "command": None, "output": "",
-                "blocker": None, "note": "a commit landed while acceptance ran; the result is stale and was "
+                "blocker": None, "note": "a commit was made while acceptance ran; the result is stale and was "
                                          "discarded; run `temper_run.py accept %s %d` again" % (st["run"], n)}
     if _tree_hash(snap["cwd"]) != snap["tree"]:
         # the tree changed while the commands ran: the result is for no single tree, so no pass
         lane["acc_ok"], lane["acc_tree"] = False, None
         return {"task": n, "ok": False, "discarded": True, "exit": None, "command": None, "output": "",
-                "blocker": None, "note": "the lane's files changed while acceptance ran (a command or another "
-                                         "process edited them); the result was discarded; leave the lane alone "
+                "blocker": None, "note": "the task's files changed while acceptance ran (a command or another "
+                                         "process edited them); the result was discarded; leave the files alone "
                                          "and run `temper_run.py accept %s %d` again" % (st["run"], n)}
     code = failed[1] if failed else 0
     _ev(st, {"ev": "acceptance", "task": n, "exit": code, "duration": round(total, 3),
@@ -1103,7 +993,7 @@ def run_acceptance(cwd, run_id, task, now=None):
 
 def _block(st, n, summary, now=None):
     lane = _task(st, n)
-    note, shas = _serial_commits_note(st, lane, n)
+    note, shas = _commits_note(st, lane, n)
     lane["status"] = BLOCKED
     if shas:
         lane["commits_on_branch"] = shas
@@ -1119,32 +1009,21 @@ def block_task(cwd, run_id, task, summary, now=None):
 
 
 def reviewed(cwd, run_id, task, round_, open_defects, now=None):
-    """Store the reviewed diff's patch-id; after round 2 an open real defect is a
-    blocker (BU4.1). A reopened task is accepted again here (BU6.3)."""
+    """Record a review round; after round 2 an open real defect is a blocker (BU4.1)."""
     with _locked(cwd, run_id) as st:
         n = int(task)
         lane = _task(st, n)
         if lane["status"] not in OPEN:
-            raise RunError("task %d has no open lane (status %s)" % (n, lane["status"]))
+            raise RunError("task %d is not running (status %s); start it with `temper_run.py start %s %d`"
+                           % (n, lane["status"], run_id, n))
         if round_ < 1:
             raise RunError("review rounds start at 1; pass --round 1 for the first review")
         lane["rounds"] = max(lane["rounds"], round_)
         res = {"task": n, "round": round_, "open": open_defects, "blocker": None,
-               "fix_round": open_defects > 0 and round_ < MAX_REVIEW_ROUNDS, "status": lane["status"]}
-        if lane["status"] == REOPENED:
-            lane["re_review"] = open_defects > 0
-        else:
-            where = _where(st, lane)
-            lane["reviewed_patch_id"] = _patch_id(where, lane["start"], "HEAD")
-            lane["re_review"] = False
+               "fix_round": open_defects > 0 and round_ < MAX_REVIEW_ROUNDS}
         if open_defects > 0 and round_ >= MAX_REVIEW_ROUNDS:
             res["blocker"] = _block(st, n, "review cap: %d real defect(s) open after %d rounds"
                                     % (open_defects, round_), now)
-        elif lane["status"] == REOPENED and open_defects == 0:
-            if lane.get("acc_ok"):
-                lane["status"] = LANDED
-            else:
-                res["note"] = "acceptance has not passed since the task reopened; run `temper_run.py accept`"
         res["status"] = lane["status"]
         return res
 
@@ -1175,7 +1054,11 @@ def reviewer_unavailable(cwd, run_id, task, now=None):
 
 
 def finish_task(cwd, run_id, task, now=None):
-    """Mark the lane done (review passed, or trivial tier) and ready to land."""
+    """A task's last step (BU6): the run checkout is clean, the task has commits, and
+    its latest commit has a clean tamper scan or acknowledged flags (RV8). With the
+    tamper gate on, a scan is required; an open or stale scan always refuses.
+    Records `finish`; a finished task stays finished."""
+    now = _now(now)
     with _locked(cwd, run_id) as st:
         n = int(task)
         lane = _task(st, n)
@@ -1183,165 +1066,27 @@ def finish_task(cwd, run_id, task, now=None):
             raise RunError("task %d is %s, not running; nothing to finish" % (n, lane["status"]))
         where = _where(st, lane)
         if not _is_clean(where):
-            raise RunError("lane %s has uncommitted changes; commit them with `temper_run.py commit` first" % where)
-        if _out(where, "rev-parse", "HEAD") == lane["start"]:
+            raise RunError("the run checkout %s has uncommitted changes; commit them with `temper_run.py commit` "
+                           "first" % where)
+        head = _out(where, "rev-parse", "HEAD")
+        if head == lane["start"]:
             raise RunError("task %d has no commits; commit the worker's changes with `temper_run.py commit` first" % n)
-        if not lane["reviewed_patch_id"]:  # trivial tier: the committed diff is the baseline
-            lane["reviewed_patch_id"] = _patch_id(where, lane["start"], "HEAD")
-        lane.update(status=FINISHED, t_end=_now(now))
-        return {"task": n, "status": FINISHED}
-
-
-# --- landing (BU6) -----------------------------------------------------------
-
-def _changed_files(cwd, base, include_worktree=False):
-    files = set(os.fsdecode(x) for x in _git(cwd, "diff", "--name-only", "-z", base, "HEAD").stdout.split(b"\0"))
-    if include_worktree:
-        files |= {p for _, p in _status(cwd)}
-    return {f for f in files if f}
-
-
-def _land(st, now=None):
-    now = _now(now)
-    order = [t["id"] for t in _plan(st)]
-    co = st["checkout"]
-    results = []
-    if st.get("hold"):
-        return results
-    finished = [n for n in order
-                if st["tasks"].get(str(n), {}).get("status") == FINISHED and not st["tasks"][str(n)].get("held")]
-    if not finished:
-        return results
-    reopened = sorted(int(k) for k, v in st["tasks"].items() if v["status"] == REOPENED)
-    if reopened:  # its acceptance and re-review run on the run tip: nothing moves it meanwhile
-        return [{"task": finished[0], "landed": False, "waiting": "task %d reopened" % reopened[0]}]
-    _check_checkout(st)
-    if not _is_clean(co):
-        raise RunError("the run checkout %s is not clean; run `temper_run.py resume %s` to save and clear it"
-                       % (co, st["run"]))
-    for n in finished:  # RV8: the last scan must cover the lane's HEAD, and leave nothing open
-        lane = st["tasks"][str(n)]
         tam = lane.get("tamper") or {}
-        scan = "`temper_run.py tamper %s %d`" % (st["run"], n)
+        scan = "`temper_run.py tamper %s %d`" % (run_id, n)
         if st.get("tamper_gate") and not tam:
-            raise RunError("task %d was never tamper-scanned; run %s before landing" % (n, scan))
-        path = st["checkout"] if _serial_lane(st, lane) else lane.get("path")
-        head = _out(path, "rev-parse", "HEAD") if tam and path and os.path.isdir(path) else None
+            raise RunError("task %d was never tamper-scanned; run %s before finishing" % (n, scan))
         if tam and tam.get("head") != head:
             raise RunError("task %d has commits after its last tamper scan (scanned %s, now %s); run %s again"
-                           % (n, str(tam.get("head"))[:12], str(head)[:12], scan))
+                           % (n, str(tam.get("head"))[:12], head[:12], scan))
         if tam.get("open"):
-            raise RunError("task %d has open tamper flags (%s); have the worker revert the edit and run "
-                           "`temper_run.py tamper %s %d` again, or accept it with "
-                           "`temper_run.py tamper-ack %s %d --ruling <why>`"
+            raise RunError("task %d has open tamper flags (%s); have the worker revert the edit and run %s again, "
+                           "or accept it with `temper_run.py tamper-ack %s %d --ruling <why>`"
                            % (n, ", ".join("%s %s" % (f["kind"], f["path"]) for f in tam.get("flags", [])[:3]),
-                              st["run"], n, st["run"], n))
-    for n in finished:
-        lane = st["tasks"][str(n)]
-        serial = _serial_lane(st, lane)
-        rebase = []
-        if not serial:
-            _check_lane(st, lane)
-            mine = _changed_files(lane["path"], lane["start"])
-            wait_for = None
-            for m in order:  # BU6.2: files actually changed, against lanes still running
-                other = st["tasks"].get(str(m), {})
-                if m == n or other.get("status") != RUNNING or _serial_lane(st, other) \
-                        or not other.get("path") or not os.path.isdir(other["path"]):
-                    continue
-                if mine & _changed_files(other["path"], other["start"], include_worktree=True):
-                    if order.index(m) < order.index(n):
-                        wait_for = m
-                        break
-                    rebase.append({"task": m, "action": "rebase",
-                                   "reason": "changed files overlap task %d, which lands first" % n})
-            if wait_for is not None:
-                results.append({"task": n, "landed": False, "waiting_for": wait_for,
-                                "reason": "changed files overlap running task %d" % wait_for})
-                break  # plan order: later finished lanes wait too
-        before = _out(co, "rev-parse", "HEAD")
-        diff_head = None
-        if serial:
-            base = lane["start"]
-        elif not (lane.get("land_base") and _is_ancestor(co, lane["land_base"], before)) and \
-                _is_ancestor(co, lane["branch"], before):
-            # Already on the tip as-is (fast-forwarded, then a crash before the state was
-            # saved): the landed diff is exactly the lane's own commits.
-            base, diff_head = lane["start"], _out(co, "rev-parse", lane["branch"])
-        else:
-            if not lane.get("land_base") or not _is_ancestor(co, lane["land_base"], before):
-                lane["land_base"] = before
-                _save(st)
-            base = lane["land_base"]
-            # BU6.2 re-base: replay the lane on the tip; commits already there are skipped.
-            proc = _git(lane["path"], "rebase", "-q", before, check=False)
-            if proc.returncode != 0:
-                conflict = os.path.isdir(_git_path(lane["path"], "rebase-merge")) or \
-                    os.path.isdir(_git_path(lane["path"], "rebase-apply"))
-                why = (_text(proc.stderr or proc.stdout).strip().splitlines() or ["no output"])[-1]
-                if conflict:
-                    _git(lane["path"], "rebase", "--abort", check=False)
-                if not conflict or _current_branch(lane["path"]) != lane["branch"]:
-                    # Not a conflict (dirty tree, hook, index lock ...): keep everything, stop.
-                    if _current_branch(lane["path"]) == lane["branch"]:
-                        saved = _salvage(st, lane["path"], "task-%d" % n, now)
-                    else:
-                        saved = None
-                    raise RunError("task %d could not be re-based onto the run tip, and not because of a conflict "
-                                   "(%s)%s; fix that in %s, then run `temper_run.py land %s` again"
-                                   % (n, why, "; stray edits saved to %s" % saved if saved else "",
-                                      lane["path"], st["run"]))
-                saved = _salvage(st, lane["path"], "task-%d" % n, now)  # untracked files survive the abort
-                cleanup = _remove_lane(st, lane, drop_branch=False)
-                kept, kept_shas = _retire_branch(st, lane, n) if cleanup is None else (lane["branch"], [])
-                st["tasks"][str(n)] = _new_lane(lane["attempt"] + 1, keep=lane)
-                _ev(st, {"ev": "ruling", "task": n, "ruling": "re-base conflict: re-run from run tip",
-                         "summary": _clip("task %d re-runs (limits kept); commits %s kept on %s"
-                                          % (n, ",".join(kept_shas) or "-", kept))}, now)
-                _save(st)
-                results.append({"task": n, "landed": False, "conflict": True, "action": "rerun",
-                                "cleanup": cleanup, "rebase": rebase, "kept_branch": kept, "kept_shas": kept_shas,
-                                "saved": saved})
-                continue
-            _git(co, "merge", "-q", "--ff-only", lane["branch"])
-        after = _out(co, "rev-parse", "HEAD")
-        match = _patch_id(co, base, diff_head or after) == lane["reviewed_patch_id"]
-        res = {"task": n, "landed": True, "sha": after, "patch_id_match": match, "re_review": not match,
-               "rebase": rebase}
-        lane.update(landed_sha=after, re_review=not match, landed_base=base, land_base=None)
-        if match:
-            lane["status"] = LANDED
-        else:
-            # BU6.3: the base moved and changed the result. The task reopens on the run
-            # branch; acceptance re-runs and the changed hunks get a re-review.
-            lane.update(status=REOPENED, acc_ok=None)
-            res.update(reopened=True, review_range="%s..%s" % (base, after))
-        _ev(st, {"ev": "land", "task": n, "lane": _clip(lane["branch"]), "patch_id_match": match,
-                 "re_review": not match}, now)
+                              scan, run_id, n))
+        lane.update(status=FINISHED, t_end=now)
         st["build_end"] = now
-        if not serial:
-            res["cleanup"] = _remove_lane(st, lane)
-        _save(st)
-        results.append(res)
-        if not match:
-            break  # the reopened task's acceptance and re-review need a still tip
-    return results
-
-
-def _post_land(cwd, run_id, results, now=None):
-    """Re-run acceptance for reopened tasks, outside the state lock."""
-    for r in results:
-        if r.get("reopened"):
-            acc = run_acceptance(cwd, run_id, r["task"], now)
-            r["acceptance"] = {k: acc[k] for k in ("ok", "exit", "command", "blocker")}
-    return results
-
-
-def land(cwd, run_id, now=None):
-    """Land finished lanes one at a time, in plan order, as linear commits on the run tip."""
-    with _locked(cwd, run_id) as st:
-        results = _land(st, now)
-    return {"landed": _post_land(cwd, run_id, results, now)}
+        _ev(st, {"ev": "finish", "task": n}, now)
+        return {"task": n, "status": FINISHED, "sha": head}
 
 
 # --- warm resume (BU8) -------------------------------------------------------
@@ -1390,8 +1135,9 @@ def _salvage(st, where, label, now):
 
 
 def resume(cwd, run_id, mode=None, now=None):
-    """Recover a stopped or crashed run (BU8): abort an interrupted landing, save
-    and clear uncommitted edits, keep landed tasks, re-land valid lane commits."""
+    """Recover a stopped or crashed run (BU8): save and clear uncommitted edits in the
+    run checkout, abort a half-done merge or cherry-pick, keep finished tasks finished;
+    a running task resumes from its last commit."""
     with _locked(cwd, run_id) as st:
         co = st["checkout"]
         live = os.path.exists(temper_record.live_path(run_id, st["root"]))
@@ -1418,71 +1164,30 @@ def resume(cwd, run_id, mode=None, now=None):
             if p:
                 saved.append(p)
         if os.path.exists(_git_path(co, "CHERRY_PICK_HEAD")) or os.path.isdir(_git_path(co, "sequencer")):
-            _git(co, "cherry-pick", "--abort", check=False)  # a partial landing is undone, then re-landed
+            _git(co, "cherry-pick", "--abort", check=False)
         if os.path.exists(_git_path(co, "MERGE_HEAD")):
             _git(co, "merge", "--abort", check=False)
-        _git(co, "worktree", "prune", check=False)
         p = _salvage(st, co, "checkout", now)  # anything an abort left behind
         if p:
             saved.append(p)
         _adopt_committed_plan(st, now)
-        tasks = _plan(st)
-        by_id = {t["id"]: t for t in tasks}
-        relanded, replanned, resumed = [], [], []
-        for t in tasks:
-            n = t["id"]
-            lane = st["tasks"].setdefault(str(n), _new_lane())
-            if lane["status"] not in (RUNNING, FINISHED):
-                continue
-            if not _serial_lane(st, lane):
-                if not _branch_exists(co, lane["branch"]):
-                    st["tasks"][str(n)] = _new_lane(lane["attempt"] + 1, keep=lane)
-                    continue
-                if not os.path.isdir(lane["path"]):
-                    proc = _git(co, "worktree", "add", "-q", lane["path"], lane["branch"], check=False)
-                    if proc.returncode != 0:
-                        raise WorktreeUnavailable(
-                            "cannot re-create worktree %s for task %d; allow `git worktree add` for this session "
-                            "(outside the sandbox, harness HA6) and resume again" % (lane["path"], n))
-                head_name = _git_path(lane["path"], os.path.join("rebase-merge", "head-name"))
-                if os.path.exists(head_name):
-                    with open(head_name, encoding="utf-8", errors="replace") as fh:
-                        if fh.read().strip() == "refs/heads/" + lane["branch"]:
-                            _git(lane["path"], "rebase", "--abort", check=False)
-                _check_lane(st, lane)
-                p = _salvage(st, lane["path"], "task-%d" % n, now)
-                if p:
-                    saved.append(p)
-            where = _where(st, lane)
-            ahead = _out(where, "rev-list", "--count", "%s..HEAD" % lane["start"]) != "0"
-            if lane["status"] == FINISHED and ahead:
-                if all(dd in by_id for dd in t["depends"]) and all(
-                        st["tasks"].get(str(dd), {}).get("status") == LANDED for dd in t["depends"]):
-                    relanded.append(n)
-                else:
-                    lane["status"] = REPLAN
-                    replanned.append(n)
-                    _ev(st, {"ev": "ruling", "task": n, "ruling": "lane commits no longer valid: re-plan",
-                             "summary": _clip("task %d's lane commits do not fit the plan; re-plan it (BU8.4)" % n)}, now)
-            else:
-                lane["status"] = RUNNING
-                resumed.append(n)
-        landed = sorted(int(k) for k, v in st["tasks"].items() if v["status"] == LANDED)
-        summary = "%s; %d landed, %d to re-land, %d saved patch(es)" % (
-            "live log" if live else "state", len(landed), len(relanded), len(saved))
+        resumed = []
+        for t in _plan(st):
+            lane = st["tasks"].setdefault(str(t["id"]), _new_lane())
+            if lane["status"] == RUNNING:
+                resumed.append(t["id"])  # from its last commit: its commits stay on the run branch
+        finished = sorted(int(k) for k, v in st["tasks"].items() if v["status"] == FINISHED)
+        summary = "%s; %d finished, %d resumed, %d saved patch(es)" % (
+            "live log" if live else "state", len(finished), len(resumed), len(saved))
         _ev(st, {"ev": "resume", "mode": mode, "from": _clip(summary)}, now)
-        results = _land(st, now) if relanded else []
-    results = _post_land(cwd, run_id, results, now)
-    return {"mode": mode, "landed": landed, "relanded": [r for r in results if r.get("landed")],
-            "land_results": results, "replan": replanned, "resume": resumed, "saved": saved,
-            "merge": merge}
+    return {"mode": mode, "finished": finished, "resume": resumed, "saved": saved, "merge": merge}
 
 
 # --- speedup (BU6.4) and run end ---------------------------------------------
 
 def speedup(st):
     durs = [v["t_end"] - v["t_start"] for v in st["tasks"].values()
-            if v["status"] in (LANDED, REOPENED) and v.get("t_start") is not None and v.get("t_end") is not None]
+            if v["status"] == FINISHED and v.get("t_start") is not None and v.get("t_end") is not None]
     if not durs or st.get("build_start") is None or st.get("build_end") is None:
         return None
     wall = st["build_end"] - st["build_start"]
@@ -1648,10 +1353,10 @@ def status(cwd, run_id):
             "explain": cfg.get("explain"), "docs_root": cfg.get("docs_root"),
             "plan_sha256": st.get("plan_sha256"),
             "config_base": _config_base(st), "plan": st["plan"], "gear": st.get("gear"), "lanes": effective_lanes(st),
-            "serial": st.get("serial"), "hold": st.get("hold"),
+            "serial": st.get("serial"),
             "tasks": {k: {"status": v["status"], "path": v.get("path"), "branch": v.get("branch"),
                           "attempt": v["attempt"], "rounds": v["rounds"], "acc_fails": len(v["acc_fails"]),
-                          "dispatch_failures": v["dispatch_failures"], "held": v.get("held", False),
+                          "dispatch_failures": v["dispatch_failures"],
                           "blocker": v.get("blocker"), "commits_on_branch": v.get("commits_on_branch", [])}
                       for k, v in st["tasks"].items()},
             "speedup": speedup(st)}
@@ -1943,7 +1648,8 @@ def _review_target(st, task):
     n = int(task)
     lane = _task(st, n)
     if lane["status"] not in OPEN:
-        raise RunError("task %d has no open lane (status %s)" % (n, lane["status"]))
+        raise RunError("task %d is not running (status %s); start it with `temper_run.py start %s %d`"
+                       % (n, lane["status"], st["run"], n))
     return n, _where(st, lane), lane["start"], st["base"]
 
 
@@ -1951,7 +1657,7 @@ def tamper_check(cwd, run_id, task, allow=(), approval=None, now=None, ruling=No
     """Tamper-scan a task's committed diff (or the whole change, for 'final').
 
     Tamper flags don't go through disposition. An open flag on a task blocks
-    landing that lane until a re-scan of the task's diff is clean (the worker
+    finishing it until a re-scan of the task's diff is clean (the worker
     reverted or fixed it) or the orchestrator accepts it with `tamper-ack` (a
     ruling). Every scan of a task, and any flagged final scan, is recorded as a
     `tamper` event (kind `clean` when nothing is flagged)."""
@@ -2176,7 +1882,7 @@ def merge_scope(cwd, run_id, merge=None, now=None):
     was disposed, move the run's base to the merge commit, so final review,
     `tamper final` and final dispose cover only the run's own work since it. A ruling.
 
-    Refuses unless: the merge's first parent is the current run base (so no landed
+    Refuses unless: the merge's first parent is the current run base (so no committed
     work is skipped: a follow-up merges before its tasks); the merge introduced
     nothing beyond a clean auto-merge outside the reviewed --area files; and
     dispose-merge.json reviewed this merge and has no open real defect."""
@@ -2422,7 +2128,7 @@ def main(argv=None):
     p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
     p.add_argument("--no-accept-gate", action="store_true",
                    help="allow task commits without a passing acceptance run on the same tree (BU3.3)")
-    for name in ("next", "land", "status"):
+    for name in ("next", "status"):
         sub.add_parser(name).add_argument("run")
     for name in ("start", "accept", "finish", "restart", "reviewer-unavailable"):
         q = sub.add_parser(name)
@@ -2431,10 +2137,6 @@ def main(argv=None):
         if name == "restart":
             q.add_argument("--reset-limits", action="store_true")
             q.add_argument("--ruling", default=None)
-    for name in ("hold", "release"):
-        q = sub.add_parser(name)
-        q.add_argument("run")
-        q.add_argument("--task", type=int, action="append", default=[])
     p = sub.add_parser("commit")
     p.add_argument("run")
     p.add_argument("task")
@@ -2542,18 +2244,12 @@ def main(argv=None):
             r = block_task(cwd, a.run, a.task, a.summary)
         elif c == "finish":
             r = finish_task(cwd, a.run, a.task)
-        elif c == "land":
-            r = land(cwd, a.run)
         elif c == "restart":
             r = restart_task(cwd, a.run, a.task, a.reset_limits, a.ruling)
         elif c == "dispatch-failed":
             r = dispatch_failed(cwd, a.run, a.task, a.kind)
         elif c == "reviewer-unavailable":
             r = reviewer_unavailable(cwd, a.run, a.task)
-        elif c == "hold":
-            r = hold(cwd, a.run, a.task or None)
-        elif c == "release":
-            r = release(cwd, a.run, a.task or None)
         elif c == "resume":
             r = resume(cwd, a.run, a.mode)
         elif c == "end":
@@ -2593,7 +2289,7 @@ def main(argv=None):
             r = {"lanes_on": lanes_on(cwd)}
     except RunError as exc:
         print("error: %s" % exc, file=sys.stderr)
-        return 3 if isinstance(exc, WorktreeUnavailable) else 2
+        return 2
     print(json.dumps(r, indent=1, sort_keys=True))
     if c == "accept" and not r.get("ok"):
         return 1

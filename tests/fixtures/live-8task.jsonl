@@ -10,13 +10,13 @@
 {"t": 163.0, "ev": "dispatch", "task": 1, "role": "reviewer", "tier": "trivial", "model": "opus", "attempt": 1, "duration": 26.0, "tokens_in": 8000, "tokens_out": 900, "outcome": "ok", "v": 1}
 {"t": 190.0, "ev": "verdict", "task": 1, "findings": [], "v": 1}
 {"t": 220.0, "ev": "commit", "task": 1, "sha": "abc00011234", "v": 1}
-{"t": 221.0, "ev": "land", "task": 1, "lane": "L1", "patch_id_match": true, "re_review": false, "v": 1}
+{"t": 221.0, "ev": "finish", "task": 1, "v": 1}
 {"t": 260.0, "ev": "dispatch", "task": 2, "role": "builder", "tier": "standard", "model": "sonnet", "effort": "medium", "attempt": 1, "duration": 42.25, "tokens_in": 12200, "tokens_out": 3002, "outcome": "ok", "v": 1}
 {"t": 310.0, "ev": "acceptance", "task": 2, "exit": 0, "duration": 5.5, "v": 1}
 {"t": 313.0, "ev": "dispatch", "task": 2, "role": "reviewer", "tier": "standard", "model": "opus", "attempt": 1, "duration": 27.0, "tokens_in": 8000, "tokens_out": 900, "outcome": "ok", "v": 1}
 {"t": 340.0, "ev": "verdict", "task": 2, "findings": [{"id": "F2", "location": "src/mod2.py:12", "evidence_ok": true, "where": "changed", "effect": "behaviour", "severity": "med", "outcome": "fix", "summary": "Missing null check on session token number 2"}], "v": 1}
 {"t": 370.0, "ev": "commit", "task": 2, "sha": "abc00021234", "v": 1}
-{"t": 371.0, "ev": "land", "task": 2, "lane": "L0", "patch_id_match": true, "re_review": false, "v": 1}
+{"t": 371.0, "ev": "finish", "task": 2, "v": 1}
 {"t": 410.0, "ev": "dispatch", "task": 3, "role": "builder", "tier": "standard", "model": "sonnet", "effort": "medium", "attempt": 1, "duration": 43.25, "tokens_in": 12300, "tokens_out": 3003, "outcome": "fail", "v": 1}
 {"t": 460.0, "ev": "acceptance", "task": 3, "exit": 1, "duration": 5.5, "v": 1}
 {"t": 461.0, "ev": "dispatch", "task": 3, "role": "builder", "tier": "standard", "model": "sonnet", "effort": "high", "attempt": 2, "resumed": true, "duration": 33.1, "tokens_in": 9000, "tokens_out": 2100, "outcome": "ok", "v": 1}
@@ -24,38 +24,38 @@
 {"t": 508.0, "ev": "dispatch", "task": 3, "role": "reviewer", "tier": "standard", "model": "opus", "attempt": 1, "duration": 28.0, "tokens_in": 8000, "tokens_out": 900, "outcome": "ok", "v": 1}
 {"t": 535.0, "ev": "verdict", "task": 3, "findings": [], "v": 1}
 {"t": 565.0, "ev": "commit", "task": 3, "sha": "abc00031234", "v": 1}
-{"t": 566.0, "ev": "land", "task": 3, "lane": "L1", "patch_id_match": true, "re_review": false, "v": 1}
+{"t": 566.0, "ev": "finish", "task": 3, "v": 1}
 {"t": 605.0, "ev": "dispatch", "task": 4, "role": "builder", "tier": "complex", "model": "sonnet", "effort": "medium", "attempt": 1, "duration": 44.25, "tokens_in": 12400, "tokens_out": 3004, "outcome": "ok", "v": 1}
 {"t": 655.0, "ev": "acceptance", "task": 4, "exit": 0, "duration": 5.5, "v": 1}
 {"t": 658.0, "ev": "dispatch", "task": 4, "role": "reviewer", "tier": "complex", "model": "opus", "attempt": 1, "duration": 29.0, "tokens_in": 8000, "tokens_out": 900, "outcome": "ok", "v": 1}
 {"t": 685.0, "ev": "verdict", "task": 4, "findings": [{"id": "F4", "location": "src/mod4.py:14", "evidence_ok": true, "where": "changed", "effect": "behaviour", "severity": "med", "outcome": "fix", "summary": "Missing null check on session token number 4"}], "v": 1}
 {"t": 715.0, "ev": "commit", "task": 4, "sha": "abc00041234", "v": 1}
-{"t": 716.0, "ev": "land", "task": 4, "lane": "L0", "patch_id_match": true, "re_review": false, "v": 1}
+{"t": 716.0, "ev": "finish", "task": 4, "v": 1}
 {"t": 755.0, "ev": "dispatch", "task": 5, "role": "builder", "tier": "standard", "model": "sonnet", "effort": "medium", "attempt": 1, "duration": 45.25, "tokens_in": 12500, "tokens_out": 3005, "outcome": "ok", "v": 1}
 {"t": 805.0, "ev": "acceptance", "task": 5, "exit": 0, "duration": 5.5, "v": 1}
 {"t": 807.0, "ev": "tamper", "task": 5, "paths": ["tests/test_a5.py"], "kind": "skip", "v": 1}
 {"t": 808.0, "ev": "dispatch", "task": 5, "role": "reviewer", "tier": "standard", "model": "opus", "attempt": 1, "duration": 30.0, "tokens_in": 8000, "tokens_out": 900, "outcome": "ok", "v": 1}
 {"t": 835.0, "ev": "verdict", "task": 5, "findings": [], "v": 1}
 {"t": 865.0, "ev": "commit", "task": 5, "sha": "abc00051234", "v": 1}
-{"t": 866.0, "ev": "land", "task": 5, "lane": "L1", "patch_id_match": true, "re_review": false, "v": 1}
+{"t": 866.0, "ev": "finish", "task": 5, "v": 1}
 {"t": 905.0, "ev": "dispatch", "task": 6, "role": "builder", "tier": "standard", "model": "sonnet", "effort": "medium", "attempt": 1, "duration": 46.25, "tokens_in": 12600, "tokens_out": 3006, "outcome": "ok", "v": 1}
 {"t": 955.0, "ev": "acceptance", "task": 6, "exit": 0, "duration": 5.5, "v": 1}
 {"t": 958.0, "ev": "dispatch", "task": 6, "role": "reviewer", "tier": "standard", "model": "opus", "attempt": 1, "duration": 31.0, "tokens_in": 8000, "tokens_out": 900, "outcome": "ok", "v": 1}
 {"t": 985.0, "ev": "verdict", "task": 6, "findings": [{"id": "F6", "location": "src/mod6.py:16", "evidence_ok": true, "where": "changed", "effect": "behaviour", "severity": "med", "outcome": "fix", "summary": "Missing null check on session token number 6"}], "v": 1}
 {"t": 1015.0, "ev": "commit", "task": 6, "sha": "abc00061234", "v": 1}
-{"t": 1016.0, "ev": "land", "task": 6, "lane": "L0", "patch_id_match": true, "re_review": false, "v": 1}
+{"t": 1016.0, "ev": "finish", "task": 6, "v": 1}
 {"t": 1055.0, "ev": "dispatch", "task": 7, "role": "builder", "tier": "trivial", "model": "sonnet", "effort": "medium", "attempt": 1, "duration": 47.25, "tokens_in": 12700, "tokens_out": 3007, "outcome": "ok", "v": 1}
 {"t": 1105.0, "ev": "acceptance", "task": 7, "exit": 0, "duration": 5.5, "v": 1}
 {"t": 1108.0, "ev": "dispatch", "task": 7, "role": "reviewer", "tier": "trivial", "model": "opus", "attempt": 1, "duration": 32.0, "tokens_in": 8000, "tokens_out": 900, "outcome": "ok", "v": 1}
 {"t": 1135.0, "ev": "verdict", "task": 7, "findings": [], "v": 1}
 {"t": 1165.0, "ev": "commit", "task": 7, "sha": "abc00071234", "v": 1}
-{"t": 1166.0, "ev": "land", "task": 7, "lane": "L1", "patch_id_match": true, "re_review": false, "v": 1}
+{"t": 1166.0, "ev": "finish", "task": 7, "v": 1}
 {"t": 1205.0, "ev": "dispatch", "task": 8, "role": "builder", "tier": "standard", "model": "sonnet", "effort": "medium", "attempt": 1, "duration": 48.25, "tokens_in": 12800, "tokens_out": 3008, "outcome": "ok", "v": 1}
 {"t": 1255.0, "ev": "acceptance", "task": 8, "exit": 0, "duration": 5.5, "v": 1}
 {"t": 1258.0, "ev": "dispatch", "task": 8, "role": "reviewer", "tier": "standard", "model": "opus", "attempt": 1, "duration": 33.0, "tokens_in": 8000, "tokens_out": 900, "outcome": "ok", "v": 1}
 {"t": 1285.0, "ev": "verdict", "task": 8, "findings": [{"id": "F8", "location": "src/mod8.py:18", "evidence_ok": true, "where": "changed", "effect": "behaviour", "severity": "med", "outcome": "fix", "summary": "Missing null check on session token number 8"}], "v": 1}
 {"t": 1315.0, "ev": "commit", "task": 8, "sha": "abc00081234", "v": 1}
-{"t": 1316.0, "ev": "land", "task": 8, "lane": "L0", "patch_id_match": true, "re_review": false, "v": 1}
+{"t": 1316.0, "ev": "finish", "task": 8, "v": 1}
 {"t": 1355.0, "ev": "ruling", "task": 4, "ruling": "fix", "summary": "Older code inside the plan area", "v": 1}
 {"t": 1356.0, "ev": "stop", "task": 3, "condition": "repeat-failure", "recommended": "retry", "answer": "retry", "matched": true, "wait": 30, "v": 1}
 {"t": 1357.0, "ev": "alert", "kind": "human_action", "summary": "Rotate the staging key", "v": 1}

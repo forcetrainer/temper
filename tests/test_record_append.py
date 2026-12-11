@@ -144,7 +144,7 @@ class AppendTest(unittest.TestCase):
             {"ev": "alert", "summary": "dependency flagged"}, {"ev": "plan.amend", "summary": "split task"},
             {"ev": "spec.change", "path": "docs/temper/specs/flow.md", "summary": "clarify"},
             {"ev": "commit", "task": 2, "sha": "abc1234"},
-            {"ev": "land", "lane": "a", "patch_id_match": True, "re_review": False},
+            {"ev": "finish", "task": 2},
             {"ev": "defer", "kind": "issue", "issue": 12}, {"ev": "blocker", "summary": "x"},
             {"ev": "escalate", "from": "2", "to": "3", "reason": "design"},
             {"ev": "redirect", "classification": "bug"}, {"ev": "resume", "mode": "warm", "from": "task 4"},
@@ -155,6 +155,18 @@ class AppendTest(unittest.TestCase):
                 self.assertEqual(temper_record.validate_event(dict(ex, v=1, t=1.0)), [])
         schema_evs = {b["properties"]["ev"]["const"] for b in temper_record.load_schema()["oneOf"]}
         self.assertEqual(schema_evs, {e["ev"] for e in examples} | {"verdict", "dispatch"})
+
+
+    def test_finish_needs_its_task_and_land_is_rejected(self):
+        self.assertEqual(temper_record.validate_event({"ev": "finish", "task": 3, "v": 1, "t": 1.0}), [])
+        self.assertTrue(temper_record.validate_event({"ev": "finish", "v": 1, "t": 1.0}))
+        land = {"ev": "land", "task": 1, "lane": "a", "patch_id_match": True, "re_review": False}
+        self.assertTrue(temper_record.validate_event(dict(land, v=1, t=1.0)))
+        with temp_git_repo() as repo:
+            rid = new_run(repo)
+            proc = cli(repo, "append", rid, json.dumps(land))
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse(os.path.exists(os.path.join(repo, ".temper", "runs", rid, "live.jsonl")))
 
 
 class RunIdTest(unittest.TestCase):

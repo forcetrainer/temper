@@ -603,14 +603,9 @@ def compact_events(events, run_id, skipped=0):
             row = get_task(task_of(ev))
             if isinstance(ev.get("sha"), str):
                 row["_c"].append(_clip(ev["sha"], 40))
-        elif name == "land":
-            row = get_task(task_of(ev))
-            land = {}
-            _put(land, "lane", ev.get("lane"))
-            for src, dst in (("patch_id_match", "match"), ("re_review", "rereview")):
-                if isinstance(ev.get(src), bool):
-                    land[dst] = ev[src]
-            row["land"] = land
+        elif name == "finish":
+            if task_of(ev):
+                get_task(task_of(ev))["fin"] = True  # RC5: whether the task finished
         elif name == "resume":
             key = "resumes_" + str(ev.get("mode"))[:5]
             header[key] = header.get(key, 0) + 1
@@ -890,6 +885,8 @@ def render_lines(lines):
                 head += " verdict_retries=%s" % l["vretry"]
             if l.get("env"):
                 head += " env_failures=%s" % l["env"]
+            if l.get("fin"):
+                head += " finished"
             out.append(head)
             for i, a in enumerate(l.get("a", []), 1):
                 row = "  attempt %s: role=%s duration=%s" % (a.get("n", i), a.get("r", "?"), _secs(a.get("d")))
@@ -905,8 +902,6 @@ def render_lines(lines):
                 out.append("  tamper: %s %s" % (tm.get("kind", "?"), " ".join(tm.get("paths", []))))
             if l.get("commits"):
                 out.append("  commits: %s" % " ".join(l["commits"]))
-            if "land" in l:
-                out.append("  land: %s" % _dumps(l["land"]))
         elif k == "f":
             row = "  finding %s task=%s round=%s" % (l.get("id", "?"), l.get("task", 0), l.get("round", 1))
             for key in ("loc", "where", "effect", "sev", "out"):
@@ -976,7 +971,8 @@ FINDING_WHERE = ("branch", "plan-area", "outside")
 EFFECTS = ("behaviour", "test-quality", "style", "rule")
 SEVERITIES = ("high", "medium", "low")
 ALERT_KINDS = ("issue", "staged", "human_action", "reviewer", "preflight")
-# "spec change" is the form `temper_run.py hold` records (FL9.2); "spec-change" the skill's.
+# "spec-change" is the skill's form (FL9.2); "spec change" stays readable in records written before
+# `temper_run.py hold` was removed.
 REDIRECT_CLASSES = ("clarification", "spec-change", "spec change", "stop")
 ATTEMPT_PREFIXES = ("not run", "ran")  # second-family outcomes: "not run: <reason>", "ran: <n> finding(s)"
 
@@ -1098,7 +1094,7 @@ KEEP_RULES = {
                                n=_count, tr=_enum(*TIERS), m=_model, eff=_enum(*EFFORTS))),
         "a_n": _count, "retry": _count, "vretry": _count, "env": _count, "commits": _list_of(_sha), "c_n": _count,
         "tamper": _list_of(_dict_of(kind=_enum(), paths=_list_of(_path), n=_count)),
-        "land": _dict_of(lane=_hashed, match=_flag, rereview=_flag),
+        "fin": _flag,
     },
     "f": {
         "k": _enum("f"), "task": _count, "round": _count, "t": _count, "id": _enum(), "loc": _path, "ok": _flag,
