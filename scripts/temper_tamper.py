@@ -3,22 +3,41 @@
 
 Usage:
   temper_tamper.py scan --base REF [--head REF] [--approval SHA] [--run RUN_ID]
-                        [--allow PATH ...] [--task N] [--record] [--docs-root DIR]
+                        [--task N] [--record] [--docs-root DIR]
 
-Flags, in the diff base..head: a deleted test file; a newly skipped or disabled
-test; an edited or removed assertion in an existing test; a loosened numeric
-threshold; an edited acceptance command in a plan; and, with --approval, any
-edit to spec text (<docs_root>/specs/, docs_root read from temper.toml at
-the approval commit) since that commit. An edit to a path named by a recorded
-`plan.amend` or `spec.change` event (read from --run's live.jsonl) is not a
-flag; it is listed under "spec_changes", unless the file changed again after
-the amendment (the event's `blob`, added by temper_record). --allow exempts test paths the task
-owns. Exit 0 when nothing is flagged, 1 when something is, 2 on a usage error.
-Special-casing of test inputs in implementation code is not detected here.
+Two kinds of check, in the diff base..head (RV8):
+
+- Precise checks, never covered by the plan's Test changes: a new skip,
+  disable or focus marker, or test-runner config that deselects tests or lowers
+  a coverage threshold; a loosened numeric threshold; a change that hides a
+  diff; a changed or removed line of shared test code (helpers, set-up,
+  expected-data tables outside any one test; added lines are not flagged), except
+  when its class or file is deleted whole under `delete:`; an edited acceptance
+  command in a plan; and, with --approval, any edit to spec text
+  (<docs_root>/specs/, docs_root read from temper.toml at the approval commit)
+  since that commit.
+- Declared-change checks: a deleted test file, a test no longer defined (one
+  flag; the assertions inside it are not flagged again), and an edited or
+  removed assertion in an existing test, flagged only when the test is not in
+  the Test changes that apply (build BU1.7).
+
+With --run and --task, the Test changes are that task's in the run's pinned
+plan; with --run alone, every task's combined; without --run, none (every
+deletion and rewrite flags). Every flag carries `test` (its test name, or null)
+and `id`, a hash of its kind, path, test and whitespace-normalised line text.
+
+An edit to a path named by a recorded `plan.amend` or `spec.change` event (read
+from --run's live.jsonl) is not a flag; it is listed under "spec_changes",
+unless the file changed again after the amendment (the event's `blob`, added by
+temper_record). Exit 0 when nothing is flagged, 1 when something is, 2 on a
+usage error. Special-casing of test inputs in implementation code is not
+detected here.
 
 Python 3 standard library only.
 """
 
+import ast
+import hashlib
 import json
 import os
 import re
@@ -125,7 +144,7 @@ def _unquote(tok):
 
 
 def parse_diff(text):
-    """Return [{path, status, hunks:[(removed, added, old_start)]}] from `git diff -U0 --no-renames`."""
+    """Return [{path, status, hunks:[(removed, added, old_start, new_start)]}] from `git diff -U0 --no-renames`."""
     files, cur, hunk = [], None, None
     for line in text.split("\n"):
         if line.startswith("diff --git "):
@@ -148,8 +167,8 @@ def parse_diff(text):
         elif hunk is None and cur["path"] is None and line.startswith("--- a/"):
             cur["path"] = line[6:]
         elif line.startswith("@@"):
-            m = re.match(r"@@ -(\d+)", line)
-            hunk = ([], [], int(m.group(1)) if m else 0)
+            m = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)", line)
+            hunk = ([], [], int(m.group(1)) if m else 0, int(m.group(2)) if m else 0)
             cur["hunks"].append(hunk)
         elif hunk is not None and line.startswith("-"):
             hunk[0].append(line[1:])
@@ -228,6 +247,172 @@ def data_line_numbers(text):
         else:
             i += 1
     return marked
+
+
+# --- which test owns a line (BU1.7) ------------------------------------------
+
+PY_EXT = (".py",)
+JS_EXT = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts")
+GO_EXT = (".go",)
+JS_BLOCK_RE = re.compile(r"^\s*(x|f)?(it|test|describe)(\.\w+)*\s*\(")
+GO_TEST_RE = re.compile(r"^\s*func\s+(Test\w*)\s*\(")
+PY_DEF_RE = re.compile(r"^(\s*)(?:async\s+)?def\s+(\w+)")
+PY_CLASS_RE = re.compile(r"^(\s*)class\s+(\w+)")
+STRING_RE = re.compile(r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|`(?:\\.|[^`\\])*`")
+
+
+def language(path):
+    """'python', 'js' or 'go' for a file whose tests the scan can name, else None."""
+    low = path.lower()
+    for lang, exts in (("python", PY_EXT), ("js", JS_EXT), ("go", GO_EXT)):
+        if low.endswith(exts):
+            return lang
+    return None
+
+
+class Layout:
+    """The tests and groups (classes, describe blocks) of one version of a test file.
+
+    Each block is {"name", "groups" (enclosing group names, outermost first),
+    "start", "end", "line"} with 1-based inclusive line numbers; `line` is the
+    line that names it. `name` is None for a test the scan can't name."""
+
+    def __init__(self, tests, groups):
+        self.tests, self.groups = tests, groups
+
+    @staticmethod
+    def _innermost(blocks, lineno):
+        best = None
+        for b in blocks:
+            if b["start"] <= lineno <= b["end"] and (best is None or b["end"] - b["start"] < best["end"] - best["start"]):
+                best = b
+        return best
+
+    def test_at(self, lineno):
+        return self._innermost(self.tests, lineno)
+
+    def group_at(self, lineno):
+        return self._innermost(self.groups, lineno)
+
+    def group_chain(self, lineno):
+        """The groups holding lineno, outermost first."""
+        return sorted((g for g in self.groups if g["start"] <= lineno <= g["end"]), key=lambda g: g["start"])
+
+
+def _attach_comments(lines, blocks, marker):
+    """A test's comment lines directly above it belong to the test."""
+    for b in blocks:
+        i = b["start"] - 1  # 1-based number of the line above
+        while i >= 1 and lines[i - 1].strip().startswith(marker):
+            i -= 1
+        b["start"] = i + 1
+
+
+def _py_layout_ast(text, lines):
+    tree = ast.parse(text)
+    tests, groups = [], []
+
+    def visit(body, parents):
+        for node in body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                start = min([d.lineno for d in node.decorator_list] + [node.lineno])
+                block = {"name": node.name, "groups": parents, "start": start,
+                         "end": getattr(node, "end_lineno", None) or node.lineno, "line": node.lineno}
+                if isinstance(node, ast.ClassDef):
+                    groups.append(block)
+                    visit(node.body, parents + (node.name,))
+                elif node.name.startswith("test"):
+                    tests.append(block)
+
+    visit(tree.body, ())
+    return tests, groups
+
+
+def _py_layout_indent(lines):
+    """Indentation-based layout, for a Python file that does not parse."""
+    tests, groups, stack = [], [], []  # stack: (indent, block, is_group)
+    last = 0
+    for i, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip())
+        while stack and stack[-1][0] >= indent:
+            stack.pop()[1]["end"] = last
+        m, c = PY_DEF_RE.match(line), PY_CLASS_RE.match(line)
+        if m or c:
+            parents = tuple(b["name"] for _, b, g in stack if g)
+            block = {"name": (c or m).group(2), "groups": parents, "start": i, "end": i, "line": i}
+            if c:
+                groups.append(block)
+            elif m.group(2).startswith("test"):
+                tests.append(block)
+            stack.append((indent, block, bool(c)))
+        last = i
+    for _, b, _ in stack:
+        b["end"] = last
+    return tests, groups
+
+
+def _brace_end(lines, i):
+    """The 1-based last line of the bracketed block opening on line i (1-based)."""
+    depth, j = 0, i
+    while j <= len(lines):
+        code = STRING_RE.sub("''", lines[j - 1]).split("//", 1)[0]
+        depth += sum(code.count(c) for c in "([{") - sum(code.count(c) for c in ")]}")
+        if depth <= 0:
+            return j
+        j += 1
+    return len(lines)
+
+
+def layout(path, text):
+    """The Layout of a test file's text, or None when the scan can't name tests in its language."""
+    lang = language(path)
+    if lang is None:
+        return None
+    text = text.replace("\x00", "")  # NUL bytes never name a test; they must not hide one
+    lines = text.split("\n")
+    tests, groups = [], []
+    if lang == "python":
+        try:
+            tests, groups = _py_layout_ast(text, lines)
+        except (SyntaxError, ValueError, RecursionError):
+            tests, groups = _py_layout_indent(lines)
+        _attach_comments(lines, tests, "#")
+    else:
+        for i, line in enumerate(lines, 1):
+            if lang == "js" and JS_BLOCK_RE.search(line):
+                block = {"name": def_name(line), "start": i, "end": _brace_end(lines, i), "line": i}
+                is_group = JS_BLOCK_RE.search(line).group(2) == "describe"
+                (groups if is_group else tests).append(block)
+            elif lang == "go" and GO_TEST_RE.search(line):
+                tests.append({"name": GO_TEST_RE.search(line).group(1), "start": i,
+                              "end": _brace_end(lines, i), "line": i})
+        for b in tests + groups:
+            b["groups"] = tuple(g["name"] for g in sorted(groups, key=lambda g: g["start"])
+                                if g is not b and g["start"] <= b["start"] and b["end"] <= g["end"])
+        _attach_comments(lines, tests, "//")
+    return Layout(tests, groups)
+
+
+def _key(block):
+    return block["groups"], block["name"]
+
+
+def removed_blocks(old_blocks, new_blocks, touched):
+    """Blocks of the old version no longer defined in the new one, by (groups, name).
+    When a name appears more often than it remains, blocks with removed lines go first."""
+    have = {}
+    for b in new_blocks:
+        have[_key(b)] = have.get(_key(b), 0) + 1
+    gone, by_key = [], {}
+    for b in old_blocks:
+        by_key.setdefault(_key(b), []).append(b)
+    for key, blocks in by_key.items():
+        drop = len(blocks) - have.get(key, 0)
+        if drop > 0:
+            gone.extend(sorted(blocks, key=lambda b: (not touched(b), b["start"]))[:drop])
+    return gone
 
 
 # --- plan acceptance commands ------------------------------------------------
@@ -317,55 +502,144 @@ def _blob(repo, ref, path):
 
 
 def config_flags(removed, added, path="package.json"):
-    """[(kind, detail)] for a test-runner config file's changed lines."""
+    """[(kind, detail, line)] for a test-runner config file's changed lines."""
     out = []
     is_pkg = os.path.basename(path) == "package.json"
     for old in removed:
         if COVERAGE_RE.search(old) and old not in added:
             pair = next((n for n in added if _skeleton(n) == _skeleton(old)), None)
             if pair is None or any(y < x for x, y in zip(_numbers(old), _numbers(pair))):
-                out.append(("loosened-threshold", "coverage threshold lowered or removed: " + old.strip()[:50]))
+                out.append(("loosened-threshold", "coverage threshold lowered or removed: " + old.strip()[:50],
+                            old + "\n" + (pair or "")))
     for line in added:
         if DESELECT_RE.search(line) and (not is_pkg or TEST_SCRIPT_RE.search(line)):
-            out.append(("skipped-test", "tests deselected: " + line.strip()[:60]))
-    if is_pkg and any(TEST_SCRIPT_RE.search(l) for l in removed):
-        out.append(("skipped-test", "package.json test script changed or removed"))
+            out.append(("skipped-test", "tests deselected: " + line.strip()[:60], line))
+    if is_pkg:
+        gone = [l for l in removed if TEST_SCRIPT_RE.search(l)]
+        if gone:
+            out.append(("skipped-test", "package.json test script changed or removed", "\n".join(gone)))
     return out
 
 
-def scan(repo, base, head="HEAD", approval=None, amendments=(), allow=(), docs_root=None):
+# --- Test changes ------------------------------------------------------------
+
+NO_TEST_CHANGES = {"delete": [], "rewrite": []}
+
+
+def plan_test_changes(tasks, task=None):
+    """{"delete": [...], "rewrite": [...]} from parsed plan tasks (temper_plan.parse):
+    task `task`'s entries, or every task's combined when task is None."""
+    out = {"delete": [], "rewrite": []}
+    picked = [t for t in tasks if task is None or t["id"] == task]
+    if task is not None and not picked:
+        raise TamperError("the run's pinned plan has no task %d; pass a task number from its `## Task N` headings"
+                          % task)
+    for t in picked:
+        tc = t.get("test_changes") or {}
+        for kind in ("delete", "rewrite"):
+            out[kind].extend(e for e in tc.get(kind, []) if e not in out[kind])
+    return out
+
+
+def run_test_changes(run_id, task=None, cwd=None):
+    """The Test changes that apply, from the plan pinned in the run record (RV8)."""
+    import temper_plan
+    import temper_record
+    pin = os.path.join(temper_record.run_dir(run_id, cwd), "plan.md")
+    if not os.path.isfile(pin):
+        if task is not None:
+            raise TamperError("run %s has no pinned plan at %s, so task %d's Test changes can't be read; "
+                              "pin the plan with `temper_run.py init %s --plan <plan>`, or leave out --task"
+                              % (run_id, pin, task, run_id))
+        sys.stderr.write("temper_tamper: note: run %s has no pinned plan at %s; no Test changes apply, so every "
+                         "test deletion and rewrite is flagged\n" % (run_id, pin))
+        return {"delete": [], "rewrite": []}
+    try:
+        tasks = temper_plan.parse(pin)
+    except temper_plan.PlanError as exc:
+        raise TamperError("the run's pinned plan %s can't be read (%s); re-pin it with `temper_run.py amend-plan`"
+                          % (pin, exc))
+    return plan_test_changes(tasks, task)
+
+
+class Declared:
+    """The Test changes that apply, indexed by file (BU1.7)."""
+
+    def __init__(self, test_changes=None):
+        tc = test_changes or NO_TEST_CHANGES
+        import temper_plan
+        self.names = {"delete": {}, "rewrite": {}}  # kind -> file -> {names}
+        self.files = {"delete": set(), "rewrite": set()}  # bare file entries
+        for kind in ("delete", "rewrite"):
+            for entry in tc.get(kind, []) or []:
+                f, name = temper_plan.split_entry(entry)
+                if name is None:
+                    self.files[kind].add(f)
+                else:
+                    self.names[kind].setdefault(f, set()).add(name)
+
+    def any_for(self, path):
+        return any(path in self.names[k] or path in self.files[k] for k in ("delete", "rewrite"))
+
+    def names_any(self, kind, path, names):
+        return bool(self.names[kind].get(path, set()) & {n for n in names if n is not None})
+
+    def file_deleted(self, path):
+        return path in self.files["delete"]
+
+
+def flag_id(kind, path, test, text):
+    """A flag's identity: its kind, path, test name and whitespace-normalised line text (RV8.3)."""
+    norm = " ".join((text or "").split())
+    return hashlib.sha256("\0".join((kind, path, test or "", norm)).encode("utf-8")).hexdigest()[:16]
+
+
+# --- scan --------------------------------------------------------------------
+
+def scan(repo, base, head="HEAD", approval=None, amendments=(), docs_root=None, test_changes=None,
+         with_counts=False):
     """Scan merge-base(base, head)..head. Returns {"flags": [...], "spec_changes": [...]}.
 
-    Each entry is {"kind", "path", "detail"}. `amendments` are plan.amend or
-    spec.change events; they exempt only spec-edit and edited-acceptance flags
-    on spec or plan paths (listed in spec_changes). An amendment that carries a
-    `blob` (temper_record adds it) exempts only that version of the file: when
-    the file at head is any other blob, the edit is flagged. `allow` exempts
-    only assertion edits in the named changed test files, never deletions or
-    skips. `docs_root` defaults to temper.toml's docs_root at `approval` (else
-    at the merge base), falling back to docs/temper.
+    Each flag is {"kind", "path", "detail", "test", "id"}: `test` is the test's
+    name (None for a file-level flag or shared test code), `id` the flag's
+    identity (flag_id). `test_changes` is {"delete": [...], "rewrite": [...]}
+    (plan entries, BU1.7): a deleted test, a deleted test file or an edited
+    assertion they name is not flagged; precise checks always are, except shared
+    test code in a class or file deleted whole under `delete:`. `amendments` are
+    plan.amend or spec.change events; they exempt only spec-edit and
+    edited-acceptance flags on spec or plan paths (listed in spec_changes). An
+    amendment that carries a `blob` (temper_record adds it) exempts only that
+    version of the file: when the file at head is any other blob, the edit is
+    flagged. `docs_root` defaults to temper.toml's docs_root at `approval`
+    (else at the merge base), falling back to docs/temper.
+
+    With `with_counts`, the result also has "counts": {"deleted", "rewritten",
+    "declared", "undeclared"}: tests deleted (a deleted file counts its tests, or
+    1 when none can be named), tests whose assertions changed, and how many of
+    those the Test changes cover and don't (RV8.4).
     """
     mb = git(repo, "merge-base", base, head).strip()
     if docs_root is None:
         docs_root = docs_root_at(repo, approval or mb)
     spec_dir = docs_root.strip("/") + "/specs/"
     plans = plan_re(docs_root)
+    declared = Declared(test_changes)
     amended = {}  # path -> blob of its latest amendment (None: recorded without one)
     for a in amendments:
         if a.get("path"):
             blob = a.get("blob")
             amended[a["path"]] = blob if isinstance(blob, str) and blob else amended.get(a["path"])
-    allowed = set(allow)
     flags, changes = [], []
+    tally = {"deleted": {}, "rewritten": {}}  # kind -> {test key: declared?}
     diff = parse_diff(git(repo, "diff", *DIFF_SAFE, "--text", "--no-renames", "-U0", mb, head))
-    changed = {f["path"] for f in diff}
-    for a in sorted(allowed):
-        if a not in changed or not is_test_path(a):
-            raise TamperError("--allow %s is not a changed test file; name a test file this task edited or added "
-                              "(see `git diff --name-only %s`)" % (a, base))
 
     head_blobs = {}
     warned = set()
+
+    def head_blob(path):
+        if path not in head_blobs:
+            head_blobs[path] = _blob(repo, head, path)
+        return head_blobs[path]
 
     def amendment_covers(path):
         if path not in amended:
@@ -377,77 +651,43 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), allow=(), docs_r
                 sys.stderr.write("temper_tamper: warning: amendment for %s has no blob; recorded by an older temper "
                                  "— re-record it with temper_record.py append\n" % path)
             return True
-        if path not in head_blobs:
-            head_blobs[path] = _blob(repo, head, path)
-        return head_blobs[path] == blob
+        return head_blob(path) == blob
 
-    def add(kind, path, detail):
+    def add(kind, path, detail, test=None, text=""):
         if kind in ("spec-edit", "edited-acceptance") and (path.startswith(spec_dir) or plans.search(path)) \
                 and path in amended:
             if amendment_covers(path):
                 changes.append({"kind": kind, "path": path, "detail": detail})
-            else:
-                flags.append({"kind": kind, "path": path,
-                              "detail": detail + "; edited again after its recorded amendment"})
-        elif kind in ("edited-assertion", "loosened-threshold") and path in allowed:
-            return
-        else:
-            flags.append({"kind": kind, "path": path, "detail": detail})
+                return
+            detail += "; edited again after its recorded amendment"
+        flags.append({"kind": kind, "path": path, "detail": detail, "test": test,
+                      "id": flag_id(kind, path, test, text)})
 
     for f in diff:
         path, status = f["path"], f["status"]
         if is_test_path(path):
             if status == "D":
-                add("deleted-test", path, "test file deleted")
+                ok = declared.file_deleted(path) or (language(path) is None and declared.any_for(path))
+                old_lay = layout(path, git(repo, "show", "%s:%s" % (mb, path), check=False))
+                for i in range(max(1, len(old_lay.tests) if old_lay else 0)):
+                    tally["deleted"][(path, "file", i)] = ok
+                if not ok:
+                    add("deleted-test", path, "test file deleted")
             else:
-                data, base_defs, head_defs = set(), {}, {}
-                if status == "M":
-                    old_text = git(repo, "show", "%s:%s" % (mb, path), check=False)
-                    data = data_line_numbers(old_text)
-                    base_defs = def_counts(old_text)
-                    head_defs = def_counts(git(repo, "show", "%s:%s" % (head, path), check=False))
-                reported = set()
-                for removed, added, old_start in f["hunks"]:
-                    for line in added:
-                        if SKIP_RE.search(line):
-                            add("skipped-test", path, "skipped, disabled or focused: " + line.strip()[:60])
-                    if status == "A":
-                        continue
-                    a_lines = [l for l in added if ASSERT_RE.search(l) or _threshold_assign(l)]
-                    for idx, old in enumerate(removed):
-                        if old in added:
-                            continue
-                        if ASSERT_RE.search(old) or _threshold_assign(old):
-                            pair = next((n for n in a_lines if _skeleton(n) == _skeleton(old)), None)
-                            if pair and _loosened(old, pair):
-                                add("loosened-threshold", path, "%s -> %s" % (old.strip()[:40], pair.strip()[:40]))
-                            else:
-                                add("edited-assertion", path, "changed or removed: " + old.strip()[:60])
-                        elif old_start + idx in data and old.strip():
-                            add("edited-assertion", path, "expected data changed: " + old.strip()[:60])
-                        if TESTDEF_RE.search(old):
-                            name = def_name(old)
-                            gone = head_defs.get(name, 0) < base_defs.get(name, 0) if name is not None \
-                                else not any(TESTDEF_RE.search(l) for l in added)
-                            if gone and (name, old) not in reported:
-                                reported.add((name, old))
-                                add("deleted-test", path, "test no longer defined: " + old.strip()[:60])
+                _scan_test_file(repo, mb, head, f, declared, add, tally)
         elif CONFIG_RE.search(path):
             if status == "D":
                 add("skipped-test", path, "test runner config deleted")
             else:
-                for removed, added, _ in f["hunks"]:
-                    if status == "A":  # nothing to compare with: only deselection counts
-                        kinds_ = [k for k in config_flags([], added, path)]
-                    else:
-                        kinds_ = config_flags(removed, added, path)
-                    for kind, detail in kinds_:
-                        add(kind, path, detail)
+                for removed, added, _, _ in f["hunks"]:
+                    # an added file has nothing to compare with: only deselection counts
+                    for kind, detail, text in config_flags([] if status == "A" else removed, added, path):
+                        add(kind, path, detail, text=text)
         if os.path.basename(path) == ".gitattributes":
-            add("diff-hidden", path, ".gitattributes changed: it can hide diffs from review")
+            add("diff-hidden", path, ".gitattributes changed: it can hide diffs from review", text=head_blob(path))
         if (is_test_path(path) or CONFIG_RE.search(path)) and status != "A" \
                 and (f.get("binary") or (status == "M" and not f["hunks"])):
-            add("diff-hidden", path, "changed with no readable diff (binary or attributes)")
+            add("diff-hidden", path, "changed with no readable diff (binary or attributes)", text=head_blob(path))
         if plans.search(path):
             if status == "D":
                 add("edited-acceptance", path, "plan file deleted")
@@ -456,15 +696,119 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), allow=(), docs_r
                 new = acceptance_commands(git(repo, "show", "%s:%s" % (head, path), check=False))
                 for task, cmds in old.items():
                     if task not in new:
-                        add("edited-acceptance", path, "%s heading removed or renamed" % task)
+                        add("edited-acceptance", path, "%s heading removed or renamed" % task, text=task)
                     elif new[task] != cmds:
-                        add("edited-acceptance", path, "%s acceptance command changed" % task)
+                        add("edited-acceptance", path, "%s acceptance command changed" % task,
+                            text=task + "\n" + "\n".join(new[task]))
 
     if approval:
         spec_diff = git(repo, "diff", *DIFF_SAFE, "--no-renames", "--name-only", approval, head, "--", spec_dir)
         for path in filter(None, spec_diff.split("\n")):
-            add("spec-edit", path, "spec text changed since approval %s" % approval[:12])
-    return {"flags": flags, "spec_changes": changes}
+            add("spec-edit", path, "spec text changed since approval %s" % approval[:12], text=head_blob(path))
+    result = {"flags": flags, "spec_changes": changes}
+    if with_counts:
+        both = list(tally["deleted"].values()) + list(tally["rewritten"].values())
+        result["counts"] = {"deleted": len(tally["deleted"]), "rewritten": len(tally["rewritten"]),
+                            "declared": sum(both), "undeclared": len(both) - sum(both)}
+    return result
+
+
+def _scan_test_file(repo, mb, head, f, declared, add, tally):
+    """Flags for one added or modified test file (RV8)."""
+    path, status = f["path"], f["status"]
+    old_text = git(repo, "show", "%s:%s" % (mb, path), check=False) if status == "M" else ""
+    new_text = git(repo, "show", "%s:%s" % (head, path), check=False)
+    old_lay, new_lay = layout(path, old_text), layout(path, new_text)
+    named = old_lay is not None
+
+    def test_name(block):
+        return block["name"] if block else None
+
+    # Precise: a new skip, disable or focus marker, whatever is declared.
+    for _, added, _, new_start in f["hunks"]:
+        for idx, line in enumerate(added):
+            if SKIP_RE.search(line):
+                t = new_lay.test_at(new_start + idx) if new_lay else None
+                add("skipped-test", path, "skipped, disabled or focused: " + line.strip()[:60],
+                    test=test_name(t), text=line)
+    if status != "M":
+        return  # an added file: new tests and helpers raise nothing else
+
+    removed_at = set()
+    for removed, _, old_start, _ in f["hunks"]:
+        removed_at.update(range(old_start, old_start + len(removed)))
+
+    def touched(block):
+        return any(block["start"] <= n <= block["end"] for n in removed_at)
+
+    def covered(kind, block):
+        """Is this test (or its file) declared? `kind` is 'delete' or 'rewrite'."""
+        if not named or block is None or block["name"] is None:
+            return declared.any_for(path)  # a test the scan can't name: any entry for its file
+        return declared.names_any(kind, path, (block["name"],) + tuple(block["groups"]))
+
+    gone_tests, gone_groups = [], []
+    if named:
+        gone_tests = removed_blocks(old_lay.tests, new_lay.tests, touched)
+        gone_groups = removed_blocks(old_lay.groups, new_lay.groups, touched)
+        for b in gone_tests:
+            tally["deleted"][(path, id(b))] = covered("delete", b)
+            if not covered("delete", b):
+                add("deleted-test", path, "test no longer defined: " + (b["name"] or "?")[:60],
+                    test=b["name"], text=old_text.replace("\x00", "").split("\n")[b["line"] - 1])
+    gone_ids = {id(b) for b in gone_tests}
+    gone_group_ids = {id(g) for g in gone_groups}
+
+    def shared_covered(lineno):
+        """Shared code in a class deleted whole under delete: (or an enclosing one)."""
+        return any(id(g) in gone_group_ids and declared.names_any("delete", path, (g["name"],))
+                   for g in old_lay.group_chain(lineno))
+
+    data = data_line_numbers(old_text)
+    base_defs = head_defs = None
+    reported = set()
+    for removed, added, old_start, _ in f["hunks"]:
+        a_lines = [l for l in added if ASSERT_RE.search(l) or _threshold_assign(l)]
+        for idx, old in enumerate(removed):
+            if old in added or not old.strip():
+                continue
+            lineno = old_start + idx
+            is_assert = bool(ASSERT_RE.search(old) or _threshold_assign(old))
+            block = old_lay.test_at(lineno) if named else None
+            if is_assert:
+                pair = next((n for n in a_lines if _skeleton(n) == _skeleton(old)), None)
+                if pair and _loosened(old, pair):  # precise, wherever it is
+                    add("loosened-threshold", path, "%s -> %s" % (old.strip()[:40], pair.strip()[:40]),
+                        test=test_name(block), text=old)
+                    continue
+            if not named:  # a language the scan can't name tests in: any entry for the file covers it
+                if is_assert or lineno in data:
+                    tally["rewritten"][(path, None)] = declared.any_for(path)
+                if (is_assert or lineno in data) and not declared.any_for(path):
+                    what = "changed or removed: " if is_assert else "expected data changed: "
+                    add("edited-assertion", path, what + old.strip()[:60], text=old)
+                if TESTDEF_RE.search(old):
+                    if base_defs is None:
+                        base_defs, head_defs = def_counts(old_text), def_counts(new_text)
+                    name = def_name(old)
+                    gone = head_defs.get(name, 0) < base_defs.get(name, 0) if name is not None \
+                        else not any(TESTDEF_RE.search(l) for l in added)
+                    if gone:
+                        tally["deleted"][(path, name, old)] = declared.any_for(path)
+                    if gone and (name, old) not in reported and not declared.any_for(path):
+                        reported.add((name, old))
+                        add("deleted-test", path, "test no longer defined: " + old.strip()[:60], test=name, text=old)
+                continue
+            if block is not None:
+                if id(block) in gone_ids:
+                    continue  # the deleted test is one flag; its assertions aren't flagged again
+                if is_assert or lineno in data:
+                    tally["rewritten"][(path, id(block))] = covered("rewrite", block)
+                if (is_assert or lineno in data) and not covered("rewrite", block):
+                    what = "changed or removed: " if is_assert else "expected data changed: "
+                    add("edited-assertion", path, what + old.strip()[:60], test=block["name"], text=old)
+            elif not shared_covered(lineno):
+                add("shared-test-code", path, "shared test code changed or removed: " + old.strip()[:60], text=old)
 
 
 def main(argv=None):
@@ -475,10 +819,9 @@ def main(argv=None):
     s.add_argument("--base", required=True)
     s.add_argument("--head", default="HEAD")
     s.add_argument("--approval")
-    s.add_argument("--run")
-    s.add_argument("--allow", action="append", default=[])
+    s.add_argument("--run", help="read amendments and the pinned plan's Test changes from this run")
     s.add_argument("--docs-root", help="docs root (default: docs_root in temper.toml at --approval, else docs/temper)")
-    s.add_argument("--task", type=int)
+    s.add_argument("--task", type=int, help="with --run: apply this task's Test changes (default: every task's)")
     s.add_argument("--record", action="store_true", help="append a tamper event to --run when flags exist")
     args = p.parse_args(argv)
     if args.cmd != "scan":
@@ -486,7 +829,8 @@ def main(argv=None):
         return 2
     try:
         amendments = load_amendments(args.run) if args.run else []
-        result = scan(os.getcwd(), args.base, args.head, args.approval, amendments, args.allow, args.docs_root)
+        test_changes = run_test_changes(args.run, args.task) if args.run else None
+        result = scan(os.getcwd(), args.base, args.head, args.approval, amendments, args.docs_root, test_changes)
         if args.record:
             if not args.run:
                 raise TamperError("--record needs --run <run id>; add the run id from `ls .temper/runs`")

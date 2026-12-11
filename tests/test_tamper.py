@@ -107,11 +107,6 @@ class TamperTests(unittest.TestCase):
         self.assertEqual(kinds(result), ["loosened-threshold"])  # the test edit is not amended
         self.assertEqual(sorted(c["kind"] for c in result["spec_changes"]), ["edited-acceptance", "spec-edit"])
 
-    def test_allowed_test_path_is_not_flagged(self):
-        write(self.repo, "tests/test_x.py", TEST_OLD.replace("), 3)", "), 4)"))
-        commit(self.repo)
-        self.assertEqual(self.scan(allow=["tests/test_x.py"])["flags"], [])
-
     def test_cli_reads_amendments_from_run_and_exit_codes(self):
         import temper_record
         script = os.path.join(ROOT, "scripts", "temper_tamper.py")
@@ -199,8 +194,9 @@ class TamperFixRoundTests(TamperFixRoundBase):
         self.edit("tests/test_x.py", "(2, 4),", "(2, 5),")
         self.assertEqual(kinds(self.scan()), ["edited-assertion"])
         _git(self.repo, "reset", "-q", "--hard", self.base)
+        # a module-level table belongs to no single test: shared test code (BU1.7)
         self.edit("tests/test_x.py", "EXPECTED = [1, 2,\n            3]", "EXPECTED = [1, 2,\n            4]")
-        self.assertEqual(kinds(self.scan()), ["edited-assertion"])
+        self.assertEqual(kinds(self.scan()), ["shared-test-code"])
 
     def test_more_test_paths(self):
         for rel in ("conftest.py", "pkg/tests.py", "a/b_spec.rb", "cypress/x.cy.ts", "e2e/a.ts", "testing/a.py",
@@ -228,29 +224,15 @@ class TamperFixRoundTests(TamperFixRoundBase):
         amend = [{"ev": "plan.amend", "path": "tests/test_x.py"}, {"ev": "spec.change", "path": "jest.config.js"}]
         self.assertEqual(sorted(kinds(self.scan(amendments=amend))), ["edited-assertion", "loosened-threshold"])
 
-    def test_allow_exempts_assertion_edits_only(self):
-        self.edit("tests/test_x.py", "), 3)", "), 4)")
-        self.assertEqual(self.scan(allow=["tests/test_x.py"])["flags"], [])
-        self.edit("tests/test_x.py", "def test_a(self):", "@unittest.skip('x')\n    def test_a(self):")
-        self.assertEqual(kinds(self.scan(allow=["tests/test_x.py"])), ["skipped-test"])
-
-    def test_bad_allow_paths_error(self):
-        self.edit("tests/test_x.py", "), 3)", "), 4)")
-        for bad in ("tests/test_nothing.py", "docs/temper/specs/s.md"):
-            with self.subTest(bad=bad):
-                with self.assertRaises(temper_tamper.TamperError) as ctx:
-                    self.scan(allow=[bad])
-                self.assertIn("--allow", str(ctx.exception))
-
     def test_identifier_tokens_not_substrings(self):
         with open(os.path.join(self.repo, "tests/test_x.py")) as fh:
             old = fh.read()
         write(self.repo, "tests/test_x.py", old + "admin = 5\nMIN_SCORE = 5\n")
         self.base = commit(self.repo)
-        self.edit("tests/test_x.py", "admin = 5", "admin = 1")
-        self.assertEqual(kinds(self.scan()), [])
+        self.edit("tests/test_x.py", "admin = 5", "admin = 1")  # "admin" holds "min" but isn't a threshold
+        self.assertEqual(kinds(self.scan()), ["shared-test-code"])
         self.edit("tests/test_x.py", "MIN_SCORE = 5", "MIN_SCORE = 1")
-        self.assertEqual(kinds(self.scan()), ["loosened-threshold"])
+        self.assertEqual(kinds(self.scan()), ["loosened-threshold", "shared-test-code"])
 
     def test_diff_is_against_merge_base(self):
         _git(self.repo, "checkout", "-q", "-b", "feature")
@@ -476,6 +458,320 @@ class HardeningTests(unittest.TestCase):
         self.assertEqual(len(events), 1)
         self.assertIn("1 unreadable line", err.getvalue())
         self.assertIn("restore it from a backup", err.getvalue())
+
+
+DECL_OLD = (
+    "import unittest\n\n\n"
+    "def helper():\n    return 1\n\n\n"
+    "class T(unittest.TestCase):\n"
+    "    def setUp(self):\n        self.v = 1\n\n"
+    "    def test_a(self):\n"
+    "        self.assertEqual(add(1, 2), 3)\n"
+    "        self.assertTrue(ok())\n"
+    "        self.assertGreaterEqual(score(), 0.9)\n\n"
+    "    def test_b(self):\n        self.assertEqual(sub(3, 1), 2)\n\n\n"
+    "class U(unittest.TestCase):\n    def test_basic(self):\n        self.assertEqual(one(), 1)\n\n\n"
+    "class V(unittest.TestCase):\n    def test_basic(self):\n        self.assertEqual(two(), 2)\n"
+)
+TEST_A = ("    def test_a(self):\n        self.assertEqual(add(1, 2), 3)\n        self.assertTrue(ok())\n"
+          "        self.assertGreaterEqual(score(), 0.9)\n\n")
+JS_TITLE = "it(\"returns a, b\", () => {\n  expect(pair()).toEqual(['a', 'b']);\n});\n"
+RS_OLD = "#[test]\nfn adds() {\n    assert_eq!(add(1, 2), 3);\n}\n"
+X = "tests/test_x.py"
+
+
+def tc(delete=(), rewrite=()):
+    return {"delete": list(delete), "rewrite": list(rewrite)}
+
+
+class DeclaredTestChangesTests(unittest.TestCase):
+    """RV8 / BU1.7: deleted or rewritten tests flag only outside the Test changes that apply."""
+
+    def setUp(self):
+        self.cm = temp_git_repo()
+        self.repo = self.cm.__enter__()
+        self.addCleanup(self.cm.__exit__, None, None, None)
+        write(self.repo, X, DECL_OLD)
+        write(self.repo, "tests/helpers.py", "def make():\n    return 1\n")
+        write(self.repo, "web/a.test.js", JS_TITLE)
+        write(self.repo, "tests/a.rs", RS_OLD)
+        write(self.repo, "pytest.ini", "[pytest]\naddopts = -q\n")
+        write(self.repo, "docs/temper/plans/p.md", PLAN_OLD)
+        write(self.repo, "docs/temper/specs/s.md", "# S\n\nRule one.\n")
+        self.base = commit(self.repo, "base")
+
+    def edit(self, rel, old, new):
+        with open(os.path.join(self.repo, rel), encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn(old, text)
+        write(self.repo, rel, text.replace(old, new))
+        commit(self.repo)
+
+    def reset(self):
+        _git(self.repo, "reset", "-q", "--hard", self.base)
+
+    def scan(self, **kw):
+        return temper_tamper.scan(self.repo, self.base, "HEAD", **kw)
+
+    # --- declared deletions --------------------------------------------------
+
+    def test_a_declared_deletion_is_not_flagged_and_an_undeclared_one_is_one_flag(self):
+        self.edit(X, TEST_A, "")
+        self.assertEqual(self.scan(test_changes=tc(delete=[X + "::test_a"]))["flags"], [])
+        flags = self.scan()["flags"]
+        self.assertEqual([(f["kind"], f["test"]) for f in flags], [("deleted-test", "test_a")])
+
+    def test_a_rewrite_entry_does_not_cover_a_deletion(self):
+        self.edit(X, TEST_A, "")
+        self.assertEqual(kinds(self.scan(test_changes=tc(rewrite=[X + "::test_a"]))), ["deleted-test"])
+
+    def test_a_deleted_file_is_covered_by_a_bare_file_entry(self):
+        os.remove(os.path.join(self.repo, X))
+        commit(self.repo)
+        self.assertEqual(self.scan(test_changes=tc(delete=[X]))["flags"], [])
+        self.assertEqual([(f["kind"], f["test"]) for f in self.scan()["flags"]], [("deleted-test", None)])
+        self.assertEqual(kinds(self.scan(test_changes=tc(delete=[X + "::test_a"]))), ["deleted-test"])
+
+    # --- declared rewrites ---------------------------------------------------
+
+    def test_a_declared_rewrite_covers_only_its_test(self):
+        self.edit(X, "add(1, 2), 3)", "add(1, 2), 4)")
+        self.assertEqual(self.scan(test_changes=tc(rewrite=[X + "::test_a"]))["flags"], [])
+        self.reset()
+        self.edit(X, "sub(3, 1), 2)", "sub(3, 1), 5)")
+        flags = self.scan(test_changes=tc(rewrite=[X + "::test_a"]))["flags"]
+        self.assertEqual([(f["kind"], f["test"]) for f in flags], [("edited-assertion", "test_b")])
+
+    def test_a_rewrite_never_covers_a_skip_or_a_loosened_threshold(self):
+        declared = tc(rewrite=[X + "::test_a"])
+        self.edit(X, "    def test_a(self):", "    @unittest.skip('later')\n    def test_a(self):")
+        flags = self.scan(test_changes=declared)["flags"]
+        self.assertEqual([(f["kind"], f["test"]) for f in flags], [("skipped-test", "test_a")])
+        self.reset()
+        self.edit(X, "score(), 0.9)", "score(), 0.5)")
+        self.assertEqual(kinds(self.scan(test_changes=declared)), ["loosened-threshold"])
+
+    def test_a_class_entry_under_rewrite_covers_its_tests(self):
+        self.edit(X, "add(1, 2), 3)", "add(1, 2), 4)")
+        self.assertEqual(self.scan(test_changes=tc(rewrite=[X + "::T"]))["flags"], [])
+        self.assertEqual(kinds(self.scan(test_changes=tc(rewrite=[X + "::U"]))), ["edited-assertion"])
+
+    # --- shared test code ----------------------------------------------------
+
+    def test_changed_shared_code_is_flagged_whatever_is_declared(self):
+        every = tc(rewrite=[X + "::" + n for n in ("test_a", "test_b", "test_basic", "T", "U", "V")]
+                   + ["tests/helpers.py::make"])
+        for rel, old, new in ((X, "    return 1\n", "    return 2\n"),
+                              (X, "self.v = 1", "self.v = 2"),
+                              ("tests/helpers.py", "return 1", "return 2")):
+            with self.subTest(rel=rel, old=old):
+                self.edit(rel, old, new)
+                flags = self.scan(test_changes=every)["flags"]
+                self.assertEqual([(f["kind"], f["path"], f["test"]) for f in flags],
+                                 [("shared-test-code", rel, None)])
+                self.reset()
+
+    def test_added_helpers_imports_and_test_files_are_not_flagged(self):
+        self.edit(X, "import unittest\n", "import os\nimport unittest\n\n\ndef other():\n    return os.sep\n")
+        write(self.repo, "tests/helpers.py", "import os\n\n\ndef make():\n    return 1\n\n\ndef more():\n    return 2\n")
+        write(self.repo, "tests/test_new.py", "X = 1\n\n\ndef test_new():\n    assert X == 1\n")
+        commit(self.repo)
+        self.assertEqual(self.scan(), {"flags": [], "spec_changes": []})
+
+    def test_a_class_deleted_whole_under_delete_covers_its_set_up(self):
+        start = DECL_OLD.index("class T(")
+        end = DECL_OLD.index("class U(")
+        self.edit(X, DECL_OLD[start:end], "")
+        self.assertEqual(self.scan(test_changes=tc(delete=[X + "::T"]))["flags"], [])
+        k = kinds(self.scan(test_changes=tc(rewrite=[X + "::T"])))
+        self.assertIn("shared-test-code", k)  # setUp: a rewrite entry doesn't cover it
+        self.assertEqual(k.count("deleted-test"), 2)
+        k = kinds(self.scan(test_changes=tc(delete=[X + "::test_a", X + "::test_b"])))
+        self.assertIn("shared-test-code", k)  # each test declared, but not the class
+        self.assertNotIn("deleted-test", k)
+
+    # --- name matching -------------------------------------------------------
+
+    def test_a_name_covers_same_named_methods_in_two_classes(self):
+        self.edit(X, "one(), 1)", "one(), 3)")
+        self.edit(X, "two(), 2)", "two(), 3)")
+        self.assertEqual(self.scan(test_changes=tc(rewrite=[X + "::test_basic"]))["flags"], [])
+        self.assertEqual(kinds(self.scan()), ["edited-assertion", "edited-assertion"])
+        self.assertEqual(kinds(self.scan(test_changes=tc(rewrite=[X + "::U"]))), ["edited-assertion"])
+
+    def test_a_javascript_test_is_matched_by_its_title(self):
+        self.edit("web/a.test.js", "['a', 'b']", "['a', 'c']")
+        self.assertEqual(self.scan(test_changes=tc(rewrite=["web/a.test.js::returns a, b"]))["flags"], [])
+        flags = self.scan(test_changes=tc(rewrite=["web/a.test.js::returns a"]))["flags"]
+        self.assertEqual([(f["kind"], f["test"]) for f in flags], [("edited-assertion", "returns a, b")])
+
+    def test_a_go_test_is_matched_by_its_name(self):
+        go = "package x\n\nfunc helper() int { return 1 }\n\nfunc TestAdd(t *testing.T) {\n\tif add(1, 2) != 3 {\n\t\tt.Errorf(\"bad\")\n\t}\n}\n"
+        write(self.repo, "pkg/x_test.go", go)
+        self.base = commit(self.repo)
+        self.edit("pkg/x_test.go", "t.Errorf(\"bad\")", "t.Errorf(\"wrong\")")
+        self.assertEqual(self.scan(test_changes=tc(rewrite=["pkg/x_test.go::TestAdd"]))["flags"], [])
+        self.assertEqual(kinds(self.scan()), ["edited-assertion"])
+        self.edit("pkg/x_test.go", "return 1", "return 2")
+        self.assertEqual(kinds(self.scan(test_changes=tc(rewrite=["pkg/x_test.go::TestAdd"]))), ["shared-test-code"])
+
+    def test_any_entry_covers_a_file_whose_tests_cant_be_named(self):
+        self.edit("tests/a.rs", "3);", "4);")
+        self.assertEqual(kinds(self.scan()), ["edited-assertion"])
+        self.assertEqual(self.scan(test_changes=tc(rewrite=["tests/a.rs::anything"]))["flags"], [])
+        self.reset()
+        os.remove(os.path.join(self.repo, "tests/a.rs"))
+        commit(self.repo)
+        self.assertEqual(kinds(self.scan()), ["deleted-test"])
+        self.assertEqual(self.scan(test_changes=tc(delete=["tests/a.rs::adds"]))["flags"], [])
+
+    # --- counts --------------------------------------------------------------
+
+    def test_counts_of_deleted_and_rewritten_tests(self):
+        text = DECL_OLD.replace(TEST_A, "").replace("    def test_b(self):\n        self.assertEqual(sub(3, 1), 2)\n", "")
+        text = text.replace("    def test_basic(self):\n        self.assertEqual(one(), 1)\n", "    pass\n")
+        write(self.repo, X, text.replace("two(), 2)", "two(), 3)"))
+        commit(self.repo)
+        declared = tc(delete=[X + "::test_a", X + "::test_b"], rewrite=[X + "::V"])
+        result = self.scan(test_changes=declared, with_counts=True)
+        self.assertEqual(result["counts"], {"deleted": 3, "rewritten": 1, "declared": 3, "undeclared": 1})
+        self.assertEqual([(f["kind"], f["test"]) for f in result["flags"]], [("deleted-test", "test_basic")])
+        self.assertNotIn("counts", self.scan(test_changes=declared))
+
+    def test_a_deleted_file_counts_its_tests(self):
+        os.remove(os.path.join(self.repo, X))
+        commit(self.repo)
+        counts = self.scan(test_changes=tc(delete=[X]), with_counts=True)["counts"]
+        self.assertEqual(counts, {"deleted": 4, "rewritten": 0, "declared": 4, "undeclared": 0})
+
+    # --- flag identity -------------------------------------------------------
+
+    def test_flags_carry_a_test_name_and_a_stable_id(self):
+        self.edit(X, "add(1, 2), 3)", "add(1, 2), 4)")
+        flag = self.scan()["flags"][0]
+        self.assertEqual((flag["kind"], flag["test"]), ("edited-assertion", "test_a"))
+        self.assertRegex(flag["id"], r"^[0-9a-f]{16}$")
+        self.assertEqual(flag["id"], self.scan()["flags"][0]["id"])
+
+    def test_a_moved_line_keeps_its_id_and_changed_text_changes_it(self):
+        line = "LIMITS = compute(1)\n"
+
+        def removed_id(text_with_line):
+            write(self.repo, X, text_with_line)
+            self.base = commit(self.repo)
+            write(self.repo, X, DECL_OLD)
+            commit(self.repo)
+            flags = self.scan()["flags"]
+            self.assertEqual(kinds({"flags": flags}), ["shared-test-code"])
+            return flags[0]["id"]
+
+        top = removed_id(DECL_OLD.replace("import unittest\n", "import unittest\n" + line))
+        bottom = removed_id(DECL_OLD + "\n" + line)
+        indented = removed_id(DECL_OLD + "\n" + line.replace(" = ", "  =   "))
+        other = removed_id(DECL_OLD + "\n" + line.replace("1", "2"))
+        self.assertEqual(top, bottom)
+        self.assertEqual(top, indented)  # whitespace is normalised
+        self.assertNotEqual(top, other)
+
+    # --- no --allow ----------------------------------------------------------
+
+    def test_allow_no_longer_exists(self):
+        import inspect
+        self.assertNotIn("allow", inspect.signature(temper_tamper.scan).parameters)
+        import temper_run
+        self.assertNotIn("allow", inspect.signature(temper_run.tamper_check).parameters)
+        run_script = os.path.join(ROOT, "scripts", "temper_run.py")
+        proc = subprocess.run([sys.executable, run_script, "tamper", "r", "1", "--allow", X],
+                              cwd=self.repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("unrecognized arguments: --allow", proc.stderr)
+        script = os.path.join(ROOT, "scripts", "temper_tamper.py")
+        proc = subprocess.run([sys.executable, script, "scan", "--base", self.base, "--allow", X],
+                              cwd=self.repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("unrecognized arguments: --allow", proc.stderr)
+
+    # --- precise checks ------------------------------------------------------
+
+    def test_precise_checks_flag_whatever_is_declared(self):
+        every = tc(delete=[X, "tests/helpers.py", "pytest.ini", "docs/temper/specs/s.md"],
+                   rewrite=[X + "::T", X + "::test_a", "docs/temper/plans/p.md::Task 1"])
+        self.edit("docs/temper/specs/s.md", "Rule one.", "Rule one, weakened.")
+        self.edit("docs/temper/plans/p.md", "tests.test_x", "tests.test_other")
+        self.edit("pytest.ini", "-q", "-q --deselect tests/test_x.py::T::test_a")
+        write(self.repo, ".gitattributes", "tests/* -diff\n")
+        commit(self.repo)
+        result = self.scan(approval=self.base, test_changes=every)
+        self.assertEqual(kinds(result), ["diff-hidden", "edited-acceptance", "skipped-test", "spec-edit"])
+        amend = [{"ev": "plan.amend", "path": "docs/temper/plans/p.md"},
+                 {"ev": "spec.change", "path": "docs/temper/specs/s.md"}]
+        result = self.scan(approval=self.base, amendments=amend, test_changes=every)
+        self.assertEqual(kinds(result), ["diff-hidden", "skipped-test"])
+        self.assertEqual(sorted(c["kind"] for c in result["spec_changes"]), ["edited-acceptance", "spec-edit"])
+
+
+def plan_task(n, test_changes):
+    return ("## Task %d: t%d\n\n- **Goal:** do it\n- **Spec:** [build#BU1]\n- **Files:** `a.py`\n- **Tests:** - t\n"
+            "- **Test changes:**\n  - rewrite: %s\n- **Acceptance:**\n  ```\n  true\n  ```\n"
+            "- **Tier:** standard (ok)\n- **Depends:** none\n\n" % (n, n, test_changes))
+
+
+class CliTestChangesTests(unittest.TestCase):
+    """`scan --run R [--task N]` reads Test changes from the plan pinned in the run record."""
+
+    def setUp(self):
+        self.cm = temp_git_repo()
+        self.repo = self.cm.__enter__()
+        self.addCleanup(self.cm.__exit__, None, None, None)
+        write(self.repo, X, DECL_OLD)
+        self.base = commit(self.repo, "base")
+        self.edit_a_and_b()
+
+    def edit_a_and_b(self):
+        text = DECL_OLD.replace("add(1, 2), 3)", "add(1, 2), 4)").replace("sub(3, 1), 2)", "sub(3, 1), 5)")
+        write(self.repo, X, text)
+        commit(self.repo)
+
+    def cli(self, *args):
+        script = os.path.join(ROOT, "scripts", "temper_tamper.py")
+        return subprocess.run([sys.executable, script, "scan", "--base", self.base, *args], cwd=self.repo,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def new_run(self):
+        import temper_record
+        run = temper_record.new_run("t", cwd=self.repo)
+        temper_record.append_event(run, {"ev": "spec.change", "path": "docs/temper/specs/s.md"}, cwd=self.repo)
+        return run
+
+    def pin(self, run, text):
+        import temper_record
+        write(temper_record.run_dir(run, self.repo), "plan.md", text)
+
+    def test_task_and_combined_test_changes_from_the_pinned_plan(self):
+        run = self.new_run()
+        self.pin(run, "# Plan\n\n" + plan_task(1, "`%s::test_a`" % X) + plan_task(2, "`%s::test_b`" % X))
+        one = self.cli("--run", run, "--task", "1")
+        self.assertEqual(one.returncode, 1, one.stderr)
+        self.assertEqual([f["test"] for f in json.loads(one.stdout)["flags"]], ["test_b"])
+        two = self.cli("--run", run, "--task", "2")
+        self.assertEqual([f["test"] for f in json.loads(two.stdout)["flags"]], ["test_a"])
+        combined = self.cli("--run", run)
+        self.assertEqual(combined.returncode, 0, combined.stderr)
+        self.assertEqual(json.loads(combined.stdout)["flags"], [])
+        none = self.cli()
+        self.assertEqual(sorted(f["test"] for f in json.loads(none.stdout)["flags"]), ["test_a", "test_b"])
+        unknown = self.cli("--run", run, "--task", "9")
+        self.assertEqual(unknown.returncode, 2)
+        self.assertIn("no task 9", unknown.stderr)
+
+    def test_a_run_without_a_pinned_plan(self):
+        run = self.new_run()
+        alone = self.cli("--run", run)
+        self.assertEqual(alone.returncode, 1)
+        self.assertIn("no pinned plan", alone.stderr)
+        task = self.cli("--run", run, "--task", "1")
+        self.assertEqual(task.returncode, 2)
+        self.assertIn("temper_run.py init", task.stderr)
 
 
 if __name__ == "__main__":

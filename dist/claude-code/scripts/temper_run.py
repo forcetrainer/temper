@@ -38,7 +38,7 @@ CLI (run from inside the run checkout; every command prints JSON):
                                               preflight, pin models, record run.start (BU2)
   temper_run.py test-harness [--run R --answer setup|acceptance-only [--wait SECS]]
                                               the no-test-harness question (BU0) and its answer
-  temper_run.py tamper <run> <task|final> [--allow PATH ... --ruling TEXT] [--approval SHA]
+  temper_run.py tamper <run> <task|final> [--approval SHA]
   temper_run.py tamper-ack <run> <task|final> --ruling TEXT
                                               accept open tamper flags (a ruling); else they block finish
   temper_run.py dispose <run> <task|final|merge> --verdict FILE [--area GLOB ...] [--defer ID ...]
@@ -1656,7 +1656,7 @@ def _review_target(st, task):
     return n, _where(st, lane), lane["start"], st["base"]
 
 
-def tamper_check(cwd, run_id, task, allow=(), approval=None, now=None, ruling=None):
+def tamper_check(cwd, run_id, task, approval=None, now=None):
     """Tamper-scan a task's committed diff (or the whole change, for 'final').
 
     Tamper flags don't go through disposition. An open flag on a task blocks
@@ -1665,10 +1665,6 @@ def tamper_check(cwd, run_id, task, allow=(), approval=None, now=None, ruling=No
     ruling). Every scan of a task, and any flagged final scan, is recorded as a
     `tamper` event (kind `clean` when nothing is flagged)."""
     import temper_tamper
-    allow = list(allow)
-    if allow and not (ruling or "").strip():
-        raise RunError("--allow accepts edits to existing tests; give the reason with --ruling <why> "
-                       "(it is recorded as a ruling and shown in the PR)")
     with _locked(cwd, run_id) as st:
         tag, where, start, _base = _review_target(st, task)
         root = st["root"]
@@ -1681,7 +1677,7 @@ def tamper_check(cwd, run_id, task, allow=(), approval=None, now=None, ruling=No
                 approval = orig
     try:
         amend = temper_tamper.load_amendments(run_id, root)
-        res = temper_tamper.scan(where, start, head, approval=approval, amendments=amend, allow=list(allow))
+        res = temper_tamper.scan(where, start, head, approval=approval, amendments=amend)
     except temper_tamper.TamperError as exc:
         raise RunError(str(exc))
     flags = res["flags"]
@@ -1690,13 +1686,6 @@ def tamper_check(cwd, run_id, task, allow=(), approval=None, now=None, ruling=No
         prior = holder.get("tamper") or {}
         holder["tamper"] = {"open": bool(flags), "head": head, "acked": False,
                             "flags": [{"kind": f["kind"], "path": f["path"]} for f in flags]}
-        task_field = {} if tag == "final" else {"task": tag}
-        if allow:
-            _ev(st, dict({"ev": "tamper", "kind": "allowed", "paths": sorted(p[:300] for p in allow)},
-                         **task_field), now)
-            _ev(st, dict({"ev": "ruling", "ruling": _clip("tamper allow: %s" % ruling),
-                          "summary": _clip("accepted edits to existing tests: %s" % ", ".join(allow))},
-                         **task_field), now)
         if flags or (tag != "final") or prior.get("open"):
             event = {"ev": "tamper", "kind": _clip(",".join(sorted({f["kind"] for f in flags})) or "clean"),
                      "paths": sorted({f["path"][:300] for f in flags})}
@@ -2490,8 +2479,6 @@ def main(argv=None):
     p = sub.add_parser("tamper")
     p.add_argument("run")
     p.add_argument("task")
-    p.add_argument("--allow", action="append", default=[])
-    p.add_argument("--ruling", default=None, help="required with --allow: why the test edits are legitimate")
     p.add_argument("--approval", default=None)
     p = sub.add_parser("tamper-ack")
     p.add_argument("run")
@@ -2580,7 +2567,7 @@ def main(argv=None):
             else:
                 r = test_harness_check(cwd)
         elif c == "tamper":
-            r = tamper_check(cwd, a.run, a.task, a.allow, a.approval, ruling=a.ruling)
+            r = tamper_check(cwd, a.run, a.task, a.approval)
         elif c == "tamper-ack":
             r = tamper_ack(cwd, a.run, a.task, a.ruling)
         elif c == "dispose":
