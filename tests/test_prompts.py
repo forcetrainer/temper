@@ -562,8 +562,12 @@ class EnterWorktreeTest(unittest.TestCase):
         intake = self.intake()
         self.assertIn("`EnterWorktree` with `name` `<run id>`", intake)
         self.assertIn("<root>/.claude/worktrees/<run id>", intake)
-        self.assertIn("branch -m temper/pr-<run id>", intake)
-        self.assertIn("switch --no-track -C temper/pr-<run id> origin/<default branch>", intake)
+        self.assertIn("to the run branch `<run branch>`: `temper/pr-<run id>`, or `spike/<run id>` for a spike", intake)
+        self.assertIn("`git -C <checkout> branch -m <run branch>`", intake)
+        self.assertIn("`<base>`: `origin/<default branch>`, or the local `<default branch>` when there is no remote",
+                      intake)
+        self.assertIn("switch --no-track -C <run branch> <base>", intake)
+        self.assertNotIn("-C temper/pr-<run id>", intake)  # the reset names the run branch, spikes too
         self.assertIn("never with `git worktree add`", intake)
         self.assertIn("`ExitWorktree`, or `/cd <root>`", intake)
 
@@ -592,6 +596,7 @@ class EnterWorktreeTest(unittest.TestCase):
         self.assertIn("{{run_cmd}} --repo <root> cleanup --apply", intake)
         self.assertLess(intake.index("cleanup --apply"), intake.index("**Stopped runs.**"))
         self.assertIn("harness's own approval", intake[:intake.index("**Stopped runs.**")])
+        self.assertIn("A command marked \"not run\" waits on the failed one before it", intake)
 
     def test_follow_ups_reuse_the_pr_checkout_via_path(self):
         fl11 = self.skill[self.skill.index("## 11. PR follow-up"):self.skill.index("## 12. Issues")]

@@ -2086,11 +2086,13 @@ def _cleanup_candidates(root):
             names = sorted(os.listdir(base))
         except OSError:
             continue
+        real_base = os.path.realpath(base)
         for name in names:
-            path = os.path.join(base, name)
-            if (temper_record.RUN_ID_RE.fullmatch(name) and os.path.isdir(path)
+            path = os.path.join(real_base, name)
+            # a folder there, never a symlink: one named for a run could point at any worktree
+            if (temper_record.RUN_ID_RE.fullmatch(name) and not os.path.islink(path) and os.path.isdir(path)
                     and os.path.isdir(os.path.join(runs, name))):
-                found.append((name, os.path.realpath(path)))
+                found.append((name, path))
     return found
 
 
@@ -2224,24 +2226,36 @@ def _cleanup_one(root, item, live, unknown, here, apply, remote, git):
         item["kept"] += [path, branch]
         return
     item["action"] = "clean"
+    first_failure = []  # the first step that failed; every later step waits on it
 
     def step(argv, what):
-        entry = {"cmd": _q(argv), "ran": bool(apply), "ok": None, "error": None}
+        """Run one removal. Once a step fails, the later ones are not run but are
+        still listed in order (each with its error), so the caller can run them
+        after the failed one succeeds: a run whose checkout is gone is never
+        looked at again."""
+        entry = {"cmd": _q(argv), "ran": False, "ok": None, "error": None}
         item["commands"].append(entry)
         if not apply:
             item["removed"].append(what)
             return True
+        if first_failure:
+            entry["error"] = ("not run: `%s` failed first; run this after it succeeds: %s"
+                              % (first_failure[0], entry["cmd"]))
+            item["kept"].append(what)
+            return False
+        entry["ran"] = True
         rc, _, err = git(argv, root, NET_TIMEOUT if "push" in argv else LOCAL_GIT_TIMEOUT)
         entry["ok"] = rc == 0
         if rc != 0:
             entry["error"] = "%s (run it yourself: %s)" % (_last_line(err) or "exit %d" % rc, entry["cmd"])
             item["kept"].append(what)
+            first_failure.append(entry["cmd"])
             return False
         item["removed"].append(what)
         return True
 
     # 1. the checkout
-    removed = False
+    attempted = False
     if any(_inside(path, h) for h in here):
         item["kept"].append(path)
         item["fix"] = ("%s is the current folder; leave it (ExitWorktree with keep, or `/cd %s`), then remove "
@@ -2258,7 +2272,8 @@ def _cleanup_one(root, item, live, unknown, here, apply, remote, git):
             item["fix"] = ("%s has uncommitted changes; commit or discard them, or keep it. To remove it: "
                            "`git -C %s worktree remove %s`" % (path, root, path))
         else:
-            removed = step(["git", "-C", root, "worktree", "remove", path], path)
+            attempted = True
+            step(["git", "-C", root, "worktree", "remove", path], path)
     # 2. the branch: only one temper made, and only at the PR's merged head
     head = item.get("head")
     m = re.fullmatch(r"temper/pr-(.+)", branch)
@@ -2281,13 +2296,12 @@ def _cleanup_one(root, item, live, unknown, here, apply, remote, git):
                                "aren't needed: `git -C %s branch -D %s`" % (branch, item["pr"], head[:12], root, branch))
         return
     if tip:
-        if not (removed or (not apply and path not in item["kept"])):
+        if not attempted:  # the checkout is kept (uncommitted changes, current folder): so is its branch
             item["kept"].append(branch)
             item["branch_note"] = "%s is still checked out at %s; kept with it" % (branch, path)
             return
         # forced: a squash merge leaves the commit off the default branch
-        if not step(["git", "-C", root, "branch", "-D", branch], branch):
-            return
+        step(["git", "-C", root, "branch", "-D", branch], branch)
     # 3. the remote branch, only when its tip there is that commit too
     argv = ["git", "-C", root, "ls-remote", "--heads", remote, "refs/heads/%s" % branch]
     rc, out, err = git(argv, root, NET_TIMEOUT)

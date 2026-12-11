@@ -6,6 +6,7 @@ the real repo, the network or user config.
 
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -1627,6 +1628,38 @@ class CleanupTests(unittest.TestCase):
             self.assertNotIn(branch, e.local_branches())
             self.assertIn(branch, e.remote_heads())
             self.assertIn("origin/%s" % branch, c["kept"])
+            # the tip check alone keeps it: no push is even tried, so nothing failed
+            self.assertIn("commits after", c["remote_note"])
+            self.assertFalse([cmd for cmd in res["commands"] if " push " in cmd])
+            self.assertEqual(res["failed"], [])
+
+    def later_remote_commit(self, e, branch):
+        other = tempfile.mkdtemp(prefix="temper-clone-")
+        self.addCleanup(shutil.rmtree, other, True)
+        g(other, "clone", "-q", "-b", branch, e.bare, "c")
+        clone = os.path.join(other, "c")
+        g(clone, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-q",
+          "--allow-empty", "-m", "remote later")
+        g(clone, "push", "-q", "origin", branch)
+
+    def test_the_lease_keeps_a_remote_branch_that_moves_after_the_tip_check(self):
+        with CleanupEnv() as e:
+            run, path, branch, head = e.checkout()
+            e.merged(branch, head)
+
+            def git(argv, cwd, timeout):
+                out = tr._run_tool(argv, cwd, timeout)
+                if "ls-remote" in argv:  # someone pushes between the check and the delete
+                    self.later_remote_commit(e, branch)
+                return out
+
+            res = tr.cleanup(e.root, apply=True, gh=e.gh, git=git)
+            c = entry(res, run)
+            self.assertIn(branch, e.remote_heads())
+            self.assertNotEqual(g(e.bare, "rev-parse", "refs/heads/%s" % branch).strip(), head)
+            self.assertIn("origin/%s" % branch, c["kept"])
+            self.assertEqual(len(res["failed"]), 1)
+            self.assertIn("--force-with-lease=refs/heads/%s:%s" % (branch, head), res["failed"][0]["cmd"])
 
     def test_a_branch_temper_did_not_make_is_never_deleted(self):
         with CleanupEnv() as e:
@@ -1668,14 +1701,58 @@ class CleanupTests(unittest.TestCase):
                 return tr._run_tool(argv, cwd, timeout)
 
             res = tr.cleanup(e.root, apply=True, gh=e.gh, git=git)
-            self.assertEqual(len(res["failed"]), 1)
-            self.assertIn("worktree remove %s" % p1, res["failed"][0]["cmd"])
-            self.assertIn("Operation not permitted", res["failed"][0]["error"])
-            self.assertIn("run it yourself", res["failed"][0]["error"])
+            failed = res["failed"]
+            self.assertIn("worktree remove %s" % p1, failed[0]["cmd"])
+            self.assertIn("Operation not permitted", failed[0]["error"])
+            self.assertIn("run it yourself", failed[0]["error"])
+            # the branch deletes wait on the removal, listed in order, not dropped
+            self.assertEqual(len(failed), 3)
+            self.assertIn("branch -D %s" % b1, failed[1]["cmd"])
+            self.assertIn("--delete %s" % b1, failed[2]["cmd"])
+            for f in failed[1:]:
+                self.assertIn("not run", f["error"])
+                self.assertIn("failed first", f["error"])
+            self.assertFalse(any(c["ran"] for c in entry(res, r1)["commands"][1:]))
             self.assertTrue(os.path.isdir(p1))
             self.assertIn(b1, e.local_branches())
+            self.assertIn(b1, e.remote_heads())
             self.assertFalse(os.path.exists(p2))
             self.assertNotIn(b2, e.local_branches())
+            # the approved retry runs every listed command in order: nothing is left behind
+            for f in failed:
+                subprocess.run(shlex.split(f["cmd"]), check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertFalse(os.path.exists(p1))
+            self.assertNotIn(b1, e.local_branches())
+            self.assertNotIn(b1, e.remote_heads())
+
+    def test_a_failed_local_branch_delete_holds_back_the_remote_delete(self):
+        with CleanupEnv() as e:
+            run, path, branch, head = e.checkout()
+            e.merged(branch, head)
+
+            def git(argv, cwd, timeout):
+                if "branch" in argv and "-D" in argv:
+                    return 1, "", "error: injected"
+                return tr._run_tool(argv, cwd, timeout)
+
+            res = tr.cleanup(e.root, apply=True, gh=e.gh, git=git)
+            self.assertFalse(os.path.exists(path))
+            self.assertEqual([("branch -D" in f["cmd"], "--delete" in f["cmd"]) for f in res["failed"]],
+                             [(True, False), (False, True)])
+            self.assertIn("not run", res["failed"][1]["error"])
+            self.assertIn(branch, e.remote_heads())
+
+    def test_a_symlink_named_for_a_run_is_never_a_candidate(self):
+        with CleanupEnv() as e:
+            run, path, branch, head = e.checkout(where=(".temper", "worktrees"))
+            e.merged(branch, head)
+            link_dir = os.path.join(e.root, ".claude", "worktrees")
+            os.makedirs(link_dir, exist_ok=True)
+            other = temper_record.new_run("linked", cwd=e.root)
+            os.symlink(path, os.path.join(link_dir, other))
+            res = e.run(apply=False)
+            self.assertEqual([c["run"] for c in res["checkouts"]], [run])
+            self.assertEqual(entry(res, run)["path"], os.path.realpath(path))
 
     def test_cli_prints_json_and_exits_0_when_gh_fails(self):
         d = tempfile.mkdtemp(prefix="temper-fakebin-")
