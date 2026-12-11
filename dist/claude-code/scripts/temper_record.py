@@ -330,15 +330,27 @@ AMEND_EVENTS = ("plan.amend", "spec.change")
 NULL_BLOB = "0" * 40  # the amended file did not exist when it was recorded
 
 
+# Where a run's checkout can be (RC2.1): Claude Code makes it with EnterWorktree
+# under .claude/worktrees/; Codex, and runs from before that change, under
+# .temper/worktrees/. A lookup tries both, in this order.
+CHECKOUT_DIRS = ((".claude", "worktrees"), (".temper", "worktrees"))
+
+
+def run_checkouts(root, run_id):
+    """The places a run's checkout can be, in lookup order (RC2.1)."""
+    return [os.path.join(root, *parts, run_id) for parts in CHECKOUT_DIRS]
+
+
 def amended_blob(run_id, rel_path, cwd=None):
     """The git blob sha of an amended file as it is now, so the tamper scan
     exempts only this version of it (RV8). Looked up in the run's checkout
-    (<root>/.temper/worktrees/<run id>) when there is one, else in cwd's
-    checkout. NULL_BLOB when the file does not exist; None when git cannot say."""
+    when there is one (run_checkouts: <root>/.claude/worktrees/<run id>, then
+    <root>/.temper/worktrees/<run id>), else in cwd's checkout. NULL_BLOB when
+    the file does not exist; None when git cannot say."""
     if os.path.isabs(rel_path) or ".." in rel_path.replace("\\", "/").split("/"):
         return None
     cwd = os.path.abspath(cwd or os.getcwd())
-    checkouts = [os.path.join(main_root(cwd), ".temper", "worktrees", run_id)]
+    checkouts = run_checkouts(main_root(cwd), run_id)
     top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=cwd, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, text=True)
     if top.returncode == 0 and top.stdout.strip():

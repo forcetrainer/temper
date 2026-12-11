@@ -12,16 +12,22 @@ You're needed at two points: **agreeing what to build** and **checking the resul
 
 Run `setup` first. It adds temper's folders and settings to your project, and checks that your machine can do what a run needs. It shows you what it will add before it adds it, and it never merges anything.
 
+On Claude Code, setup also tells git to ignore `.claude/worktrees/`, where each run's copy of your code lives. It names two settings a run needs, and never changes them for you: Claude Code must be allowed to write outside the folder the session is in (`permissions.blockWritesOutsideWorkingDirectories` off), and your project's main folder must be in the sandbox's write roots.
+
 **Before your first run, commit and push setup's changes.** Setup offers to do this for you on a branch and open a pull request. You merge that pull request. A run starts from the main branch on GitHub, so until setup's changes are there, the first check fails and the run stops.
 
 ## 1. You ask
 
 Describe what you want in your own words, or point at a GitHub issue ("work on #123"). It doesn't need to be precise. Working out what's unclear is temper's job.
 
+Every run works in its own copy of your code, the **run checkout**, on its own branch. On Claude Code, temper makes it with Claude Code's own worktree tool and moves your session into it. It then checks straight away that it can still save its run records from there. If it can't, the run stops before any design work, tells you which setting is in the way, and leaves nothing behind. Your session stays in the run checkout until the run ends or you stop it, then goes back to where it was. The copy and its branch are kept, so follow-up work on the pull request picks up where it left off.
+
+**Tidying up.** Temper never merges, so it doesn't know when you have. At the start of your next run, it asks GitHub about each earlier run's pull request. When one has been merged, temper removes that run's copy and the branch it made, and tells you in one line per run what it removed. It leaves anything with unsaved changes, anything with commits made after the merge, and branches it didn't make. If GitHub can't be reached, it skips the tidy-up and carries on.
+
 Other ways in:
 - **"This is broken"**: a bug. Temper first shows the bug happening in a test that fails, then fixes it.
 - **"Address the comments on my PR"** or **"CI failed"**: follow-up work on an open pull request.
-- **"Try whether X works"**: an experiment (spike). No spec and no checks, on a branch that is never merged. You get a short write-up of what was learned.
+- **"Try whether X works"**: an experiment (spike). No spec and no checks, on a branch that is never merged. You get a short write-up of what was learned. When it ends, temper removes its copy of the code but keeps the branch, and the write-up tells you how to delete it.
 
 ## 2. Temper sizes the work
 
@@ -53,7 +59,7 @@ Don't want to read the whole spec? Ask **"explain this simply"** at any point.
 
 The agent splits the spec into small tasks and chooses how much model power each needs. A separate check confirms the breakdown doesn't contradict the spec. You aren't asked to approve the plan.
 
-A quick **preflight** check runs right away, while you're still there: can it save work and reach GitHub? If it needs a permission, it asks now rather than at 2 a.m.
+A quick **preflight** check runs right away, while you're still there: can it save work and reach GitHub? If it needs a permission, it asks now rather than at 2 a.m. (Whether the run checkout works was already checked when the run started.)
 
 Temper does the building on its own branch, named `temper/pr-<run id>`, so your own work is never touched. The run id is the short name temper gives that run.
 

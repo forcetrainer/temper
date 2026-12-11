@@ -523,9 +523,11 @@ class Probes(unittest.TestCase):
             run_setup(repo)
             res = ts.run_checks(repo, "codex", test_command="python3 -m unittest", gh=ok, which=fake_which)
             names = [p["name"] for p in res["probes"]]
-            for n in ("git_writable", "worktrees", "network", "push", "ignore_rule", "gh",
+            for n in ("git_writable", "network", "push", "ignore_rule", "gh",
                       "clean_tree", "reviewer", "python3", "test_command"):
                 self.assertIn(n, names)
+            self.assertNotIn("worktrees", names)
+            self.assertNotIn("claude_ignore", names)  # Codex: no .claude/worktrees/ probe
 
     def test_missing_test_command_is_a_failed_probe_with_fix(self):
         with temp_git_repo() as repo:
@@ -535,6 +537,72 @@ class Probes(unittest.TestCase):
             p = next(p for p in res["probes"] if p["name"] == "test_command")
             self.assertEqual(p["status"], "fail")
             self.assertIn("temper.toml", p["fix"])
+
+
+class ClaudeWorktreesTests(unittest.TestCase):
+    """HA4.1 and HA4.6: the `.claude/worktrees/` ignore rule and the run-checkout note."""
+
+    NOTE_WORDS = ("permissions.blockWritesOutsideWorkingDirectories", "write roots", "only when a run starts")
+
+    def test_claude_code_appends_the_rule_when_missing(self):
+        with temp_git_repo() as repo:
+            plan = run_setup(repo, "claude-code")
+            self.assertTrue(plan["append_claude_ignore"])
+            self.assertIn("will append `.claude/worktrees/` to .gitignore", ts.format_plan(plan))
+            self.assertIn(".claude/worktrees/", read(repo, ".gitignore").splitlines())
+            git(repo, "check-ignore", "-q", ".claude/worktrees/20261210-x-ab12/file.txt")
+            again = ts.make_plan(repo, "claude-code")
+            self.assertFalse(again["append_claude_ignore"])
+            self.assertFalse(again["append_ignore"])
+
+    def test_claude_code_leaves_an_existing_rule_alone(self):
+        with temp_git_repo() as repo:
+            write(repo, ".gitignore", ".temper/\n.claude/worktrees/\n")
+            plan = run_setup(repo, "claude-code")
+            self.assertFalse(plan["append_claude_ignore"])
+            self.assertEqual(read(repo, ".gitignore"), ".temper/\n.claude/worktrees/\n")
+
+    def test_adds_only_the_missing_rule(self):
+        with temp_git_repo() as repo:
+            write(repo, ".gitignore", ".temper/\n")
+            run_setup(repo, "claude-code")
+            lines = read(repo, ".gitignore").splitlines()
+            self.assertEqual(lines.count(".temper/"), 1)
+            self.assertEqual(lines.count(".claude/worktrees/"), 1)
+
+    def test_codex_adds_no_rule(self):
+        with temp_git_repo() as repo:
+            plan = run_setup(repo, "codex")
+            self.assertFalse(plan["append_claude_ignore"])
+            self.assertNotIn(".claude", read(repo, ".gitignore"))
+
+    def test_claude_code_check_prints_the_run_checkout_note(self):
+        with temp_git_repo() as repo:
+            run_setup(repo, "claude-code")
+            res = ts.run_checks(repo, "claude-code", gh=ok, which=fake_which)
+            text = ts.format_checks(res)
+            for word in self.NOTE_WORDS:
+                self.assertIn(word, text)
+            self.assertIn(os.path.realpath(repo), text)
+            p = next(p for p in res["probes"] if p["name"] == "claude_ignore")
+            self.assertEqual(p["status"], "pass")
+
+    def test_claude_code_check_flags_a_missing_rule_with_its_fix(self):
+        with temp_git_repo() as repo:
+            write(repo, ".gitignore", ".temper/\n")
+            res = ts.run_checks(repo, "claude-code", gh=ok, which=fake_which)
+            p = next(p for p in res["probes"] if p["name"] == "claude_ignore")
+            self.assertEqual((p["status"], p["cause"]), ("fail", "setup"))
+            self.assertIn("re-run setup", p["fix"])
+
+    def test_codex_check_prints_no_note(self):
+        with temp_git_repo() as repo:
+            run_setup(repo, "codex")
+            res = ts.run_checks(repo, "codex", gh=ok, which=fake_which)
+            text = ts.format_checks(res)
+            for word in self.NOTE_WORDS:
+                self.assertNotIn(word, text)
+            self.assertEqual(res["notes"], [])
 
 
 class Cli(unittest.TestCase):

@@ -17,7 +17,8 @@ Usage:
 Modes (DM1, DM9):
   scaffold  no docs/forge/: create docs/temper/ (specs/index.md, GLOSSARY.md,
             plans/, constraints.md, security.md), temper.toml, and the
-            `.temper/` ignore rule. Nothing is committed.
+            `.temper/` ignore rule (on Claude Code also `.claude/worktrees/`,
+            where run checkouts live, flow FL1.5). Nothing is committed.
   adopt     docs/forge/ exists: keep it as docs_root and add only: index,
             glossary, security file, temper.toml, the ignore rule, and an
             `**Owns:**` header plus `legacy: true` under each existing spec's
@@ -25,6 +26,11 @@ Modes (DM1, DM9):
             while a forge run is in progress (.forge/runs/*/run.json whose
             status is not final) or while the working tree is not clean.
   Existing files are never overwritten.
+
+On Claude Code, `check` (and `apply`) also print the run-checkout note (HA4.6):
+the check itself runs only when a run starts, and needs writes outside the
+session's working directory allowed and the main checkout root in the
+sandbox's write roots.
 
 Config (`temper.toml`, repo root, committed): docs_root, test_command, ci.
 Per-tier model overrides live there too ([models.<harness>.<tier>]).
@@ -327,12 +333,13 @@ def make_plan(repo, harness, dist=None, catalog=None):
     want("temper.toml", config_text(docs_root, test_command, ci))
 
     gi = os.path.join(repo, ".gitignore")
-    ignore = True
+    gi_lines = []
     if os.path.exists(gi):
         with open(gi, encoding="utf-8") as fh:
-            ignore = not any(l.strip() in (".temper", ".temper/") for l in fh.read().splitlines())
-    if ignore:
-        pass  # applied as an append; listed in the plan
+            gi_lines = [l.strip() for l in fh.read().splitlines()]
+    ignore = not any(l in (".temper", ".temper/") for l in gi_lines)
+    # Claude Code makes run checkouts with EnterWorktree under .claude/worktrees/ (FL1.5, HA4.1)
+    claude_ignore = harness == "claude-code" and not any(l in CLAUDE_WORKTREES_RULES for l in gi_lines)
     codex, cnotes = codex_install_items(repo, dist, harness, catalog,
                                         os.path.join(repo, "temper.toml")
                                         if os.path.exists(os.path.join(repo, "temper.toml")) else None)
@@ -346,8 +353,9 @@ def make_plan(repo, harness, dist=None, catalog=None):
         else:
             adds[rel] = text
     notes += cnotes
-    _check_all_dests(repo, set(adds) | set(edits) | ({".gitignore"} if ignore else set()))
-    if mode == "adopt" and (adds or edits or ignore):
+    gi_change = ignore or claude_ignore
+    _check_all_dests(repo, set(adds) | set(edits) | ({".gitignore"} if gi_change else set()))
+    if mode == "adopt" and (adds or edits or gi_change):
         running = forge_in_progress(repo)
         if running:
             raise SetupError(
@@ -358,7 +366,7 @@ def make_plan(repo, harness, dist=None, catalog=None):
         if out.strip():
             raise SetupError("the working tree has uncommitted changes; adoption is one commit of "
                              "its own, so commit or stash them first, then re-run setup")
-        targets = sorted(set(adds) | set(edits) | ({".gitignore"} if ignore else set()))
+        targets = sorted(set(adds) | set(edits) | ({".gitignore"} if gi_change else set()))
         probe = [t for t in targets if t != ".gitignore"]
         out = _git(repo, ["check-ignore", "--no-index", "--"] + probe)[1] if probe else ""
         if out.strip():
@@ -368,8 +376,15 @@ def make_plan(repo, harness, dist=None, catalog=None):
     if not test_command:
         notes.append("no test command detected; set test_command in temper.toml")
     return {"mode": mode, "docs_root": docs_root, "adds": adds, "edits": edits,
-            "append_ignore": ignore, "keeps": keeps, "test_command": test_command,
+            "append_ignore": ignore, "append_claude_ignore": claude_ignore, "keeps": keeps, "test_command": test_command,
             "ci": ci, "notes": notes}
+
+
+CLAUDE_WORKTREES_RULES = (".claude/worktrees/", ".claude/worktrees", "/.claude/worktrees/", "/.claude/worktrees")
+
+
+def _ignore_change(plan):
+    return bool(plan["append_ignore"] or plan.get("append_claude_ignore"))
 
 
 def _differs_note(rel, have, want):
@@ -392,10 +407,12 @@ def format_plan(plan):
         out += ["  ~ %s" % p for p in sorted(plan["edits"])]
     if plan["append_ignore"]:
         out.append("will append `.temper/` to .gitignore")
+    if plan.get("append_claude_ignore"):
+        out.append("will append `.claude/worktrees/` to .gitignore (where run checkouts live)")
     if plan["keeps"]:
         out.append("already present, left alone:")
         out += ["  = %s" % p for p in sorted(plan["keeps"])]
-    if not (plan["adds"] or plan["edits"] or plan["append_ignore"]):
+    if not (plan["adds"] or plan["edits"] or _ignore_change(plan)):
         out.append("nothing to add")
     out.append("test command: %s" % (plan["test_command"] or "(none detected)"))
     out.append("CI config: %s" % (", ".join(plan["ci"]) or "(none detected)"))
@@ -454,7 +471,7 @@ def check_commit_branch(repo, plan):
     must land on a branch of its own and reach the default branch through a PR.
     Same default-branch detection as temper_run (origin's HEAD, else main and
     master; init.defaultBranch; the tracked remote's HEAD)."""
-    if plan["mode"] != "adopt" or not (plan["adds"] or plan["edits"] or plan["append_ignore"]):
+    if plan["mode"] != "adopt" or not (plan["adds"] or plan["edits"] or _ignore_change(plan)):
         return
     branch = temper_run._current_branch(repo)
     if not branch:
@@ -469,24 +486,28 @@ def check_commit_branch(repo, plan):
 
 def apply_plan(repo, plan):
     written = []
-    if not (plan["adds"] or plan["edits"] or plan["append_ignore"]):
+    if not (plan["adds"] or plan["edits"] or _ignore_change(plan)):
         return written
     _check_all_dests(repo, set(plan["adds"]) | set(plan["edits"]) |
-                     ({".gitignore"} if plan["append_ignore"] else set()))
+                     ({".gitignore"} if _ignore_change(plan) else set()))
     for rel, text in plan["adds"].items():
         _write_new(os.path.join(repo, rel), text)
         written.append(rel)
     for rel, text in plan["edits"].items():
         _write_existing(os.path.join(repo, rel), text)
         written.append(rel)
-    if plan["append_ignore"]:
+    if _ignore_change(plan):
         gi = os.path.join(repo, ".gitignore")
         existing = ""
         if os.path.exists(gi):
             with open(gi, encoding="utf-8") as fh:
                 existing = fh.read()
-        _write_existing(gi, ("" if not existing or existing.endswith("\n") else "\n") +
-                        "# temper run records (local only)\n.temper/\n", append=True)
+        text = ""
+        if plan["append_ignore"]:
+            text += "# temper run records (local only)\n.temper/\n"
+        if plan.get("append_claude_ignore"):
+            text += "# temper run checkouts on Claude Code (EnterWorktree)\n.claude/worktrees/\n"
+        _write_existing(gi, ("" if not existing or existing.endswith("\n") else "\n") + text, append=True)
         written.append(".gitignore")
     if plan["mode"] == "adopt":
         paths = sorted(set(written))
@@ -504,18 +525,17 @@ def apply_plan(repo, plan):
 
 # ---------- probes and fixes ----------
 
-CAUSE = {"git_writable": "sandbox", "worktrees": "sandbox", "network": "network",
-         "push": "network", "gh": "auth", "ignore_rule": "setup", "clean_tree": "repo",
+CAUSE = {"git_writable": "sandbox", "network": "network",
+         "push": "network", "gh": "auth", "ignore_rule": "setup", "claude_ignore": "setup", "clean_tree": "repo",
          "reviewer": "config", "python3": "environment", "test_command": "environment"}
 
 
 def narrow_fix(name, harness, probe_fix):
     """Cause-specific narrowest fix for the harness and where it goes (never applied)."""
-    if name in ("git_writable", "worktrees"):
+    if name == "git_writable":
         if harness == "claude-code":
             return ("approve the one blocked git command when Claude Code asks; or add this repo's "
-                    "path to sandbox.filesystem.allowWrite in .claude/settings.local.json (worktrees: "
-                    "run `git worktree add` outside the sandbox). %s" % probe_fix)
+                    "path to sandbox.filesystem.allowWrite in .claude/settings.local.json. %s" % probe_fix)
         return ("approve the one blocked git command when Codex asks; or start Codex with "
                 "`--sandbox workspace-write` for this repo. %s" % probe_fix)
     if name in ("network", "push"):
@@ -533,8 +553,9 @@ def narrow_fix(name, harness, probe_fix):
 def run_checks(repo, harness, test_command=None, git=temper_preflight.run_git,
                gh=temper_preflight.run_gh, which=shutil.which, cmd=temper_preflight.run_cmd):
     """Run every preflight probe through temper_preflight plus python3 and the test command.
-    Returns {"probes": [{name, status, detail, fix, cause}], "failed": bool}."""
-    result = temper_preflight.run_preflight(repo, git=git, gh=gh, which=which, cmd=cmd)
+    Returns {"probes": [{name, status, detail, fix, cause}], "failed": bool, "notes": [str]};
+    on Claude Code the notes carry the run-checkout note (HA4.6)."""
+    result = temper_preflight.run_preflight(repo, git=git, gh=gh, which=which, cmd=cmd, harness=harness)
     probes = [dict(p) for p in result["probes"]]
     probes.append(_which_probe("python3", which("python3"), "install Python 3 and put it on PATH"))
     if test_command is None:
@@ -558,7 +579,21 @@ def run_checks(repo, harness, test_command=None, git=temper_preflight.run_git,
         p["cause"] = CAUSE.get(p["name"], "other")
         if p["status"] == "fail":
             p["fix"] = narrow_fix(p["name"], harness, p["fix"])
-    return {"probes": probes, "failed": any(p["status"] == "fail" for p in probes)}
+    notes = [run_checkout_note(repo)] if harness == "claude-code" else []
+    return {"probes": probes, "failed": any(p["status"] == "fail" for p in probes), "notes": notes}
+
+
+def run_checkout_note(repo):
+    """HA4.6: what the run-checkout check (flow FL1.5) needs; it runs only when a run starts."""
+    try:
+        root = temper_run.temper_record.main_root(repo)
+    except temper_run.temper_record.RecordError:
+        root = repo
+    return ("the run-checkout check runs only when a run starts (temper enters the run checkout with "
+            "EnterWorktree and writes its first record from there). It needs writes outside the session's "
+            "working directory allowed (`permissions.blockWritesOutsideWorkingDirectories` must not be on) "
+            "and the main checkout root %s in the sandbox's write roots (`sandbox.filesystem.allowWrite`). "
+            "Setup changes neither; set them yourself if a run start stops on them." % root)
 
 
 def _which_probe(name, found, fix):
@@ -574,6 +609,7 @@ def format_checks(res):
         if p["status"] == "fail":
             out.append("              cause: %s" % p["cause"])
             out.append("              fix: %s" % p["fix"])
+    out += ["note: " + n for n in res.get("notes", [])]
     if res["failed"]:
         out.append("Nothing was changed for you. Apply the fixes above, then re-run setup to confirm.")
     return "\n".join(out)

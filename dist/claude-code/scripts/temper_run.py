@@ -48,6 +48,10 @@ CLI (run from inside the run checkout; every command prints JSON):
                                               start read) and record plan.amend and the ruling
   temper_run.py merge-scope <run> [--merge SHA]   after a follow-up's merge is reviewed: the run base
                                               moves to the merge commit (a ruling)
+  temper_run.py cleanup [--apply] [--remote NAME] [--timeout SECS]
+                                              at the start of a run (Claude Code): remove merged runs'
+                                              checkouts and the branches temper made (FL1.7); dry run
+                                              unless --apply; a gh failure skips it (exit 0)
   temper_run.py second-family <run> [--spec P ...] [--base SHA] [--timeout SECS]
                                               the second-family reviewer (RV10); "not run" is never a pass
 
@@ -1413,20 +1417,20 @@ def load_config(cwd=None, base=None):
 HARNESS_EVENT = {"claude-code": "claude", "codex": "codex"}
 
 
-def _default_preflight(repo, reviewer_cmd, reviewer_health):
+def _default_preflight(repo, reviewer_cmd, reviewer_health, harness=None):
     import temper_preflight
     return temper_preflight.run_preflight(repo, reviewer_cmd=reviewer_cmd or None,
-                                          reviewer_health=reviewer_health or None)
+                                          reviewer_health=reviewer_health or None, harness=harness)
 
 
 def start_run(cwd, run_id, gear, klass, harness, source=None, specs=(), harness_version=None,
               catalog=None, preflight=None, now=None):
     """Run start (BU2): preflight, pin the tier models, record `run.start`.
 
-    Preflight failures that stop the run (HA5) are recorded as a stop; worktrees
-    unavailable means no side-by-side workers (BU5.5); a second-family
-    reviewer that did not respond is recorded "not run" when the final review
-    asks for it. `preflight` is injectable so tests never touch the network.
+    Preflight failures that stop the run (HA5) are recorded as a stop; noted
+    failures (the `.claude/worktrees/` ignore rule on Claude Code) come back as
+    `notes`, each a fix, and work continues; a second-family reviewer that did
+    not respond is recorded "not run" when the final review asks for it. `preflight` is injectable so tests never touch the network.
     The `plan` event follows from `init` once the plan exists."""
     import temper_models
     if harness not in HARNESS_EVENT:
@@ -1436,7 +1440,10 @@ def start_run(cwd, run_id, gear, klass, harness, source=None, specs=(), harness_
     cfg = load_config(cwd, base=head or None)   # the committed config at the run's start
     root = _root(cwd)
     d = _run_dir(root, run_id)
-    pre = (preflight or _default_preflight)(top, cfg["reviewer"]["command"], cfg["reviewer"]["health"])
+    if preflight is None:
+        def preflight(repo, reviewer_cmd, reviewer_health):
+            return _default_preflight(repo, reviewer_cmd, reviewer_health, harness=harness)
+    pre = preflight(top, cfg["reviewer"]["command"], cfg["reviewer"]["health"])
     model_cfg = None
     if cfg["has_models"]:
         model_cfg = os.path.join(d, CONFIG_FILE)  # a copy of the committed config, for temper_models.py
@@ -1449,7 +1456,7 @@ def start_run(cwd, run_id, gear, klass, harness, source=None, specs=(), harness_
     _write_json(os.path.join(d, "models.json"), {"harness": harness, "models": models})
     _write_json(os.path.join(d, "preflight.json"),
                 {"probes": [{"name": p["name"], "status": p["status"]} for p in pre.get("probes", [])],
-                 "reviewer_run": bool(pre.get("reviewer_run")), "serial": bool(pre.get("serial")),
+                 "reviewer_run": bool(pre.get("reviewer_run")),
                  "stop": bool(pre.get("stop"))})
     st = {"run": run_id, "root": root}
     base = head
@@ -1478,7 +1485,7 @@ def start_run(cwd, run_id, gear, klass, harness, source=None, specs=(), harness_
         _ev(st, {"ev": "alert", "kind": "preflight",
                  "summary": "preflight: fetch from the remote failed; the base may be stale"}, now)
     return {"run": run_id, "models": models, "preflight": pre.get("summary", ""), "stop": stop,
-            "serial": bool(pre.get("serial")), "alerts": list(pre.get("alerts", [])),
+            "notes": list(pre.get("notes", [])), "alerts": list(pre.get("alerts", [])),
             "stale_base": bool(pre.get("stale_base")), "reviewer_run": bool(pre.get("reviewer_run"))}
 
 
@@ -2038,6 +2045,282 @@ def _read_verdict(path):
         raise RunError("verdict %s is not JSON (%s); resume the reviewer once with this error (RV2.5)" % (path, exc))
 
 
+# --- cleanup of merged runs (FL1.7) -------------------------------------------
+
+GH_TIMEOUT = 20
+NET_TIMEOUT = 30
+LOCAL_GIT_TIMEOUT = 60
+
+
+def _q(argv):
+    return " ".join(shlex.quote(str(a)) for a in argv)
+
+
+def _run_tool(argv, cwd, timeout):
+    """Run argv with no stdin and no prompts; (rc, stdout, stderr). A missing
+    binary or a timeout comes back as a failing code, never raises."""
+    env = _env({"GH_PROMPT_DISABLED": "1", "GIT_ASKPASS": shutil.which("false") or "/usr/bin/false"})
+    try:
+        proc = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, universal_newlines=True, timeout=timeout, env=env)
+    except FileNotFoundError:
+        return 127, "", "%s not found; install it" % argv[0]
+    except subprocess.TimeoutExpired:
+        return 124, "", "timed out after %ds" % timeout
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def _last_line(text):
+    lines = [x.strip() for x in (text or "").splitlines() if x.strip()]
+    return lines[-1] if lines else ""
+
+
+def _cleanup_candidates(root):
+    """temper's own run checkouts that still exist: a folder in one of the
+    checkout dirs named for a run id with a record under .temper/runs/."""
+    runs = os.path.join(root, ".temper", "runs")
+    found = []
+    for parts in temper_record.CHECKOUT_DIRS:
+        base = os.path.join(root, *parts)
+        try:
+            names = sorted(os.listdir(base))
+        except OSError:
+            continue
+        for name in names:
+            path = os.path.join(base, name)
+            if (temper_record.RUN_ID_RE.fullmatch(name) and os.path.isdir(path)
+                    and os.path.isdir(os.path.join(runs, name))):
+                found.append((name, os.path.realpath(path)))
+    return found
+
+
+def _worktree_branch(path):
+    """(is its own worktree, checked-out branch or None)."""
+    rc, top, _ = _run_tool(["git", "-C", path, "rev-parse", "--show-toplevel"], path, LOCAL_GIT_TIMEOUT)
+    if rc != 0 or os.path.realpath(top.strip()) != path:
+        return False, None
+    rc, out, _ = _run_tool(["git", "-C", path, "symbolic-ref", "--short", "-q", "HEAD"], path, LOCAL_GIT_TIMEOUT)
+    return True, ((out.strip() or None) if rc == 0 else None)
+
+
+def _live_runs_by_branch(root):
+    """{branch: [run ids]} for runs with a live log (active or stopped), and the
+    live runs whose branch can't be told."""
+    runs = os.path.join(root, ".temper", "runs")
+    by_branch, unknown = {}, []
+    try:
+        names = sorted(os.listdir(runs))
+    except OSError:
+        return by_branch, unknown
+    for name in names:
+        if not (temper_record.RUN_ID_RE.fullmatch(name) and os.path.exists(os.path.join(runs, name, "live.jsonl"))):
+            continue
+        branch = None
+        try:
+            with open(os.path.join(runs, name, "state.json"), encoding="utf-8") as fh:
+                branch = json.load(fh).get("branch")
+        except (OSError, ValueError, AttributeError):
+            branch = None
+        if not branch:
+            for path in temper_record.run_checkouts(root, name):
+                if os.path.isdir(path):
+                    ok, branch = _worktree_branch(os.path.realpath(path))
+                    if ok and branch:
+                        break
+                    branch = None
+        if branch:
+            by_branch.setdefault(branch, []).append(name)
+        else:
+            unknown.append(name)
+    return by_branch, unknown
+
+
+def _pr_for_branch(root, branch, gh, timeout):
+    """(pr dict or None, error or None). The newest open PR wins; else the
+    newest merged one; else the newest closed one."""
+    argv = ["gh", "pr", "list", "--head", branch, "--state", "all",
+            "--json", "number,state,headRefOid,url", "--limit", "20"]
+    rc, out, err = gh(argv, root, timeout)
+    if rc != 0:
+        return None, "`%s` failed: %s" % (_q(argv), _last_line(err) or "exit %d" % rc)
+    try:
+        prs = json.loads(out or "[]")
+        if not isinstance(prs, list):
+            raise ValueError("not a list")
+    except ValueError as exc:
+        return None, "`%s` printed unreadable JSON (%s)" % (_q(argv), exc)
+    for want in ("OPEN", "MERGED", "CLOSED"):
+        for pr in prs:
+            if isinstance(pr, dict) and str(pr.get("state", "")).upper() == want:
+                return pr, None
+    return None, None
+
+
+def _inside(path, here):
+    return here == path or here.startswith(path + os.sep)
+
+
+def cleanup(cwd=None, apply=False, remote="origin", here=(), gh=None, git=None, timeout=GH_TIMEOUT):
+    """Clean up merged runs' checkouts and branches (FL1.7). Dry run unless
+    `apply`. Only temper's own run checkouts are looked at; `gh` is asked, with a
+    time limit, about the PR for the branch checked out in each; any gh failure
+    skips the whole cleanup (the run continues). `here` are folders that must
+    never be removed (the caller's cwd). `gh` and `git` are injectable:
+    callables (argv, cwd, timeout) -> (rc, stdout, stderr)."""
+    gh = gh or _run_tool
+    git = git or _run_tool
+    root = _root(cwd)
+    here = [os.path.realpath(h) for h in here if h]
+    result = {"root": root, "apply": bool(apply), "skipped": False, "message": None,
+              "checkouts": [], "commands": [], "failed": [], "summary": []}
+    candidates = []
+    for run_id, path in _cleanup_candidates(root):
+        own, branch = _worktree_branch(path)
+        item = {"run": run_id, "path": path, "branch": branch, "pr": None, "state": None,
+                "removed": [], "kept": [], "commands": []}
+        if not own:
+            item.update(state="not-a-worktree", action="leave",
+                        reason="%s is not a git worktree of its own; left alone" % path)
+        elif not branch:
+            item.update(state="no-branch", action="leave", reason="no branch is checked out there; left alone")
+        candidates.append(item)
+    for item in candidates:
+        if "action" in item:
+            continue
+        pr, err = _pr_for_branch(root, item["branch"], gh, timeout)
+        if err:
+            result.update(skipped=True, checkouts=[], message=(
+                "cleanup skipped: %s. Nothing was removed; the run continues. Fix: check that gh works "
+                "(`gh api user`; under a sandbox allow `gh *` to run outside it), then cleanup runs again "
+                "at the next run start" % err))
+            return result
+        if pr is None:
+            item.update(state="none", action="leave", reason="no PR for %s; left alone" % item["branch"])
+            continue
+        item["pr"] = pr.get("number")
+        item["state"] = str(pr.get("state", "")).lower()
+        item["head"] = pr.get("headRefOid")
+        if item["state"] != "merged":
+            item.update(action="leave", reason="PR #%s is %s; left alone" % (item["pr"], item["state"]))
+    live, unknown = _live_runs_by_branch(root)
+    for item in candidates:
+        if "action" not in item:
+            _cleanup_one(root, item, live, unknown, here, apply, remote, git)
+        result["checkouts"].append(item)
+        result["commands"] += [c["cmd"] for c in item["commands"]]
+        result["failed"] += [{"cmd": c["cmd"], "error": c["error"]} for c in item["commands"] if c.get("error")]
+        result["summary"].append(_cleanup_line(item, apply))
+    return result
+
+
+def _cleanup_one(root, item, live, unknown, here, apply, remote, git):
+    path, branch, run_id = item["path"], item["branch"], item["run"]
+    blocking = live.get(branch, []) + unknown
+    if blocking:
+        item.update(action="keep", reason="PR #%s is merged, but run(s) %s have a live log and may be on %s"
+                    % (item["pr"], ", ".join(blocking), branch),
+                    fix="resume or abandon those runs (`temper_run.py end <run> --outcome abandoned`, then "
+                        "`temper_record.py compact <run>`); cleanup runs again at the next run start")
+        item["kept"] += [path, branch]
+        return
+    item["action"] = "clean"
+
+    def step(argv, what):
+        entry = {"cmd": _q(argv), "ran": bool(apply), "ok": None, "error": None}
+        item["commands"].append(entry)
+        if not apply:
+            item["removed"].append(what)
+            return True
+        rc, _, err = git(argv, root, NET_TIMEOUT if "push" in argv else LOCAL_GIT_TIMEOUT)
+        entry["ok"] = rc == 0
+        if rc != 0:
+            entry["error"] = "%s (run it yourself: %s)" % (_last_line(err) or "exit %d" % rc, entry["cmd"])
+            item["kept"].append(what)
+            return False
+        item["removed"].append(what)
+        return True
+
+    # 1. the checkout
+    removed = False
+    if any(_inside(path, h) for h in here):
+        item["kept"].append(path)
+        item["fix"] = ("%s is the current folder; leave it (ExitWorktree with keep, or `/cd %s`), then remove "
+                       "it with `git -C %s worktree remove %s`" % (path, root, root, path))
+    else:
+        rc, out, err = git(["git", "-C", path, "status", "--porcelain", "--untracked-files=all"], root,
+                           LOCAL_GIT_TIMEOUT)
+        if rc != 0:
+            item["kept"].append(path)
+            item["fix"] = "`git -C %s status` failed (%s); check that folder, then remove it yourself" % (
+                path, _last_line(err) or "exit %d" % rc)
+        elif out.strip():
+            item["kept"].append(path)
+            item["fix"] = ("%s has uncommitted changes; commit or discard them, or keep it. To remove it: "
+                           "`git -C %s worktree remove %s`" % (path, root, path))
+        else:
+            removed = step(["git", "-C", root, "worktree", "remove", path], path)
+    # 2. the branch: only one temper made, and only at the PR's merged head
+    head = item.get("head")
+    m = re.fullmatch(r"temper/pr-(.+)", branch)
+    made = bool(m and temper_record.RUN_ID_RE.fullmatch(m.group(1))
+                and os.path.isdir(os.path.join(root, ".temper", "runs", m.group(1))))
+    if not made:
+        item["kept"].append(branch)
+        item["branch_note"] = "%s was not made by temper; never deleted" % branch
+        return
+    if not head:
+        item["kept"].append(branch)
+        item["branch_note"] = "gh gave no head commit for PR #%s; %s kept" % (item["pr"], branch)
+        return
+    rc, tip, err = git(["git", "-C", root, "rev-parse", "--verify", "-q", "refs/heads/%s" % branch], root,
+                       LOCAL_GIT_TIMEOUT)
+    tip = tip.strip() if rc == 0 else ""
+    if tip and tip != head:
+        item["kept"].append(branch)
+        item["branch_note"] = ("%s has commits after PR #%s's merged head %s; kept. Delete it yourself if they "
+                               "aren't needed: `git -C %s branch -D %s`" % (branch, item["pr"], head[:12], root, branch))
+        return
+    if tip:
+        if not (removed or (not apply and path not in item["kept"])):
+            item["kept"].append(branch)
+            item["branch_note"] = "%s is still checked out at %s; kept with it" % (branch, path)
+            return
+        # forced: a squash merge leaves the commit off the default branch
+        if not step(["git", "-C", root, "branch", "-D", branch], branch):
+            return
+    # 3. the remote branch, only when its tip there is that commit too
+    argv = ["git", "-C", root, "ls-remote", "--heads", remote, "refs/heads/%s" % branch]
+    rc, out, err = git(argv, root, NET_TIMEOUT)
+    if rc != 0:
+        item["kept"].append("%s/%s" % (remote, branch))
+        item["commands"].append({"cmd": _q(argv), "ran": True, "ok": False,
+                                 "error": "%s (run it yourself: %s)" % (_last_line(err) or "exit %d" % rc, _q(argv))})
+        return
+    rtip = out.split()[0] if out.split() else ""
+    if not rtip:
+        return  # already gone on the remote
+    if rtip != head:
+        item["kept"].append("%s/%s" % (remote, branch))
+        item["remote_note"] = ("%s/%s has commits after PR #%s's merged head; kept" % (remote, branch, item["pr"]))
+        return
+    # the lease makes the push refuse if the remote tip moved since ls-remote
+    step(["git", "-C", root, "push", "--force-with-lease=refs/heads/%s:%s" % (branch, head), remote,
+          "--delete", branch], "%s/%s" % (remote, branch))
+
+
+def _cleanup_line(item, apply):
+    """One line per run checkout: what was (or would be) removed, and what was kept."""
+    head = "%s (%s)" % (item["run"], item.get("branch") or "no branch")
+    if item.get("action") != "clean":
+        return "%s: %s" % (head, item.get("reason", "left alone"))
+    parts = []
+    if item["removed"]:
+        parts.append("%s %s" % ("removed" if apply else "would remove", ", ".join(item["removed"])))
+    if item["kept"]:
+        parts.append("kept %s" % ", ".join(item["kept"]))
+    return "%s: %s" % (head, "; ".join(parts) or "nothing to do")
+
+
 # --- CLI ---------------------------------------------------------------------
 
 def _read_text_file(path, flag):
@@ -2142,6 +2425,10 @@ def main(argv=None):
     p = sub.add_parser("merge-scope")
     p.add_argument("run")
     p.add_argument("--merge", default=None, help="the merge commit (default HEAD)")
+    p = sub.add_parser("cleanup")
+    p.add_argument("--apply", action="store_true", help="act; without it, only say what would be done")
+    p.add_argument("--remote", default="origin")
+    p.add_argument("--timeout", type=int, default=GH_TIMEOUT, help="time limit for each gh call (seconds)")
     p = sub.add_parser("second-family")
     p.add_argument("run")
     p.add_argument("--spec", action="append", default=[])
@@ -2212,6 +2499,8 @@ def main(argv=None):
                                reviewer=a.reviewer, merge=a.merge)
         elif c == "merge-scope":
             r = merge_scope(cwd, a.run, a.merge)
+        elif c == "cleanup":
+            r = cleanup(cwd, apply=a.apply, remote=a.remote, here=(os.getcwd(), a.repo), timeout=a.timeout)
         elif c == "second-family":
             r = second_family_review(cwd, a.run, a.spec, a.base, timeout=a.timeout)
         else:

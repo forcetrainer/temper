@@ -453,14 +453,25 @@ class EndToEndRun(unittest.TestCase):
         o.git("push", "-q", "origin", "main")
         r["setup_check"] = o.sh(SETUP_CMD + ["check", "--repo", root, "--harness", "claude-code"], root).stdout
 
-        # --- SKILL.md 1.5: the run, its branch and worktree ---
+        # --- SKILL.md 1.6 (Claude Code): the run, its branch and worktree ---
         o.run_id = o.record("new", SLUG).strip()
         o.git("fetch", "origin")
-        add = prompt_shape("SKILL.md", r"`git worktree add -b ([^`]+?) origin/<default branch>`")
-        add = re.sub(r"<([a-z]+) ([a-z]+)>", r"<\1_\2>", add).split()  # <run id> -> <run_id>, then split
-        o.branch = fill(add[0], slug=SLUG, run_id=o.run_id)
-        o.checkout = fill(add[1], root=root, run_id=o.run_id)
-        o.git("worktree", "add", "-b", o.branch, o.checkout, "origin/main")
+        # EnterWorktree (a harness tool) stands in as `git worktree add` at the path the prompt names,
+        # on a branch of the tool's own; the prompt's rename and run-checkout check follow.
+        where = prompt_shape("SKILL.md", r"It makes the run checkout at `([^`]+)`")
+        o.checkout = fill(where, root=root, run_id=o.run_id)
+        o.git("worktree", "add", "-b", "worktree-%s" % o.run_id, o.checkout, "origin/main")
+        rename = prompt_shape("SKILL.md", r"`git -C <checkout> branch -m ([^`]+)`")
+        o.branch = fill(rename, run_id=o.run_id)
+        o.git("-C", o.checkout, "branch", "-m", o.branch)
+        check = prompt_shape("SKILL.md", r"Write `(\{\"ev\":\"ruling\"[^`]*)` to `<root>/\.temper/runs/<run id>/")
+        event_file = os.path.join(o.run_dir, "checkout.json")
+        with open(event_file, "w", encoding="utf-8") as fh:
+            fh.write(check)
+        with open(event_file, "rb") as fh:
+            subprocess.run(RECORD_CMD + ["append", o.run_id, "-"], cwd=o.checkout, stdin=fh, check=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=o.env)
+        r["checkout_check"] = o.live_events()[0]
         # Owning specs for the files the request touches: none yet (a new area, so gear 3).
         r["owner_before"] = o.sh(LINT_CMD + ["owner", "calc/add.py", "--specs", os.path.join(root, SPECS_DIR)],
                                  root, ok=(1,)).stdout
@@ -695,9 +706,14 @@ class EndToEndRun(unittest.TestCase):
         self.assertFalse(r["test_harness"].get("question"))
         start = r["run_start"]
         self.assertIsNone(start["stop"])
-        self.assertFalse(start["serial"])
+        self.assertNotIn("serial", start)  # no worktree probe (HA5)
+        self.assertEqual(start["notes"], [])  # setup added the .claude/worktrees/ rule (HA4.1)
+        self.assertNotIn("wt:", start["preflight"])
+        self.assertIn("cignore:ok", start["preflight"])
         self.assertEqual(start["alerts"], [])
         self.assertTrue(start["reviewer_run"])
+        self.assertEqual(r["checkout_check"]["ev"], "ruling")  # the run's first event, from the run checkout
+        self.assertIn("/.claude/worktrees/", self.o.checkout)
         self.assertNotIn("lanes", r["init"])  # no lane fields: run-start alone says serial
         self.assertNotIn("serial", r["init"])
         self.assertIn("has no passing acceptance run", r["early_commit"])

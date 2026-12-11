@@ -495,7 +495,9 @@ class Round2ContentTest(unittest.TestCase):
         self.assertIn("Never create labels.", self.build)
 
     def test_stopped_runs_are_offered_at_intake(self):
-        self.assertIn("**Stopped runs first.**", self.skill)
+        # FL1.7: cleanup of merged runs comes first, then the stopped-runs check
+        self.assertIn("**Stopped runs.**", self.skill)
+        self.assertLess(self.skill.index("cleanup --apply"), self.skill.index("**Stopped runs.**"))
         self.assertIn("--outcome abandoned", self.skill)
 
 
@@ -542,6 +544,92 @@ class UntrustedTextTest(unittest.TestCase):
         self.assertIn("isn't checked out in another worktree", self.skill)
         self.assertIn("gh issue view <n> --json author", self.skill)
         self.assertIn("never use them as the request", self.skill)
+
+
+class EnterWorktreeTest(unittest.TestCase):
+    """FL1.5-FL1.7, FL9.3, FL10, FL11.1, BU5.5: the run checkout on Claude Code."""
+
+    def setUp(self):
+        self.skill = read(SRC, "skills", "temper", "SKILL.md")
+        self.build = read(SRC, "skills", "temper", "build.md")
+        self.both = self.skill + "\n" + self.build
+
+    def intake(self):
+        start = self.skill.index("## 1. Intake")
+        return self.skill[start:self.skill.index("## 2. Gear 1")]
+
+    def test_new_run_is_made_with_enter_worktree(self):
+        intake = self.intake()
+        self.assertIn("`EnterWorktree` with `name` `<run id>`", intake)
+        self.assertIn("<root>/.claude/worktrees/<run id>", intake)
+        self.assertIn("branch -m temper/pr-<run id>", intake)
+        self.assertIn("switch --no-track -C temper/pr-<run id> origin/<default branch>", intake)
+        self.assertIn("never with `git worktree add`", intake)
+        self.assertIn("`ExitWorktree`, or `/cd <root>`", intake)
+
+    def test_run_checkout_check_writes_with_the_file_tool_then_appends(self):
+        intake = self.intake()
+        self.assertIn("**Run-checkout check,**", intake)
+        check = intake[intake.index("**Run-checkout check,**"):]
+        self.assertIn("with your file tool", check)
+        self.assertIn("{{record_cmd}} append <run id> - < <root>/.temper/runs/<run id>/", check)
+        self.assertIn("permissions.blockWritesOutsideWorkingDirectories", check)
+        self.assertIn("write roots", check)
+        self.assertIn("Never change settings", check)
+
+    def test_exit_worktree_keep_and_remove_only_after_a_failed_start(self):
+        self.assertIn("`ExitWorktree` and `keep`", self.skill)
+        self.assertIn("`ExitWorktree` with `keep`", self.build)
+        for text in (self.skill, self.build):
+            for m in re.finditer(r"`ExitWorktree` (?:and|with) `remove`", text):
+                window = text[max(0, m.start() - 300):m.end() + 300]
+                with self.subTest(at=window[:80]):
+                    self.assertRegex(window, r"[Ff]ailed start|never `remove`|not `ExitWorktree`")
+        self.assertIn("this is the only time you use `remove`", self.skill)
+
+    def test_cleanup_runs_before_the_stopped_runs_check(self):
+        intake = self.intake()
+        self.assertIn("{{run_cmd}} --repo <root> cleanup --apply", intake)
+        self.assertLess(intake.index("cleanup --apply"), intake.index("**Stopped runs.**"))
+        self.assertIn("harness's own approval", intake[:intake.index("**Stopped runs.**")])
+
+    def test_follow_ups_reuse_the_pr_checkout_via_path(self):
+        fl11 = self.skill[self.skill.index("## 11. PR follow-up"):self.skill.index("## 12. Issues")]
+        self.assertIn("work in the PR's existing run checkout", fl11)
+        self.assertIn("`EnterWorktree` and `path`", fl11)
+        self.assertIn("merge --ff-only origin/<branch>", fl11)
+        self.assertIn("delete the branch `EnterWorktree` made", fl11)
+
+    def test_spike_checkout_removed_and_branch_kept(self):
+        spike = self.skill[self.skill.index("## 10. Spike"):self.skill.index("## 11. PR follow-up")]
+        self.assertIn("git -C <root> worktree remove <checkout>", spike)
+        self.assertIn("keeping its branch", spike)
+        self.assertIn("git branch -D spike/<run id>", spike)
+        self.assertIn("uncommitted changes is kept", spike)
+
+    def test_stop_and_run_end_leave_with_keep(self):
+        redirects = self.skill[self.skill.index("## 9. Redirects"):self.skill.index("## 10. Spike")]
+        self.assertIn("`ExitWorktree` and `keep`", redirects)
+        pr = self.build[self.build.index("## 8. PR"):self.build.index("## 9. Stops")]
+        self.assertIn("`ExitWorktree` with `keep`", pr)
+
+    def test_resume_enters_with_path(self):
+        self.assertIn("`EnterWorktree` and `path` `<checkout>`", self.skill)
+        self.assertIn("`EnterWorktree` and `path`", self.build[self.build.index("## 10. Warm resume"):])
+        self.assertIn("<root>/.claude/worktrees/<run>", self.build)
+
+    def test_no_wt_probe_or_serial_key(self):
+        for name, text in (("SKILL.md", self.skill), ("build.md", self.build)):
+            with self.subTest(file=name):
+                self.assertNotRegex(text, r"`serial|serial: true|\bwt\b|wt probe")
+        self.assertIn("When a side-by-side worktree can't be made", self.build)
+
+    def test_never_cd_rule_stays(self):
+        self.assertIn("**Never `cd`.**", self.skill)
+
+    def test_codex_path_is_unchanged(self):
+        self.assertIn("**Codex:** `git worktree add -b temper/pr-<run id> <root>/.temper/worktrees/<run id> "
+                      "origin/<default branch>`", self.skill)
 
 
 if __name__ == "__main__":
