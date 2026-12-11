@@ -29,7 +29,7 @@ Before gate 1 (or at go, for gear 1), run `python3 "${CLAUDE_PLUGIN_ROOT}/script
 
 **Gears 1 and 2 (no plan file).** Write a one-task plan in the same format at `<checkout>/.temper/plan-<run>.md`. It is ignored by git and never committed; it only feeds the scripts. Its **Spec** names the amended sections (gear 2), or reads `none (gear 1)` for gear 1; **Tests** carry the spec review's test cases (gear 2) or the bug's reproduction; **Acceptance** is the touched tests plus the full suite (gear 1), or the amendment's checks plus the full suite (gear 2).
 
-Then: `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_run.py" --repo <checkout> init <run> --plan <plan> --gear <1|2|3>`. Never pass `--no-accept-gate`: with the gate on, a task commit needs a passing acceptance run on exactly the tree being committed.
+Then: `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_run.py" --repo <checkout> init <run> --plan <plan> --gear <1|2|3>`. Never pass `--no-accept-gate` or `--no-review-gate`: with the gates on, a task commit needs a passing acceptance run on exactly the tree being committed, and `finish` needs the task's last review to cover its HEAD with nothing open.
 
 **The plan is pinned.** `init` copies the plan into the run record and records its sha256; `accept`, `next` and `start` read only that copy. Editing the plan file changes nothing until you re-pin it with `amend-plan` (section 4, step 5).
 

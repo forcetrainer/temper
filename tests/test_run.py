@@ -1294,5 +1294,70 @@ class FinalReviewRound2Tests(unittest.TestCase):
                 self.assertNotIn("serial", out)
 
 
+class FinalReviewRound3Tests(unittest.TestCase):
+    """Old lanes whose work is not on the run branch are refused; the CLI turns the review gate on."""
+
+    edit_state = FinalReviewRound2Tests.edit_state
+
+    def lane_commit(self, r, branch="lane-1"):
+        """An old lane branch with one commit that is not on the run branch."""
+        g(r.repo, "switch", "-q", "-c", branch)
+        write(os.path.join(r.repo, "f1.txt"), "lane work\n")
+        g(r.repo, "add", "f1.txt")
+        g(r.repo, "commit", "-q", "-m", "lane work")
+        g(r.repo, "switch", "-q", "run-branch")
+        return os.path.join(r.repo, ".temper", "lanes", "1")
+
+    def test_an_old_finished_or_blocked_lane_that_never_landed_is_refused(self):
+        for status in ("finished", "blocked"):
+            with Run([simple(1), simple(2, depends=[1])]) as r:
+                lane = self.lane_commit(r)
+                self.edit_state(r, 1, status=status, path=lane, branch="lane-1")
+                for call in (lambda: tr.next_tasks(r.repo, r.run), lambda: tr.resume(r.repo, r.run),
+                             lambda: tr.status(r.repo, r.run)):
+                    with self.assertRaises(tr.RunError) as cm:
+                        call()
+                    self.assertIn("not on the run branch", str(cm.exception), status)
+                    self.assertIn("start a new run", str(cm.exception), status)
+
+    def test_an_old_lane_whose_branch_is_gone_is_refused(self):
+        with Run([simple(1), simple(2, depends=[1])]) as r:
+            self.edit_state(r, 1, status="finished", path=os.path.join(r.repo, ".temper", "lanes", "1"),
+                            branch="lane-gone")
+            with self.assertRaises(tr.RunError) as cm:
+                tr.next_tasks(r.repo, r.run)
+            self.assertIn("start a new run", str(cm.exception))
+
+    def test_an_old_finished_lane_whose_commits_are_on_the_run_branch_loads(self):
+        with Run([simple(1), simple(2, depends=[1])]) as r:
+            lane = self.lane_commit(r)
+            g(r.repo, "merge", "-q", "--ff-only", "lane-1")
+            self.edit_state(r, 1, status="finished", path=lane, branch="lane-1")
+            self.assertEqual(tr.next_tasks(r.repo, r.run)["start"], [2])
+            self.assertEqual(tr.status(r.repo, r.run)["tasks"]["1"]["status"], "finished")
+
+    def cli_init(self, r, *extra):
+        run = temper_record.new_run("cli", cwd=r.repo)
+        proc = subprocess.run([sys.executable, tr.__file__, "--repo", r.repo, "init", run, "--plan", "docs/plan.md",
+                               *extra], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return run
+
+    def test_the_cli_turns_the_review_gate_on_unless_told_not_to(self):
+        with Run([simple(1)]) as r:
+            self.assertFalse(tr.status(r.repo, r.run)["review_gate"])
+            on = self.cli_init(r)
+            self.assertTrue(tr.status(r.repo, on)["review_gate"])
+            tr.start_task(r.repo, on, 1)
+            write(os.path.join(r.repo, "f1.txt"), "one\n")
+            tr.run_acceptance(r.repo, on, 1)
+            tr.commit_task(r.repo, on, 1, "feat", "one", ["f1.txt"])
+            with self.assertRaises(tr.RunError) as cm:
+                tr.finish_task(r.repo, on, 1)
+            self.assertIn("never reviewed", str(cm.exception))
+            off = self.cli_init(r, "--no-review-gate")
+            self.assertFalse(tr.status(r.repo, off)["review_gate"])
+
+
 if __name__ == "__main__":
     unittest.main()

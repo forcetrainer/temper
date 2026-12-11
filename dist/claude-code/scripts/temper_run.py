@@ -12,9 +12,11 @@ Two places matter:
     patches live under its `.temper/`.
 
 CLI (run from inside the run checkout; every command prints JSON):
-  temper_run.py init <run> --plan P [--gear G] [--timeout SECS] [--no-accept-gate]
+  temper_run.py init <run> --plan P [--gear G] [--timeout SECS] [--no-accept-gate] [--no-review-gate]
                 (the accept gate, on by default: a task commit needs a passing
-                `accept` on exactly that tree, BU3.3)
+                `accept` on exactly that tree, BU3.3; the review gate, on by
+                default: finish needs the last `reviewed` to cover HEAD with 0
+                open, trivial-tier tasks excepted, BU6.1)
   temper_run.py next <run>                    the next task to start, or a stop
   temper_run.py start <run> <task>            start the task in the run checkout (no worktree)
   temper_run.py commit <run> <task|final|docs> --type T (--subject S | --subject-file F) --path P ...
@@ -252,10 +254,12 @@ def _load(root, run_id):
 
 
 def _upgrade_state(st, path):
-    """State written by a temper with parallel lanes: a `landed` task is finished;
-    a task in any other old status (`reopened`, `replan`) or running in a lane
-    worktree instead of the run checkout can't be carried on, so it fails here
-    with the fix instead of stalling `next`."""
+    """State written by a temper with parallel lanes: a `landed` task is finished.
+    A task in any other old status (`reopened`, `replan`), or a finished, blocked or
+    running task built in a lane worktree whose commits are not all on the run
+    branch (its lane branch is not an ancestor of the run checkout's HEAD), can't be
+    carried on: its work would silently drop out of the PR. It fails here with the
+    fix instead."""
     fix = ("finish this run with the temper version that started it, or end it (`temper_run.py end %s "
            "--outcome abandoned`) and start a new run" % st.get("run"))
     checkout = st.get("checkout")
@@ -266,11 +270,24 @@ def _upgrade_state(st, path):
         elif status not in STATUSES:
             raise RunError("%s: task %s has status %r from an older temper (parallel lanes); %s"
                            % (path, k, status, fix))
-        elif (status == RUNNING and lane.get("path") and checkout
-              and os.path.realpath(lane["path"]) != os.path.realpath(checkout)):
-            raise RunError("%s: task %s is running in the lane worktree %s, not the run checkout %s "
-                           "(an older temper's parallel lanes); %s" % (path, k, lane["path"], checkout, fix))
+        elif (status in (RUNNING, FINISHED, BLOCKED) and lane.get("path") and checkout
+              and os.path.realpath(lane["path"]) != os.path.realpath(checkout)
+              and not _lane_on_run_branch(checkout, lane)):
+            raise RunError("%s: task %s (%s) was built in the lane worktree %s, not the run checkout %s, and its "
+                           "commits on %s are not on the run branch (an older temper's parallel lanes); %s"
+                           % (path, k, status, lane["path"], checkout, lane.get("branch") or "its lane branch", fix))
     return st
+
+
+def _lane_on_run_branch(checkout, lane):
+    """True when an old lane's branch exists and every commit on it is in the run checkout's HEAD."""
+    branch = lane.get("branch")
+    if not branch or not os.path.isdir(checkout):
+        return False
+    tip = _git(checkout, "rev-parse", "-q", "--verify", "%s^{commit}" % branch, check=False)
+    if tip.returncode != 0:
+        return False
+    return _is_ancestor(checkout, _text(tip.stdout).strip(), "HEAD")
 
 
 @contextlib.contextmanager
@@ -423,7 +440,8 @@ def init_run(cwd, run_id, plan, gear=3, timeout=DEFAULT_TIMEOUT, now=None, tampe
 
     review_gate (BU6.1): finish needs, for a task that is not trivial tier, a
     `reviewed` with 0 open that covered the task's HEAD. None (default) turns it
-    on when the run was started with `run-start`, like the tamper gate.
+    on when the run was started with `run-start`; the CLI turns it on unless
+    --no-review-gate is given.
 
     accept_gate (BU3.3): a task commit needs a passing acceptance run on exactly
     the tree being committed (`accept` records the tree's hash). The CLI turns
@@ -1266,6 +1284,7 @@ def status(cwd, run_id):
             "explain": cfg.get("explain"), "docs_root": cfg.get("docs_root"),
             "plan_sha256": st.get("plan_sha256"),
             "config_base": _config_base(st), "plan": st["plan"], "gear": st.get("gear"),
+            "review_gate": bool(st.get("review_gate")),
             "tasks": {k: {"status": v["status"], "path": v.get("path"), "branch": v.get("branch"),
                           "attempt": v["attempt"], "rounds": v["rounds"], "acc_fails": len(v["acc_fails"]),
                           "dispatch_failures": v["dispatch_failures"],
@@ -2040,6 +2059,8 @@ def main(argv=None):
     p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
     p.add_argument("--no-accept-gate", action="store_true",
                    help="allow task commits without a passing acceptance run on the same tree (BU3.3)")
+    p.add_argument("--no-review-gate", action="store_true",
+                   help="let finish skip the check that the last review covered HEAD with 0 open (BU6.1)")
     for name in ("next", "status"):
         sub.add_parser(name).add_argument("run")
     for name in ("start", "accept", "finish", "restart", "reviewer-unavailable"):
@@ -2132,7 +2153,7 @@ def main(argv=None):
     try:
         if c == "init":
             r = init_run(cwd, a.run, a.plan, a.gear, a.timeout,
-                         accept_gate=not a.no_accept_gate)
+                         accept_gate=not a.no_accept_gate, review_gate=not a.no_review_gate)
         elif c == "next":
             r = next_tasks(cwd, a.run)
         elif c == "start":
