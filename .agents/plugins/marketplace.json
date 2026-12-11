@@ -1,0 +1,22 @@
+{
+  "name": "temper",
+  "interface": {
+    "displayName": "temper"
+  },
+  "plugins": [
+    {
+      "name": "temper",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/forcetrainer/temper.git",
+        "path": "dist/codex",
+        "ref": "v0.1.0"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}
