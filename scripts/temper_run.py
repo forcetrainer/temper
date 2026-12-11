@@ -42,8 +42,8 @@ CLI (run from inside the run checkout; every command prints JSON):
   temper_run.py dispose <run> <task|final|merge> --verdict FILE [--area GLOB ...] [--defer ID ...]
                 [--reviewer main|security|second-family] [--merge SHA]
   temper_run.py amend-plan <run> --plan P --ruling TEXT [--summary TEXT]
-                                              re-pin the run's plan (the copy accept and the
-                                              scheduler read) and record plan.amend and the ruling
+                                              re-pin the run's plan (the copy accept, next and
+                                              start read) and record plan.amend and the ruling
   temper_run.py merge-scope <run> [--merge SHA]   after a follow-up's merge is reviewed: the run base
                                               moves to the merge commit (a ruling)
   temper_run.py second-family <run> [--spec P ...] [--base SHA] [--timeout SECS]
@@ -88,6 +88,8 @@ MAX_DISPATCH_FAILURES = 2      # BU4.4: one fresh retry, then a blocker
 DEFAULT_TIMEOUT = 30 * 60      # BU4.4
 
 PENDING, RUNNING, FINISHED, BLOCKED = ("pending", "running", "finished", "blocked")
+STATUSES = (PENDING, RUNNING, FINISHED, BLOCKED)
+_OLD_LANDED = "landed"  # state written before lanes were removed: a landed task is a finished one
 OPEN = (RUNNING,)  # finish is terminal: a finished task takes no more commits, scans or reviews
 LIMIT_KEYS = ("rounds", "acc_fails", "dispatch_failures")
 
@@ -241,11 +243,34 @@ def _load(root, run_id):
     path = os.path.join(_run_dir(root, run_id), "state.json")
     try:
         with open(path, encoding="utf-8") as fh:
-            return json.load(fh)
+            st = json.load(fh)
     except FileNotFoundError:
         raise RunError("run %s has no state; start it with `temper_run.py init %s --plan <plan>`" % (run_id, run_id))
     except ValueError as exc:
         raise RunError("%s is not valid JSON (%s); restore it, or resume the run cold from the live log" % (path, exc))
+    return _upgrade_state(st, path)
+
+
+def _upgrade_state(st, path):
+    """State written by a temper with parallel lanes: a `landed` task is finished;
+    a task in any other old status (`reopened`, `replan`) or running in a lane
+    worktree instead of the run checkout can't be carried on, so it fails here
+    with the fix instead of stalling `next`."""
+    fix = ("finish this run with the temper version that started it, or end it (`temper_run.py end %s "
+           "--outcome abandoned`) and start a new run" % st.get("run"))
+    checkout = st.get("checkout")
+    for k, lane in sorted((st.get("tasks") or {}).items()):
+        status = lane.get("status")
+        if status == _OLD_LANDED:
+            lane["status"] = FINISHED
+        elif status not in STATUSES:
+            raise RunError("%s: task %s has status %r from an older temper (parallel lanes); %s"
+                           % (path, k, status, fix))
+        elif (status == RUNNING and lane.get("path") and checkout
+              and os.path.realpath(lane["path"]) != os.path.realpath(checkout)):
+            raise RunError("%s: task %s is running in the lane worktree %s, not the run checkout %s "
+                           "(an older temper's parallel lanes); %s" % (path, k, lane["path"], checkout, fix))
+    return st
 
 
 @contextlib.contextmanager
@@ -382,24 +407,23 @@ def _where(st, lane):
     return st["checkout"]
 
 
-def effective_lanes(st):
-    if st.get("serial"):
-        return 1
-    return max(1, int(st["lanes"]))
-
-
 # --- init --------------------------------------------------------------------
 
 GEAR1_NO_SPEC_RE = re.compile(r"^Task \d+: Spec has no \[spec#section\] reference")
 
 
-def init_run(cwd, run_id, plan, gear=3, timeout=DEFAULT_TIMEOUT, now=None, tamper_gate=None, accept_gate=False):
+def init_run(cwd, run_id, plan, gear=3, timeout=DEFAULT_TIMEOUT, now=None, tamper_gate=None, accept_gate=False,
+             review_gate=None):
     """Create the run state. The run checkout is cwd's own worktree and branch;
     records stay at the main checkout root.
 
     tamper_gate: finish needs a tamper scan covering the task's HEAD (RV8, BU6.2).
     None (default) turns it on when the run was started with `run-start` (BU2,
     which precedes planning); pass True or False to choose explicitly.
+
+    review_gate (BU6.1): finish needs, for a task that is not trivial tier, a
+    `reviewed` with 0 open that covered the task's HEAD. None (default) turns it
+    on when the run was started with `run-start`, like the tamper gate.
 
     accept_gate (BU3.3): a task commit needs a passing acceptance run on exactly
     the tree being committed (`accept` records the tree's hash). The CLI turns
@@ -435,11 +459,12 @@ def init_run(cwd, run_id, plan, gear=3, timeout=DEFAULT_TIMEOUT, now=None, tampe
         # brief settings) and `tamper final --approval` always use it, even after merge-scope
         # moves `base`.
         "config_base": base,
-        "gear": gear, "lanes": 1, "timeout": timeout,
-        "serial": None, "tasks": {},
+        "gear": gear, "timeout": timeout, "tasks": {},
         "stops": [],
         "tamper_gate": (os.path.exists(os.path.join(d, "models.json")) if tamper_gate is None
                         else bool(tamper_gate)),
+        "review_gate": (os.path.exists(os.path.join(d, "models.json")) if review_gate is None
+                        else bool(review_gate)),
         "accept_gate": bool(accept_gate),
         "klass": _run_class(root, run_id),
     }
@@ -449,7 +474,7 @@ def init_run(cwd, run_id, plan, gear=3, timeout=DEFAULT_TIMEOUT, now=None, tampe
     _save(st)
     _ev(st, {"ev": "plan", "path": rel, "tasks": len(tasks)}, now)
     return {"run": run_id, "checkout": checkout, "branch": branch, "base": base,
-            "lanes": effective_lanes(st), "serial": st["serial"], "note": None,
+            "note": None,
             "plan_sha256": st["plan_sha256"]}
 
 
@@ -637,8 +662,7 @@ def start_task(cwd, run_id, task, now=None):
                            % (co, run_id))
         lane.update(path=co, branch=st["branch"], start=tip)
         lane.update(status=RUNNING, t_start=now, t_end=None)
-        return {"task": n, "path": lane["path"], "branch": lane["branch"], "base": tip,
-                "serial": True, "note": None}
+        return {"task": n, "path": lane["path"], "branch": lane["branch"], "base": tip, "note": None}
 
 
 def _task_commits(st, n, rng):
@@ -990,6 +1014,9 @@ def reviewed(cwd, run_id, task, round_, open_defects, now=None):
         if round_ < 1:
             raise RunError("review rounds start at 1; pass --round 1 for the first review")
         lane["rounds"] = max(lane["rounds"], round_)
+        # what this review covered: finish compares it with the task's HEAD (BU6.1)
+        lane["review"] = {"head": _out(st["checkout"], "rev-parse", "HEAD"), "open": int(open_defects),
+                          "round": round_}
         res = {"task": n, "round": round_, "open": open_defects, "blocker": None,
                "fix_round": open_defects > 0 and round_ < MAX_REVIEW_ROUNDS}
         if open_defects > 0 and round_ >= MAX_REVIEW_ROUNDS:
@@ -1027,7 +1054,9 @@ def reviewer_unavailable(cwd, run_id, task, now=None):
 def finish_task(cwd, run_id, task, now=None):
     """A task's last step (BU6): the run checkout is clean, the task has commits, and
     its latest commit has a clean tamper scan or acknowledged flags (RV8). With the
-    tamper gate on, a scan is required; an open or stale scan always refuses.
+    tamper gate on, a scan is required; an open or stale scan always refuses. With
+    the review gate on, a task that is not trivial tier needs its last `reviewed`
+    to cover HEAD with 0 open (BU6.1).
     Records `finish`; a finished task stays finished."""
     now = _now(now)
     with _locked(cwd, run_id) as st:
@@ -1054,6 +1083,18 @@ def finish_task(cwd, run_id, task, now=None):
                            "or accept it with `temper_run.py tamper-ack %s %d --ruling <why>`"
                            % (n, ", ".join("%s %s" % (f["kind"], f["path"]) for f in tam.get("flags", [])[:3]),
                               scan, run_id, n))
+        if st.get("review_gate") and _plan_task(st, n).get("tier") != "trivial":
+            rev = lane.get("review")
+            again = ("review the task (a fresh reviewer, or the same one resumed on the new commits), dispose "
+                     "the verdict, then run `temper_run.py reviewed %s %d --round <r> --open <open>`" % (run_id, n))
+            if not rev:
+                raise RunError("task %d was never reviewed; %s before finishing" % (n, again))
+            if rev.get("head") != head:
+                raise RunError("task %d has commits after its last review (reviewed %s, now %s); %s"
+                               % (n, str(rev.get("head"))[:12], head[:12], again))
+            if rev.get("open"):
+                raise RunError("task %d's last review (round %s) has %d real defect(s) open; fix them, commit, "
+                               "tamper-scan, then %s" % (n, rev.get("round"), rev["open"], again))
         lane.update(status=FINISHED, t_end=now)
         _ev(st, {"ev": "finish", "task": n}, now)
         return {"task": n, "status": FINISHED, "sha": head}
@@ -1224,8 +1265,7 @@ def status(cwd, run_id):
             "merge_base": mb, "test_command": cfg.get("test_command"), "ci": cfg.get("ci"),
             "explain": cfg.get("explain"), "docs_root": cfg.get("docs_root"),
             "plan_sha256": st.get("plan_sha256"),
-            "config_base": _config_base(st), "plan": st["plan"], "gear": st.get("gear"), "lanes": effective_lanes(st),
-            "serial": st.get("serial"),
+            "config_base": _config_base(st), "plan": st["plan"], "gear": st.get("gear"),
             "tasks": {k: {"status": v["status"], "path": v.get("path"), "branch": v.get("branch"),
                           "attempt": v["attempt"], "rounds": v["rounds"], "acc_fails": len(v["acc_fails"]),
                           "dispatch_failures": v["dispatch_failures"],

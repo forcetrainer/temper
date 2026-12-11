@@ -698,7 +698,8 @@ class EndToEndRun(unittest.TestCase):
         self.assertFalse(start["serial"])
         self.assertEqual(start["alerts"], [])
         self.assertTrue(start["reviewer_run"])
-        self.assertEqual(r["init"]["lanes"], 1)
+        self.assertNotIn("lanes", r["init"])  # no lane fields: run-start alone says serial
+        self.assertNotIn("serial", r["init"])
         self.assertIn("has no passing acceptance run", r["early_commit"])
 
     def test_tasks_run_one_at_a_time_in_the_run_checkout_and_finish_linearly(self):

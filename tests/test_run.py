@@ -58,7 +58,7 @@ def plan_text(tasks):
                 "  ```"]
         out += ["  " + c for c in t.get("acceptance", ['python3 -c "pass"'])]
         out += ["  ```",
-                "- **Tier:** standard (fixture)",
+                "- **Tier:** %s (fixture)" % t.get("tier", "standard"),
                 "- **Depends:** %s" % (", ".join(map(str, t.get("depends", []))) or "none"), ""]
     out += ["## Decisions made while planning", "", "- **Chain:** fixture", ""]
     return "\n".join(out)
@@ -117,8 +117,8 @@ class Run:
         return g(self.repo, "log", "--reverse", "--format=%s", "%s..HEAD" % self.base).splitlines()
 
 
-def simple(n, files=None, depends=(), acceptance=None):
-    t = {"id": n, "files": files or ["f%d.txt" % n], "depends": list(depends)}
+def simple(n, files=None, depends=(), acceptance=None, tier="standard"):
+    t = {"id": n, "files": files or ["f%d.txt" % n], "depends": list(depends), "tier": tier}
     if acceptance:
         t["acceptance"] = acceptance
     return t
@@ -1208,6 +1208,90 @@ class FinalReviewRound1Tests(unittest.TestCase):
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(g(r.repo, "log", "-1", "--format=%s").strip(), 'docs: fix "quoted" $(not run) summary')
+
+
+class FinalReviewRound2Tests(unittest.TestCase):
+    """Final-review fixes: the review gate on finish, older run state, no lane fields."""
+
+    def test_finish_needs_a_review_with_nothing_open_that_covers_head(self):
+        with Run([simple(1)], review_gate=True) as r:
+            tr.start_task(r.repo, r.run, 1)
+            r.do(1, {"f1.txt": "one\n"})
+            with self.assertRaises(tr.RunError) as cm:
+                tr.finish_task(r.repo, r.run, 1)
+            self.assertIn("never reviewed", str(cm.exception))
+            self.assertTrue(tr.reviewed(r.repo, r.run, 1, 1, 1)["fix_round"])
+            with self.assertRaises(tr.RunError) as cm:
+                tr.finish_task(r.repo, r.run, 1)
+            self.assertIn("1 real defect(s) open", str(cm.exception))
+            write(os.path.join(r.repo, "f1.txt"), "one, fixed\n")
+            tr.commit_task(r.repo, r.run, 1, "fix", "fix round", ["f1.txt"], round_=2)
+            with self.assertRaises(tr.RunError) as cm:
+                tr.finish_task(r.repo, r.run, 1)
+            self.assertIn("commits after its last review", str(cm.exception))
+            self.assertIn("temper_run.py reviewed %s 1 --round" % r.run, str(cm.exception))
+            self.assertEqual(tr.status(r.repo, r.run)["tasks"]["1"]["status"], "running")
+            tr.reviewed(r.repo, r.run, 1, 2, 0)
+            self.assertEqual(tr.finish_task(r.repo, r.run, 1)["status"], "finished")
+
+    def test_a_trivial_task_skips_review_and_finishes_without_one(self):
+        with Run([simple(1, tier="trivial"), simple(2)], review_gate=True) as r:
+            tr.start_task(r.repo, r.run, 1)
+            r.do(1, {"f1.txt": "one\n"})
+            self.assertEqual(tr.finish_task(r.repo, r.run, 1)["status"], "finished")
+            tr.start_task(r.repo, r.run, 2)
+            r.do(2, {"f2.txt": "two\n"})
+            with self.assertRaises(tr.RunError):
+                tr.finish_task(r.repo, r.run, 2)
+
+    def test_the_review_gate_is_on_for_runs_started_with_run_start(self):
+        with Run([simple(1)]) as r:
+            self.assertFalse(tr._load(r.repo, r.run)["review_gate"])
+            run = temper_record.new_run("started", cwd=r.repo)
+            write(os.path.join(temper_record.run_dir(run, r.repo), "models.json"), "{}\n")
+            tr.init_run(r.repo, run, "docs/plan.md")
+            self.assertTrue(tr._load(r.repo, run)["review_gate"])
+
+    def edit_state(self, r, task, **fields):
+        path = os.path.join(temper_record.run_dir(r.run, r.repo), "state.json")
+        with open(path, encoding="utf-8") as fh:
+            st = json.load(fh)
+        st["tasks"][str(task)].update(fields)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(st, fh)
+
+    def test_older_state_with_a_landed_task_counts_it_as_finished(self):
+        with Run([simple(1), simple(2, depends=[1])]) as r:
+            self.edit_state(r, 1, status="landed")
+            self.assertEqual(tr.next_tasks(r.repo, r.run)["start"], [2])
+            self.assertEqual(tr.status(r.repo, r.run)["tasks"]["1"]["status"], "finished")
+            self.assertEqual(tr.resume(r.repo, r.run)["finished"], [1])
+
+    def test_older_state_with_a_reopened_task_fails_with_the_fix(self):
+        with Run([simple(1), simple(2, depends=[1])]) as r:
+            self.edit_state(r, 1, status="reopened")
+            for call in (lambda: tr.next_tasks(r.repo, r.run), lambda: tr.resume(r.repo, r.run),
+                         lambda: tr.status(r.repo, r.run)):
+                with self.assertRaises(tr.RunError) as cm:
+                    call()
+                self.assertIn("'reopened'", str(cm.exception))
+                self.assertIn("start a new run", str(cm.exception))
+
+    def test_older_state_with_a_task_running_in_a_lane_worktree_fails_with_the_fix(self):
+        with Run([simple(1), simple(2)]) as r:
+            lane = os.path.join(r.repo, ".temper", "lanes", "1")
+            self.edit_state(r, 1, status="running", path=lane, branch="temper/lane-1")
+            for call in (lambda: tr.next_tasks(r.repo, r.run), lambda: tr.resume(r.repo, r.run)):
+                with self.assertRaises(tr.RunError) as cm:
+                    call()
+                self.assertIn("lane worktree %s" % lane, str(cm.exception))
+                self.assertIn("start a new run", str(cm.exception))
+
+    def test_init_status_and_start_carry_no_lane_fields(self):
+        with Run([simple(1)]) as r:
+            for out in (r.init, tr.status(r.repo, r.run), tr.start_task(r.repo, r.run, 1)):
+                self.assertNotIn("lanes", out)
+                self.assertNotIn("serial", out)
 
 
 if __name__ == "__main__":
