@@ -41,7 +41,12 @@ CLI:
     the file). The title defaults to the plan's title.
 
 Tamper flags are read from the run log (`tamper` events, and `tamper ack`
-rulings) and lead Needs your attention, open or accepted. A run branch that
+rulings) and lead Needs your attention, each by name: flags still open first,
+then accepted undeclared flags, then accepted precise-check flags, then every
+Test changes entry and **Subset:** task in the current plan pin but not in the
+first pin (RV8.4). The Run summary gets one tamper line from the events' counts
+(tests deleted and rewritten, declared and not); a record with no counts gets
+none. A run branch that
 edits temper.toml is flagged (the run used the base commit's version).
 Blocker events with no task, or whose task has no blocked lane, are listed too.
 
@@ -285,35 +290,100 @@ def _what(inp):
     return out
 
 
+# Flags the declared-change checks raise (RV8.2): "undeclared" when the test isn't in the Test
+# changes that apply. Every other kind is a precise check (RV8.1).
+DECLARED_CHECK_KINDS = ("deleted-test", "edited-assertion")
+
+
+def _flag_name(f):
+    path = str(f.get("path", ""))
+    return "%s::%s" % (path, f["test"]) if f.get("test") else path
+
+
 def tamper_status(events):
-    """[(key, last tamper event, ack ruling or None)] for every scan that flagged
-    something, in log order. A later clean scan of the same task clears it."""
-    state, order = {}, []
+    """What the log says about tamper flags (RV8): {"open": [...], "acked": [...], "counts": ...}.
+
+    open and acked hold (task key, flag, ruling or None); a flag is {"kind", "path",
+    "test"?, "id"?}, or for a record from before flags were named, {"legacy": True,
+    "kind", "paths"}. A scan replaces its task's open flags; a `tamper ack` ruling
+    moves them to acked, where they stay (a later clean scan doesn't clear a named
+    flag). counts is the summary line's numbers: the final scan's latest counts, else
+    each task's latest summed; None when no event carries counts (an older record)."""
+    open_by, order, acked, latest = {}, [], [], {}
     for e in events:
-        if e.get("ev") == "tamper" and e.get("kind") == "allowed":  # --allow: accepted by a ruling
-            key = ("allowed", e.get("task", "final"), len(order))
-            order.append(key)
-            state[key] = (e, "")
-            continue
-        if e.get("ev") == "ruling" and str(e.get("ruling", "")).startswith("tamper allow"):
-            for key in reversed(order):
-                if isinstance(key, tuple) and key[1] == e.get("task", "final") and key in state:
-                    state[key] = (state[key][0], e["ruling"][len("tamper allow"):].lstrip(": ").strip())
-                    break
-            continue
-        if e.get("ev") == "tamper":
+        ev = e.get("ev")
+        if ev == "tamper":
             key = e.get("task", "final")
-            if e.get("kind") == "clean" or not e.get("paths") and not e.get("kind"):
-                state.pop(key, None)
-                continue
+            if all(isinstance(e.get(c), int) and not isinstance(e.get(c), bool)
+                   for c in ("deleted", "rewritten", "declared", "undeclared")):
+                latest[key] = {c: e[c] for c in ("deleted", "rewritten", "declared", "undeclared")}
             if key not in order:
                 order.append(key)
-            state[key] = (e, None)
-        elif e.get("ev") == "ruling" and str(e.get("ruling", "")).startswith("tamper ack"):
+            if isinstance(e.get("flags"), list):
+                open_by[key] = [dict(f, legacy=False) for f in e["flags"] if isinstance(f, dict)]
+                continue
+            if e.get("kind") == "clean" or not e.get("paths") and not e.get("kind"):
+                open_by[key] = []
+                acked[:] = [a for a in acked if not (a[0] == key and a[1].get("legacy"))]
+                continue
+            open_by[key] = [{"legacy": True, "kind": e.get("kind", ""), "paths": list(e.get("paths", []))}]
+        elif ev == "ruling" and str(e.get("ruling", "")).startswith("tamper ack"):
             key = e.get("task", "final")
-            if key in state:
-                state[key] = (state[key][0], e["ruling"][len("tamper ack"):].lstrip(": ").strip())
-    return [(k, state[k][0], state[k][1]) for k in order if k in state]
+            reason = e["ruling"][len("tamper ack"):].lstrip(": ").strip()
+            for f in open_by.get(key, []):
+                same = [a for a in acked if a[0] == key and not f.get("legacy") and a[1].get("id")
+                        and a[1].get("id") == f.get("id")]
+                if not same:
+                    acked.append((key, f, reason))
+            open_by[key] = []
+    opened = [(k, f, None) for k in order for f in open_by.get(k, [])]
+    if "final" in latest:
+        counts = latest["final"]
+    elif latest:
+        counts = {c: sum(v[c] for v in latest.values()) for c in ("deleted", "rewritten", "declared", "undeclared")}
+    else:
+        counts = None
+    return {"open": opened, "acked": acked, "counts": counts}
+
+
+def _tamper_summary(counts):
+    """The Run summary's tamper line (RV8.4); None for a record with no counts."""
+    if counts is None:
+        return None
+    head = "%d deleted and %d rewritten" % (counts["deleted"], counts["rewritten"])
+    if counts["undeclared"] == 0:
+        return "- Tests: %s, all declared in the plan." % head
+    return "- Tests: %s; %d declared in the plan, %d not declared." % (head, counts["declared"],
+                                                                       counts["undeclared"])
+
+
+def _tamper_item(key, f, ack):
+    where = "task %s" % key if key != "final" else "final review"
+    state = "open" if ack is None else "accepted: %s" % clean(ack or "no reason recorded")
+    if f.get("legacy"):
+        paths = ", ".join(_code(p) for p in f.get("paths", [])) or "no paths"
+        return "**Tamper flag (%s, %s):** %s in %s" % (where, state, clean(f.get("kind", "")), paths)
+    return "**Tamper flag (%s, %s):** %s in %s" % (where, state, clean(f.get("kind", "")), _code(_flag_name(f)))
+
+
+def _added_after_first_pin(run):
+    """Test changes entries and Subset tasks the current pin has and the first pin didn't (BU1.6)."""
+    run_id = os.path.basename(run["dir"])
+    try:
+        added = temper_run.declared_since_first_pin(run["root"], run_id)
+    except (temper_run.RunError, OSError):
+        return []
+    items = []
+    for entry in added["tests"]:
+        m = re.match(r"^(task \d+) (delete|rewrite): (.*)$", entry)
+        if m:
+            items.append("**Test change added after the plan was first pinned (%s, %s):** %s"
+                         % (m.group(1), m.group(2), _code(m.group(3))))
+        else:
+            items.append("**Test change added after the plan was first pinned:** %s" % _code(entry))
+    for n in added["subset"]:
+        items.append("**Subset added or changed after the plan was first pinned:** task %s" % clean(n))
+    return items
 
 
 def config_changed(run):
@@ -362,20 +432,14 @@ def _open_behind_blocker(run, task):
 def _attention(run, inp, resolved_later=None, security=()):
     evs, st = run["events"], run["state"]
     items = []
-    for key, e, ack in tamper_status(evs):  # RV8: tamper flags lead the PR
-        if isinstance(key, tuple):  # edits to existing tests accepted with --allow
-            where = "task %s" % key[1] if key[1] != "final" else "final review"
-            items.append("**Test edits accepted (%s: %s):** %s"
-                         % (where, clean(ack or "no reason recorded"),
-                            ", ".join(_code(p) for p in e.get("paths", [])) or "no paths"))
-            continue
-        where = "task %s" % key if key != "final" else "final review"
-        paths = ", ".join(_code(p) for p in e.get("paths", [])) or "no paths"
-        if ack is None:
-            items.append("**Tamper flag (%s, open):** %s in %s" % (where, clean(e.get("kind", "")), paths))
-        else:
-            items.append("**Tamper flag (%s, accepted: %s):** %s in %s"
-                         % (where, clean(ack), clean(e.get("kind", "")), paths))
+    tam = tamper_status(evs)
+    for key, f, ack in tam["open"]:  # RV8.4: flags still open lead the tamper items
+        items.append(_tamper_item(key, f, ack))
+    for precise in (False, True):  # then accepted ones: undeclared, then precise-check
+        for key, f, ack in tam["acked"]:
+            if (f.get("kind") not in DECLARED_CHECK_KINDS and not f.get("legacy")) == precise:
+                items.append(_tamper_item(key, f, ack))
+    items.extend(_added_after_first_pin(run))
     for t in _list(inp, "tamper"):
         items.append("**Tamper flag:** %s" % clean(t))
     if config_changed(run):
@@ -711,6 +775,9 @@ def _summary(run, run_id):
         out.append("- Second-family reviewer: %s." % clean(sf[-1].get("outcome", "not run")))
     else:
         out.append("- Second-family reviewer: not run.")
+    line = _tamper_summary(tamper_status(evs)["counts"])
+    if line:
+        out.append(line)
     out.append("- Run record (local): `.temper/runs/%s/`." % run_id)
     return out
 

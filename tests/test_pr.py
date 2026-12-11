@@ -242,13 +242,62 @@ class PRBodyTests(unittest.TestCase):
             r.ev({"ev": "tamper", "task": 1, "kind": "clean", "paths": []})
             self.assertNotIn("Tamper flag", r.body())
 
-    def test_allowed_test_edits_show_as_accepted(self):
+    def test_summary_line_counts_declared_and_nothing_to_attend(self):
         with RunRepo() as r:
-            r.ev({"ev": "tamper", "task": 1, "kind": "allowed", "paths": ["tests/test_one.py"]})
-            r.ev({"ev": "ruling", "task": 1, "ruling": "tamper allow: spec changed the check", "summary": "x"})
-            r.ev({"ev": "tamper", "task": 1, "kind": "clean", "paths": []})
+            r.ev({"ev": "tamper", "task": 1, "kind": "clean", "paths": [], "flags": [],
+                  "deleted": 50, "rewritten": 10, "declared": 60, "undeclared": 0})
+            r.ev({"ev": "tamper", "task": 2, "kind": "clean", "paths": [], "flags": [],
+                  "deleted": 5, "rewritten": 2, "declared": 7, "undeclared": 0})
+            body = r.body()
+            self.assertIn("- Tests: 55 deleted and 12 rewritten, all declared in the plan.", section(body, 7))
+            self.assertNotIn("amper", section(body, 2))
+
+    def test_summary_line_names_undeclared_and_older_records_have_none(self):
+        with RunRepo() as r:
+            r.ev({"ev": "tamper", "task": 1, "kind": "deleted-test", "paths": ["a.py"],
+                  "flags": [{"kind": "deleted-test", "path": "a.py", "test": "t", "id": "8d1b2c3d4e5f6074"}],
+                  "deleted": 3, "rewritten": 1, "declared": 2, "undeclared": 2})
+            self.assertIn("- Tests: 3 deleted and 1 rewritten; 2 declared in the plan, 2 not declared.",
+                          section(r.body(), 7))
+        with RunRepo() as r:
+            r.ev({"ev": "tamper", "task": 1, "kind": "deleted-test", "paths": ["tests/test_one.py"]})
+            body = r.body()
+            self.assertNotIn("- Tests:", section(body, 7))
+            self.assertIn("- **Tamper flag (task 1, open):** deleted-test in `tests/test_one.py`", section(body, 2))
+
+    def test_open_flags_by_name_precede_acknowledged_ones(self):
+        with RunRepo() as r:
+            skip = {"kind": "skipped-test", "path": "tests/test_s.py", "id": "5a1b2c3d4e5f6071"}
+            gone = {"kind": "deleted-test", "path": "tests/test_g.py", "test": "test_g", "id": "6b1b2c3d4e5f6072"}
+            r.ev({"ev": "tamper", "task": 1, "kind": "deleted-test,skipped-test", "paths": ["tests/test_g.py",
+                  "tests/test_s.py"], "flags": [skip, gone]})
+            r.ev({"ev": "ruling", "task": 1, "ruling": "tamper ack: helper went with it", "summary": "x"})
+            r.ev({"ev": "tamper", "task": 1, "kind": "clean", "paths": [], "flags": []})
+            r.ev({"ev": "tamper", "task": 2, "kind": "deleted-test", "paths": ["tests/test_a.py"],
+                  "flags": [{"kind": "deleted-test", "path": "tests/test_a.py", "test": "test_x", "id": "7c1b2c3d4e5f6073"}]})
+            att = section(r.body(), 2).splitlines()
+            self.assertTrue(att[0].startswith("- **Tamper flag (task 2, open):** deleted-test in "
+                                              "`tests/test_a.py::test_x`"), att)
+            self.assertIn("- **Tamper flag (task 1, accepted: helper went with it):** deleted-test in "
+                          "`tests/test_g.py::test_g`", att[1])
+            self.assertIn("accepted: helper went with it):** skipped-test in `tests/test_s.py`", att[2])
+
+    def test_entries_added_after_the_first_pin_are_listed_by_name(self):
+        def amend(r, entries, why):
+            text = PLAN.replace("- **Tier:**", "- **Test changes:**\n%s\n- **Subset:** the suite is slow\n- **Tier:**"
+                                % "\n".join("  - delete: `%s`" % e for e in entries))
+            write(os.path.join(r.repo, "docs/temper/plans/plan.md"), text)
+            g(r.repo, "add", "docs/temper/plans/plan.md")
+            g(r.repo, "commit", "-q", "-m", "amend", "--trailer", "Temper-Run: " + r.run,
+              "--trailer", "Temper-Task: docs")
+            tr.amend_plan(r.repo, r.run, "docs/temper/plans/plan.md", why)
+        with RunRepo() as r:
+            amend(r, ["tests/b.py::test_y", "tests/c.py::test_z"], "declare two tests")
+            amend(r, ["tests/b.py::test_y"], "drop one again")
             att = section(r.body(), 2)
-            self.assertIn("**Test edits accepted (task 1: spec changed the check):** `tests/test_one.py`", att)
+            self.assertIn("(task 1, delete):** `tests/b.py::test\\_y`".replace("\\_", "_"), att)
+            self.assertNotIn("test_z", att)
+            self.assertIn("**Subset added or changed after the plan was first pinned:** task 1", att)
 
     def test_non_numeric_issues_name_the_fix(self):
         with RunRepo() as r:
