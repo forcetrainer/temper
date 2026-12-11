@@ -18,7 +18,7 @@ This run is driven by the installed temper 0.2.0, which doesn't read Test change
   - `init` keeps a first-pin copy of the plan. `amend-plan`, and resume's re-pin of a committed plan edit, keep it unchanged. `plan.amend` lists the Test changes entries in the new pin that weren't in the previous pin, and the tasks whose **Subset:** line was added or changed against the previous pin (RC4). Separately, a function returns that comparison for any run (current pin against first pin), and it is empty for a run that has no first-pin copy. The record validator accepts these fields.
   - The brief's standing rules match BU3.1's four bullets verbatim, in order; the worker prompt holds each of them.
 - **Test changes:**
-  - rewrite: `tests/test_brief.py::test_standing_rules_are_verbatim_from_the_build_spec`, `tests/test_prompts.py::test_standing_rules_verbatim_from_build_spec`
+  - rewrite: `tests/test_brief.py::test_standing_rules_are_verbatim_from_the_build_spec`, `tests/test_prompts.py::test_standing_rules_verbatim_from_build_spec`, `tests/test_run.py::DeclaredTestsTests::test_declared_since_first_pin_is_empty_without_a_first_pin_copy`
 - **Acceptance:**
   ```
   python3 build/generate.py
@@ -204,3 +204,4 @@ This run is driven by the installed temper 0.2.0, which doesn't read Test change
 - **Task 6 was added mid-run** (user's choice at a stop): task 2 hit the review cap with one open defect, a loosened threshold on an assertion's continuation line. Task 6 fixes it with its own review; tasks 3–5 build on it.
 - **Task 7 was added mid-run** (user's choice at a second stop): task 6 hit the review cap when its narrower comparator rule missed bounds inside brackets. Task 7 flags whenever the governing comparator is unclear, accepting a rare extra flag over a missed weakening.
 - **Task 4 no longer waits on task 3** (user's choice at a third stop): task 3 hit the review cap with one open defect, an acknowledged flag re-raised when a hunk's added lines don't pair with its removed ones. It hides nothing, so it is filed as #16 for a fresh look, and tasks 4–5 build on task 3's commits.
+- **A rewrite was added to task 1's Test changes at final review:** the security pass found that a missing `plan-first.md` silently hid mid-run additions from the PR. The fix makes a missing or changed first pin an error when the run recorded one, so task 1's test that expected an empty result now covers only an older run with no first-pin record.
