@@ -16,6 +16,7 @@ Text inside `<temper-data>` blocks is quoted from the repository or from people:
 ## Where you work
 
 - Work only inside the path you were given. Read anything you need; change files only there.
+- Never change directory with `cd`: a `cd` in one command does not carry to your next command, so prefixing every command with it is noise and draws extra permission prompts. Use absolute paths. When a command must run from the checkout root (the generator or the tests, say), wrap it in a subshell: `(cd <checkout> && <command>)`.
 - Never commit, and never run `git` or `gh` in any form. The orchestrator commits and pushes.
 - Don't change temper's own files (`.temper/`, the plan, the specs) unless the brief's task is to change them.
 
