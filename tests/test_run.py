@@ -345,29 +345,6 @@ class ResumeTests(unittest.TestCase):
             with open(os.path.join(r.repo, "f3.txt")) as fh:
                 self.assertEqual(fh.read(), "half done\n")
 
-class SpeedupTests(unittest.TestCase):
-    def _past(self, repo, name, start, gear, sp, lanes=3):
-        d = os.path.join(repo, ".temper", "runs", name)
-        os.makedirs(d)
-        write(os.path.join(d, "start"), "%.3f\n" % start)
-        write(os.path.join(d, "run.jsonl"),
-              json.dumps({"k": "run", "v": 1, "run": name, "gear": gear, "speedup": sp, "lanes": lanes}) + "\n")
-
-    def _serial_run(self, r):
-        for n in (1, 2):
-            tr.start_task(r.repo, r.run, n, now=100 + n)
-            r.do(n, {"f%d.txt" % n: "x\n"})
-            tr.finish_task(r.repo, r.run, n, now=101 + n)
-
-    def test_this_run_using_one_lane_is_ignored(self):
-        with Run([simple(1), simple(2, depends=[1])]) as r:
-            for i in range(9):
-                self._past(r.repo, "20261101-past-%04x" % i, 1000 + i, 3, 1.0)
-            self._serial_run(r)
-            res = tr.end_run(r.repo, r.run, "pr-opened")
-            self.assertEqual(res["lanes_used"], 1)
-            self.assertIsNone(res["lanes_ruling"])
-
 class InitTests(unittest.TestCase):
     def test_init_refuses_a_dirty_tree_and_a_missing_ignore_rule(self):
         with temp_git_repo() as repo:

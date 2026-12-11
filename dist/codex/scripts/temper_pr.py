@@ -6,13 +6,12 @@ The body has seven sections, in this order:
   2. Needs your attention   (blockers; alerts; security fixes outside the plan;
                              approval-class and sensitive-path flags; the
                              unverified checklist; else "Nothing needs your attention.")
-  3. Decisions              (the run's rulings, and the lanes-off announcement
-                             when temper_run says one is pending)
+  3. Decisions              (the run's rulings)
   4. Spec changes           (spec.change and plan.amend events since approval)
   5. Advisory findings      (collapsed)
   6. Deferred work          (issues filed or staged)
   7. Run summary            (gear, tiers and models, wall and machine time,
-                             tokens, stops, speedup, second-family reviewer,
+                             tokens, stops, second-family reviewer,
                              the local run-record path)
 
 Most of it comes from the run's records (.temper/runs/<run>/: live.jsonl,
@@ -209,7 +208,7 @@ def _from_compact(lines):
 
 
 def load_run(run_id, cwd=None, allow_compact=False):
-    """Events, state (or None), findings and the lanes setting of a run.
+    """Events, state (or None) and findings of a run.
     allow_compact: an ended run with only run.jsonl is read from its compact record."""
     try:
         root = temper_record.main_root(cwd)
@@ -229,7 +228,7 @@ def load_run(run_id, cwd=None, allow_compact=False):
         except (OSError, ValueError):
             state = None
         return {"root": root, "dir": d, "events": events, "state": state, "findings": findings,
-                "lanes": {}, "compact": True}
+                "compact": True}
     if not os.path.exists(live):
         raise PRError("run %s has no live log (%s); render the PR body before `temper_run.py end` compacts it"
                       % (run_id, live))
@@ -239,12 +238,8 @@ def load_run(run_id, cwd=None, allow_compact=False):
             state = json.load(fh)
     except (OSError, ValueError):
         state = None
-    try:
-        setting = temper_run.lane_setting(root)
-    except temper_run.RunError as exc:
-        raise PRError(str(exc))
     return {"root": root, "dir": d, "events": _read_jsonl(live), "state": state,
-            "findings": _read_jsonl(os.path.join(d, "findings.jsonl")), "lanes": setting}
+            "findings": _read_jsonl(os.path.join(d, "findings.jsonl"))}
 
 
 def _latest_findings(findings):
@@ -623,12 +618,6 @@ def check_final_coverage(run, run_id):
 
 def _decisions(run):
     out = []
-    lanes = run["lanes"]
-    if lanes.get("announce"):
-        out.append("- **Parallel lanes are now off for this repo.** %s (set by run %s). Turn them back on with "
-                   "`temper_run.py lanes-on`."
-                   % (clean((lanes.get("reason") or "the median speedup was too low").rstrip(".").capitalize()),
-                      clean(lanes.get("set_by", "?"))))
     for e in run["events"]:
         if e.get("ev") == "ruling":
             what, why = e.get("ruling"), e.get("summary")
@@ -717,12 +706,6 @@ def _summary(run, run_id):
     stops = [e for e in evs if e.get("ev") == "stop"]
     out.append("- Stops: %d%s." % (len(stops), (" (%s)" % "; ".join(clean(s.get("condition", "")) for s in stops))
                                    if stops else ""))
-    if st:
-        sp = temper_run.speedup(st)
-        lanes = temper_run.actual_lanes(st)
-        serial = st.get("serial")
-        out.append("- Lanes: %d%s; parallel speedup %s." % (lanes, " (serial: %s)" % clean(serial) if serial else "",
-                                                          "%.2fx" % sp if sp is not None else "not measured"))
     sf = [e for e in dispatches if e.get("role") == "second-family"]
     if sf:
         out.append("- Second-family reviewer: %s." % clean(sf[-1].get("outcome", "not run")))
@@ -762,8 +745,6 @@ def render(run_id, inp=None, cwd=None, earlier=(), remote="origin"):
     earlier = [rid for rid, _ in olds]
     olds = [o for _, o in olds]
     if earlier or missing:
-        for old in olds:
-            old["lanes"] = {}
         runs = olds + [run]
         inps = [{}] * len(olds) + [inp]
         later_resolved = []
@@ -888,8 +869,6 @@ def main(argv=None):
         title = title or plan_title(run)
         res = {"body_file": a.out, "title": title,
                "commands": pr_commands(run, os.path.abspath(a.out), title, a.base, a.remote)}
-        if run["lanes"].get("announce"):
-            res["after"] = ["temper_run.py lanes-announced"]
         print(json.dumps(res, indent=1, sort_keys=True))
     except PRError as exc:
         print("error: %s" % exc, file=sys.stderr)

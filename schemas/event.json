@@ -184,9 +184,6 @@
         },
         "tasks": {
           "$ref": "#/$defs/count"
-        },
-        "lanes": {
-          "$ref": "#/$defs/count"
         }
       },
       "required": [
@@ -938,9 +935,6 @@
         },
         "deferrals": {
           "$ref": "#/$defs/count"
-        },
-        "speedup": {
-          "$ref": "#/$defs/seconds"
         }
       },
       "required": [

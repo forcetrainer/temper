@@ -3,8 +3,7 @@
 
 Run state, commits with trailers and explicit paths, serial task scheduling in
 the run checkout, the finish gate (BU6), limits (review cap, non-converging
-acceptance, dispatch retries, open blockers), the lanes speedup rule and warm
-resume.
+acceptance, dispatch retries, open blockers) and warm resume.
 
 Two places matter:
   - the run checkout: the worktree the run was started from (FL1.5), with the
@@ -32,8 +31,6 @@ CLI (run from inside the run checkout; every command prints JSON):
   temper_run.py resume <run> [--mode warm|cold]
   temper_run.py end <run> --outcome O [--pr N]
   temper_run.py status <run>
-  temper_run.py lanes-on                      turn lanes back on after the speedup rule
-  temper_run.py lanes-announced               the PR body has told the user
   temper_run.py run-start <run> --gear G --class C --harness H [--source S | --source-file F] [--spec P ...]
                 [--harness-version V] [--catalog FILE]
                                               preflight, pin models, record run.start (BU2)
@@ -89,9 +86,6 @@ except ImportError:  # Windows: single orchestrator assumed
 MAX_REVIEW_ROUNDS = 2          # BU4.1
 MAX_DISPATCH_FAILURES = 2      # BU4.4: one fresh retry, then a blocker
 DEFAULT_TIMEOUT = 30 * 60      # BU4.4
-SPEEDUP_WINDOW = 10            # BU6.4
-SPEEDUP_FLOOR = 1.15
-SETTINGS_FILE = "lanes.json"   # .temper/lanes.json: the automatic lanes setting
 
 PENDING, RUNNING, FINISHED, BLOCKED = ("pending", "running", "finished", "blocked")
 OPEN = (RUNNING,)  # finish is terminal: a finished task takes no more commits, scans or reviews
@@ -388,44 +382,6 @@ def _where(st, lane):
     return st["checkout"]
 
 
-# --- settings (BU6.4) --------------------------------------------------------
-
-def _settings_path(root):
-    return os.path.join(root, ".temper", SETTINGS_FILE)
-
-
-def lane_setting(cwd=None):
-    """The automatic lanes setting for this repo ({} when none)."""
-    path = _settings_path(_root(cwd))
-    try:
-        with open(path, encoding="utf-8") as fh:
-            data = json.load(fh)
-        return data if isinstance(data, dict) else {}
-    except FileNotFoundError:
-        return {}
-    except ValueError:
-        raise RunError("%s is not valid JSON; delete it to reset the automatic lanes setting" % path)
-
-
-def lanes_on(cwd=None, now=None):
-    """Turn lanes back on; runs before now no longer count for the speedup rule."""
-    root = _root(cwd)
-    os.makedirs(os.path.join(root, ".temper"), exist_ok=True)
-    data = {"lanes_on_since": _now(now)}
-    _write_json(_settings_path(root), data)
-    return data
-
-
-def lanes_announced(cwd=None):
-    """Consume the announce flag once a PR body has said lanes were set to 1."""
-    root = _root(cwd)
-    data = lane_setting(root)
-    if data.get("announce"):
-        data["announce"] = False
-        _write_json(_settings_path(root), data)
-    return data
-
-
 def effective_lanes(st):
     if st.get("serial"):
         return 1
@@ -480,8 +436,8 @@ def init_run(cwd, run_id, plan, gear=3, timeout=DEFAULT_TIMEOUT, now=None, tampe
         # moves `base`.
         "config_base": base,
         "gear": gear, "lanes": 1, "timeout": timeout,
-        "serial": None, "tasks": {}, "build_start": None, "build_end": None,
-        "stops": [], "max_parallel": 0,
+        "serial": None, "tasks": {},
+        "stops": [],
         "tamper_gate": (os.path.exists(os.path.join(d, "models.json")) if tamper_gate is None
                         else bool(tamper_gate)),
         "accept_gate": bool(accept_gate),
@@ -491,7 +447,7 @@ def init_run(cwd, run_id, plan, gear=3, timeout=DEFAULT_TIMEOUT, now=None, tampe
     for t in tasks:
         st["tasks"][str(t["id"])] = _new_lane()
     _save(st)
-    _ev(st, {"ev": "plan", "path": rel, "tasks": len(tasks), "lanes": st["lanes"]}, now)
+    _ev(st, {"ev": "plan", "path": rel, "tasks": len(tasks)}, now)
     return {"run": run_id, "checkout": checkout, "branch": branch, "base": base,
             "lanes": effective_lanes(st), "serial": st["serial"], "note": None,
             "plan_sha256": st["plan_sha256"]}
@@ -681,9 +637,6 @@ def start_task(cwd, run_id, task, now=None):
                            % (co, run_id))
         lane.update(path=co, branch=st["branch"], start=tip)
         lane.update(status=RUNNING, t_start=now, t_end=None)
-        st["max_parallel"] = max(st.get("max_parallel", 0), len(running) + 1)
-        if st.get("build_start") is None:
-            st["build_start"] = now
         return {"task": n, "path": lane["path"], "branch": lane["branch"], "base": tip,
                 "serial": True, "note": None}
 
@@ -1102,7 +1055,6 @@ def finish_task(cwd, run_id, task, now=None):
                            % (n, ", ".join("%s %s" % (f["kind"], f["path"]) for f in tam.get("flags", [])[:3]),
                               scan, run_id, n))
         lane.update(status=FINISHED, t_end=now)
-        st["build_end"] = now
         _ev(st, {"ev": "finish", "task": n}, now)
         return {"task": n, "status": FINISHED, "sha": head}
 
@@ -1201,49 +1153,7 @@ def resume(cwd, run_id, mode=None, now=None):
     return {"mode": mode, "finished": finished, "resume": resumed, "saved": saved, "merge": merge}
 
 
-# --- speedup (BU6.4) and run end ---------------------------------------------
-
-def speedup(st):
-    durs = [v["t_end"] - v["t_start"] for v in st["tasks"].values()
-            if v["status"] == FINISHED and v.get("t_start") is not None and v.get("t_end") is not None]
-    if not durs or st.get("build_start") is None or st.get("build_end") is None:
-        return None
-    wall = st["build_end"] - st["build_start"]
-    if wall <= 0:
-        return None
-    return round(sum(durs) / wall, 3)
-
-
-def actual_lanes(st):
-    """Lanes actually used: 1 after a serial fallback, else the most run at once."""
-    return 1 if st.get("serial") else max(1, int(st.get("max_parallel") or 1))
-
-
-def _read_header(run_path):
-    """(gear, speedup, lanes) of a past run, from run.jsonl or live.jsonl."""
-    compact = os.path.join(run_path, "run.jsonl")
-    try:
-        if os.path.exists(compact):
-            with open(compact, encoding="utf-8") as fh:
-                head = json.loads(fh.readline() or "{}")
-            return head.get("gear"), head.get("speedup"), head.get("lanes")
-        gear = sp = lanes = None
-        with open(os.path.join(run_path, "live.jsonl"), encoding="utf-8") as fh:
-            for line in fh:
-                try:
-                    ev = json.loads(line)
-                except ValueError:
-                    continue
-                if ev.get("ev") == "run.start":
-                    gear = ev.get("gear")
-                elif ev.get("ev") == "run.end":
-                    sp = ev.get("speedup")
-                elif ev.get("ev") == "plan":
-                    lanes = ev.get("lanes")  # the last plan event holds the lanes actually used
-        return gear, sp, lanes
-    except (OSError, ValueError):
-        return None, None, None
-
+# --- run end ------------------------------------------------------------------
 
 def _start_time(run_path):
     try:
@@ -1253,66 +1163,11 @@ def _start_time(run_path):
         return os.path.getmtime(run_path)
 
 
-def speedup_history(root, exclude=None, since=None):
-    """[(start, speedup)] of past gear-3 runs that actually used lanes, oldest first."""
-    base = os.path.join(root, ".temper", "runs")
-    out = []
-    try:
-        names = os.listdir(base)
-    except FileNotFoundError:
-        return out
-    for name in names:
-        if name == exclude or not temper_record.RUN_ID_RE.fullmatch(name):
-            continue
-        path = os.path.join(base, name)
-        gear, sp, lanes = _read_header(path)
-        if gear != 3 or isinstance(sp, bool) or not isinstance(sp, (int, float)):
-            continue
-        if not isinstance(lanes, int) or isinstance(lanes, bool) or lanes <= 1:
-            continue  # serial runs, and runs that fell back to serial, say nothing about lanes
-        start = _start_time(path)
-        if since is not None and start <= since:
-            continue
-        out.append((start, float(sp)))
-    out.sort()
-    return out
-
-
-def _median(xs):
-    xs = sorted(xs)
-    k = len(xs)
-    return xs[k // 2] if k % 2 else (xs[k // 2 - 1] + xs[k // 2]) / 2.0
-
-
 def end_run(cwd, run_id, outcome, pr=None, now=None):
-    """Record actual lanes and speedup; apply the lanes rule (BU6.4); append run.end."""
+    """Append run.end with the run's totals."""
     with _locked(cwd, run_id) as st:
         root = st["root"]
-        sp = speedup(st)
-        used = actual_lanes(st)
-        n_tasks = len(st["tasks"])
-        _ev(st, {"ev": "plan", "path": st["plan"], "tasks": n_tasks, "lanes": used}, now)
-        setting = lane_setting(root)
-        ruling = None
-        if st.get("gear") == 3 and sp is not None and used > 1 and setting.get("lanes") != 1:
-            hist = speedup_history(root, exclude=run_id, since=setting.get("lanes_on_since"))
-            mine = _start_time(_run_dir(root, run_id))
-            window = sorted(hist + [(mine, sp)])[-SPEEDUP_WINDOW:]
-            if len(window) == SPEEDUP_WINDOW:
-                med = _median([s for _, s in window])
-                if med < SPEEDUP_FLOOR:
-                    data = {"lanes": 1, "set_by": run_id, "median": round(med, 3), "at": _now(now),
-                            "announce": True,
-                            "reason": "median speedup of the last %d gear-3 runs is %.2fx, below %.2fx"
-                                      % (SPEEDUP_WINDOW, med, SPEEDUP_FLOOR)}
-                    os.makedirs(os.path.join(root, ".temper"), exist_ok=True)
-                    _write_json(_settings_path(root), data)
-                    ruling = data["reason"]
-                    _ev(st, {"ev": "ruling", "ruling": "lanes: 1 for this repo",
-                             "summary": _clip(ruling + "; turn back on with temper_run.py lanes-on")}, now)
         event = {"ev": "run.end", "outcome": _clip(outcome)}
-        if sp is not None:
-            event["speedup"] = sp
         if pr is not None:
             event["pr"] = int(pr)
         mb = _merge_base(st) if os.path.isdir(st["checkout"]) else None
@@ -1322,8 +1177,7 @@ def end_run(cwd, run_id, outcome, pr=None, now=None):
         event.update(totals)
         _ev(st, event, now)
         st["ended"] = outcome
-        return {"outcome": outcome, "speedup": sp, "lanes_used": used, "lanes_ruling": ruling,
-                "merge_base": mb, "totals": totals}
+        return {"outcome": outcome, "merge_base": mb, "totals": totals}
 
 
 def _run_totals(root, run_id, now=None):
@@ -1377,7 +1231,7 @@ def status(cwd, run_id):
                           "dispatch_failures": v["dispatch_failures"],
                           "blocker": v.get("blocker"), "commits_on_branch": v.get("commits_on_branch", [])}
                       for k, v in st["tasks"].items()},
-            "speedup": speedup(st)}
+            }
 
 
 def _merge_base(st, remote=None):
@@ -2185,8 +2039,6 @@ def main(argv=None):
     p.add_argument("run")
     p.add_argument("--outcome", required=True)
     p.add_argument("--pr", type=int, default=None)
-    sub.add_parser("lanes-on")
-    sub.add_parser("lanes-announced")
     p = sub.add_parser("run-start")
     p.add_argument("run")
     p.add_argument("--gear", type=int, required=True, choices=(1, 2, 3))
@@ -2274,8 +2126,6 @@ def main(argv=None):
             r = end_run(cwd, a.run, a.outcome, a.pr)
         elif c == "status":
             r = status(cwd, a.run)
-        elif c == "lanes-announced":
-            r = lanes_announced(cwd)
         elif c == "run-start":
             source = a.source
             if a.source_file:
@@ -2304,7 +2154,7 @@ def main(argv=None):
         elif c == "second-family":
             r = second_family_review(cwd, a.run, a.spec, a.base, timeout=a.timeout)
         else:
-            r = {"lanes_on": lanes_on(cwd)}
+            raise RunError("unknown command %r; see `temper_run.py --help`" % c)
     except RunError as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 2

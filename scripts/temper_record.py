@@ -542,7 +542,7 @@ def compact_events(events, run_id, skipped=0):
             for src, dst in (("outcome", "out"), ("pr", "pr"), ("merge_base", "mb"), ("tokens", "tok"),
                              ("stops", "stops"), ("rulings", "rulings"), ("deferrals", "deferrals")):
                 _put(header, dst, ev.get(src))
-            for src in ("wall", "machine", "speedup"):
+            for src in ("wall", "machine"):
                 n = _num(ev.get(src))
                 if n is not None:
                     header[src] = n
@@ -556,7 +556,6 @@ def compact_events(events, run_id, skipped=0):
                 header["grill_q"] = header.get("grill_q", 0) + n
         elif name == "plan":
             _put(header, "plan_tasks", ev.get("tasks"))
-            _put(header, "lanes", ev.get("lanes"))
         elif name == "dispatch":
             row = get_task(task_of(ev))
             a = {}
@@ -862,7 +861,7 @@ def render_lines(lines):
             head = "Run %s: outcome=%s" % (l.get("run"), l.get("out", "?"))
             for key, label in (("gear", "gear"), ("cls", "class"), ("harness", "harness"), ("hv", "harness version"),
                                ("pr", "PR"), ("mb", "merge-base"), ("wall", "wall seconds"),
-                               ("machine", "machine seconds"), ("speedup", "speedup")):
+                               ("machine", "machine seconds")):
                 if key in l:
                     head += ", %s=%s" % (label, l[key])
             out.append(head)
@@ -1081,10 +1080,10 @@ KEEP_RULES = {
         "k": _enum("run"), "v": _count, "run": _runid, "gear": _enum(1, 2, 3), "cls": _enum("feature", "bug", "follow-up", "spike"),
         "harness": _enum(*HARNESSES), "hv": _version, "base": _hashed, "src": _hashed,
         "specs": _list_of(_path), "specs_n": _count, "models": _models, "models_n": _count, "pre": _drop,
-        "skipped": _count, "plan_tasks": _count, "lanes": _count, "gap_findings": _count, "grill_q": _count,
+        "skipped": _count, "plan_tasks": _count, "gap_findings": _count, "grill_q": _count,
         "resumes_warm": _count, "resumes_cold": _count, "grills": _count, "explains": _count, "gapfinders": _count,
         "out": _enum(*OUTCOMES_RUN), "pr": _count, "mb": _sha, "tok": _count, "stops": _count, "rulings": _count,
-        "deferrals": _count, "wall": _count, "machine": _count, "speedup": _count, "tin": _count, "tout": _count,
+        "deferrals": _count, "wall": _count, "machine": _count, "tin": _count, "tout": _count,
         "dispatches": _count, "tasks": _count, "findings": _count, "events": _count, "n_events": _count,
         "dropped": _counts, "merged": _merged,
     },

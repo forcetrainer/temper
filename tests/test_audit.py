@@ -49,7 +49,7 @@ RUN_A = [
     finding(3, 1, out="advisory"),
 ]
 RUN_B = [
-    head("20261202-beta-bbbb", harness="codex", stops=0, tasks=1, machine=120, tin=1000, speedup=1.5),
+    head("20261202-beta-bbbb", harness="codex", stops=0, tasks=1, machine=120, tin=1000),
     task(1, [{"r": "builder", "d": 60, "n": 1}, {"r": "reviewer", "d": 20, "n": 1}]),
 ]
 
@@ -129,7 +129,7 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(s["stops_per_run"], 1.0)  # (2 + 0) / 2; the gear-2 run's 9 stops are excluded
         self.assertAlmostEqual(s["repeated_work_share"], 50 / 310, places=3)
         self.assertEqual(s["first_review_pass_rate"], 0.75)  # A2 fails; A1, A3, B1 pass
-        self.assertEqual(s["median_speedup"], 1.5)
+        self.assertNotIn("median_speedup", s)
         self.assertEqual(s["validation_retries"], 1)
         self.assertEqual(s["cold_resumes"], 1)
         self.assertFalse(s["judged"])
@@ -361,6 +361,8 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(audit.main([self.p("a.jsonl"), "--no-gh"], stdout=out), 0)
         self.assertIn("stops per run", out.getvalue())
         self.assertIn("PR #7", out.getvalue())
+        self.assertNotIn("S9", out.getvalue())
+        self.assertNotIn("speedup", out.getvalue())
         out = io.StringIO()
         self.assertEqual(audit.main([self.p("a.jsonl"), "--no-gh", "--json"], stdout=out), 0)
         data = json.loads(out.getvalue())

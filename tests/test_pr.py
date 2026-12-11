@@ -178,17 +178,6 @@ class PRBodyTests(unittest.TestCase):
             self.assertIn("- Staged (not filed): old cache never expires", section(body, 6))
             self.assertEqual(section(body, 2), tp.NOTHING)
 
-    def test_lanes_off_announcement_appears_while_pending(self):
-        with RunRepo() as r:
-            path = os.path.join(r.repo, ".temper", "lanes.json")
-            write(path, json.dumps({"lanes": 1, "set_by": "20261201-x-abcd", "announce": True,
-                                    "reason": "median speedup of the last 10 gear-3 runs is 1.05x, below 1.15x"}))
-            body = r.body()
-            self.assertIn("Parallel lanes are now off for this repo", section(body, 3))
-            self.assertIn("temper_run.py lanes-on", section(body, 3))
-            tr.lanes_announced(r.repo)
-            self.assertNotIn("Parallel lanes are now off", r.body())
-
     def test_run_summary_has_models_times_tokens_stops_and_record_path(self):
         with RunRepo() as r:
             r.ev({"ev": "run.start", "gear": 3, "class": "feature", "harness": "claude",
@@ -204,6 +193,8 @@ class PRBodyTests(unittest.TestCase):
             self.assertIn("Stops: 1 (real fork: auth change)", s)
             self.assertIn("Second-family reviewer: not run.", s)
             self.assertIn("`.temper/runs/%s/`" % r.run, s)
+            self.assertNotIn("speedup", s.lower())
+            self.assertNotIn("Lanes", s)
 
     def test_record_text_is_quoted_not_trusted(self):
         with RunRepo() as r:
@@ -321,33 +312,14 @@ class PRBodyTests(unittest.TestCase):
             self.assertEqual(len(res["commands"]), 2)
             self.assertIn("--title fixture", res["commands"][1])
 
-    def test_cli_after_lists_lanes_announced_until_the_cli_clears_it(self):
+    def test_cli_render_has_no_after_commands(self):
         with RunRepo() as r:
-            write(os.path.join(r.repo, ".temper", "lanes.json"),
-                  json.dumps({"lanes": 1, "set_by": "20261201-x-abcd", "announce": True,
-                              "reason": "median speedup of the last 10 gear-3 runs is 1.05x, below 1.15x"}))
             out = os.path.join(r.repo, ".temper", "pr-body.md")
-            render = [sys.executable, os.path.join(REPO, "scripts", "temper_pr.py"), "render", r.run,
-                      "--out", out, "--repo", r.repo]
-
-            def run(args):
-                proc = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
-                self.assertEqual(proc.returncode, 0, proc.stderr)
-                return proc.stdout
-
-            res = json.loads(run(render))
-            self.assertEqual(res["after"], ["temper_run.py lanes-announced"])
-            with open(out, encoding="utf-8") as fh:
-                self.assertIn("Parallel lanes are now off", fh.read())
-            # the orchestrator runs the `after` command once the PR is opened (build.md 8.4)
-            run([sys.executable, os.path.join(REPO, "scripts", "temper_run.py"), "--repo", r.repo,
-                 "lanes-announced"])
-            with open(os.path.join(r.repo, ".temper", "lanes.json"), encoding="utf-8") as fh:
-                self.assertFalse(json.load(fh)["announce"])
-            res = json.loads(run(render))
-            self.assertNotIn("after", res)
-            with open(out, encoding="utf-8") as fh:
-                self.assertNotIn("Parallel lanes are now off", fh.read())
+            proc = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "temper_pr.py"), "render", r.run,
+                                   "--out", out, "--repo", r.repo],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertNotIn("after", json.loads(proc.stdout))
 
     def test_unknown_input_keys_name_the_fix(self):
         with RunRepo() as r:

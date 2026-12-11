@@ -3,7 +3,7 @@
 {"t": 20, "ev": "question", "phase": "grill", "recommended": "yes", "answer": "yes", "matched": true, "wait": 4.5, "v": 1}
 {"t": 60, "ev": "playback", "assumptions": 5, "corrected": 1, "v": 1}
 {"t": 90, "ev": "gate", "which": "spec", "wait": 120.5, "outcome": "approved", "v": 1}
-{"t": 100, "ev": "plan", "path": "docs/temper/plans/login.md", "tasks": 8, "lanes": 2, "v": 1}
+{"t": 100, "ev": "plan", "path": "docs/temper/plans/login.md", "tasks": 8, "v": 1}
 {"t": 101, "ev": "gapfinder", "findings": 2, "v": 1}
 {"t": 110.0, "ev": "dispatch", "task": 1, "role": "builder", "tier": "trivial", "model": "sonnet", "effort": "medium", "attempt": 1, "duration": 41.25, "tokens_in": 12100, "tokens_out": 3001, "outcome": "ok", "v": 1}
 {"t": 160.0, "ev": "acceptance", "task": 1, "exit": 0, "duration": 5.5, "v": 1}
@@ -65,4 +65,4 @@
 {"t": 1361.0, "ev": "blocker", "summary": "CI flaky on lane 2", "v": 1}
 {"t": 1362.0, "ev": "escalate", "task": 4, "from": "standard", "to": "complex", "reason": "design ambiguity", "v": 1}
 {"t": 1363.0, "ev": "redirect", "classification": "scope", "v": 1}
-{"t": 1364.0, "ev": "run.end", "outcome": "pr-open", "pr": 17, "merge_base": "deadbeef", "wall": 1364.0, "machine": 1800.5, "tokens": 200000, "stops": 1, "rulings": 1, "deferrals": 1, "speedup": 1.4, "v": 1}
+{"t": 1364.0, "ev": "run.end", "outcome": "pr-open", "pr": 17, "merge_base": "deadbeef", "wall": 1364.0, "machine": 1800.5, "tokens": 200000, "stops": 1, "rulings": 1, "deferrals": 1, "v": 1}

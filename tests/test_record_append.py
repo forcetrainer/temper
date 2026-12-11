@@ -128,12 +128,18 @@ class AppendTest(unittest.TestCase):
             proc = cli(repo, "append", "../../etc", json.dumps(DISPATCH))
             self.assertNotEqual(proc.returncode, 0)
 
+    def test_removed_lanes_and_speedup_fields_are_rejected(self):
+        for ex in ({"ev": "plan", "path": "docs/temper/plans/x.md", "tasks": 8, "lanes": 2},
+                   {"ev": "run.end", "outcome": "pr", "wall": 900, "speedup": 1.3}):
+            with self.subTest(ev=ex["ev"]):
+                self.assertNotEqual(temper_record.validate_event(dict(ex, v=1, t=1.0)), [])
+
     def test_every_rc4_event_type_has_a_valid_example(self):
         examples = [
             {"ev": "explain", "where": "gate 1"}, {"ev": "grill", "questions": 4},
             {"ev": "run.start", "gear": 3, "class": "feature", "harness": "claude",
              "models": {"builder": "sonnet"}, "specs": ["docs/temper/specs/flow.md"]},
-            {"ev": "plan", "path": "docs/temper/plans/x.md", "tasks": 8, "lanes": 2},
+            {"ev": "plan", "path": "docs/temper/plans/x.md", "tasks": 8},
             {"ev": "gapfinder", "findings": 2},
             {"ev": "question", "phase": "design", "recommended": "a", "answer": "a", "matched": True, "wait": 3.2},
             {"ev": "playback", "assumptions": 3, "corrected": 1},
@@ -148,7 +154,7 @@ class AppendTest(unittest.TestCase):
             {"ev": "defer", "kind": "issue", "issue": 12}, {"ev": "blocker", "summary": "x"},
             {"ev": "escalate", "from": "2", "to": "3", "reason": "design"},
             {"ev": "redirect", "classification": "bug"}, {"ev": "resume", "mode": "warm", "from": "task 4"},
-            {"ev": "run.end", "outcome": "pr", "pr": 7, "merge_base": "abc1234", "wall": 900, "speedup": 1.3},
+            {"ev": "run.end", "outcome": "pr", "pr": 7, "merge_base": "abc1234", "wall": 900},
         ]
         for ex in examples:
             with self.subTest(ev=ex["ev"]):

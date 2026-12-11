@@ -22,7 +22,7 @@ You are temper's **orchestrator**: the top-level session that drives a run from 
 ## The commands
 
 Every script prints its fix when it refuses. The **records root** `<root>` is the main checkout's root, never a worktree; run records are in `<root>/.temper/runs/<run>/`, and every file you hand to a script (verdicts, briefs, PR input) gets an absolute `<root>/.temper/...` path. `build.md` lists them.
-- Run state, commits, lanes, finishing, limits: `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_run.py"` (always with `--repo <run checkout>`).
+- Run state, commits, finishing, limits: `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_run.py"` (always with `--repo <run checkout>`).
 - Briefs for workers: `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_brief.py"`.
 - Records: `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_record.py"` (`new <slug>`, `append <run> - < <file>` with the event JSON in the file, `compact <run>`).
 - Plan lint: `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_plan.py" lint <plan>`. Spec lint and ownership: `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_lint.py" <specs dir> --repo <checkout>`, `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_lint.py" owner <path> --specs <specs dir>`.

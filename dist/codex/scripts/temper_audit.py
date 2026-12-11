@@ -25,7 +25,6 @@ import glob
 import json
 import os
 import re
-import statistics
 import subprocess
 import sys
 
@@ -177,7 +176,6 @@ def run_facts(lines):
         "verdict_retries": verdict_retries,
         "cold_resumes": _num(head.get("resumes_cold")) or 0,
         "deferrals": _num(head.get("deferrals")) or 0,
-        "speedup": _num(head.get("speedup")),
         "tokens_in": _num(head.get("tin")) or 0,
         "tokens_out": _num(head.get("tout")) or 0,
         "findings": len(findings),
@@ -286,7 +284,6 @@ def summarize(all_facts):
     tasks = sum(f["tasks"] for f in facts)
     attempts = sum(f["attempt_seconds"] for f in facts)
     reviewed = sum(f["reviewed_tasks"] for f in facts)
-    speedups = [f["speedup"] for f in facts if f["speedup"] is not None]
     harnesses = sorted({str(f["harness"]) for f in facts if f.get("harness")})
     judged = n >= MIN_JUDGED_RUNS and len(harnesses) >= 2
     na = len(all_facts)
@@ -314,7 +311,6 @@ def summarize(all_facts):
         "validation_retries": sum(f["acceptance_retries"] for f in facts),
         "cold_resumes": sum(f["cold_resumes"] for f in facts),
         "deferrals": sum(f["deferrals"] for f in facts),
-        "median_speedup": round(statistics.median(speedups), 4) if speedups else None,
         "merged_runs": len([f for f in all_facts if f.get("merged")]),
         "gap_findings_per_run": _ratio(sum(f["gap_findings"] for f in all_facts), na),
         "runs_with_grill": sum(1 for f in all_facts if f["grills"]),
@@ -429,7 +425,6 @@ def render(result):
         ("first-review pass rate (S6)", "first_review_pass_rate"),
         ("machine minutes per task (S7)", "machine_minutes_per_task"),
         ("input tokens per task (S8)", "input_tokens_per_task"),
-        ("median parallel speedup (S9)", "median_speedup"),
         ("acceptance retries (S5)", "acceptance_retries"),
         ("verdict retries (S5)", "verdict_retries"),
         ("cold resumes (S4)", "cold_resumes"),
