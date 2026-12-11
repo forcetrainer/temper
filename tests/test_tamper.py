@@ -780,6 +780,50 @@ class DeclaredTestChangesTests(unittest.TestCase):
         self.edit(rel, "< 2.0", "< 1.0")
         self.assertEqual(self.scan(test_changes=declared)["flags"], [])
 
+    def test_a_bound_before_a_word_operator_is_a_loosened_threshold(self):
+        for rel, text, old in (
+                ("tests/test_w1.py", "def test_a():\n    assert x() >= 0.9 and y() == 1\n", ">= 0.9 and"),
+                ("tests/test_w2.py", "def test_a():\n    assert (\n        x() >= 0.9 or y()\n    )\n", ">= 0.9 or"),
+                ("tests/test_w3.py", "def test_a():\n    assert x() >= 0.9 if ok else True\n", ">= 0.9 if")):
+            with self.subTest(rel):
+                self.base_with(rel, text)
+                self.edit(rel, old, old.replace("0.9", "0.1"))
+                self.assertEqual(kinds(self.scan(test_changes=tc(rewrite=[rel + "::test_a"]))),
+                                 ["loosened-threshold"])
+
+    def test_a_negated_or_reversed_bound_flags_any_change(self):
+        py = "import unittest\n\n\nclass N(unittest.TestCase):\n    def test_a(self):\n"
+        for rel, body in (("tests/test_n1.py", "        self.assertFalse(\n            score() < 0.9)\n"),
+                          ("tests/test_n2.py", "        self.assertTrue(\n            not score() <= 0.9)\n"),
+                          ("tests/test_n3.py", "        self.assertTrue(\n            0.9 <= score())\n"),
+                          ("tests/test_n4.py", "        self.assertTrue(0.9 <= score())\n")):
+            for new in ("0.1", "0.95"):  # either direction: the direction is unclear
+                with self.subTest(rel, new=new):
+                    self.base_with(rel, py + body)
+                    self.edit(rel, "0.9", new)
+                    flags = self.scan(test_changes=tc(rewrite=[rel + "::test_a"]))["flags"]
+                    self.assertEqual([(f["kind"], f["test"]) for f in flags], [("loosened-threshold", "test_a")])
+                    if body.count("\n") > 1:  # judged as a whole assertion
+                        self.assertIn("direction unclear", flags[0]["detail"])
+
+    def test_a_go_failure_guard_is_an_assertion_whose_bound_change_flags(self):
+        head = "package x\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {\n"
+        for rel, guard in (("pkg/g1_test.go", "\tif got := score(); got < 0.9 {\n"),
+                           ("pkg/g2_test.go", "\tif got := score(); got <\n\t\t0.9 {\n")):
+            for call in ("t.Fatalf(\"low: %v\", got)", "t.Errorf(\"low\")", "t.Error(\"low\")"):
+                with self.subTest(rel, call=call):
+                    self.base_with(rel, head + guard + "\t\t" + call + "\n\t}\n}\n")
+                    self.edit(rel, "0.9", "0.1")
+                    flags = self.scan(test_changes=tc(rewrite=[rel + "::TestA"]))["flags"]
+                    self.assertEqual([(f["kind"], f["test"]) for f in flags], [("loosened-threshold", "TestA")])
+
+    def test_a_go_if_that_does_not_fail_the_test_is_not_an_assertion(self):
+        rel = "pkg/h_test.go"
+        self.base_with(rel, "package x\n\nfunc TestA(t *testing.T) {\n\tif n < 3 {\n\t\tn = 3\n\t}\n"
+                            "\tassert.Equal(t, 1, n)\n}\n")
+        self.edit(rel, "n < 3", "n < 5")
+        self.assertEqual(self.scan()["flags"], [])
+
     def test_an_arrow_in_a_multi_line_assertion_is_not_a_comparator(self):
         rel = "web/arrow.test.js"
         self.base_with(rel, "it('doubles', () => {\n  expect(\n    [1, 2].map((x) => x * 2),\n"

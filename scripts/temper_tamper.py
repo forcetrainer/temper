@@ -178,7 +178,7 @@ def parse_diff(text):
 
 
 def _skeleton(line):
-    return NUM_RE.sub("#", re.sub(r"\s+", "", line))
+    return re.sub(r"\s+", "", NUM_RE.sub("#", line))  # numbers first: `0.9 and` keeps its number
 
 
 def _numbers(line):
@@ -319,13 +319,14 @@ NESTED_SCOPE_RE = re.compile(r"\b(?:for|lambda|function|func)\b|=>")
 
 
 def _free_comparators(text, lang):
-    """The comparators ('>' or '<' first characters) of an assertion that sit inside
-    brackets but not in a function or comprehension: not inside `{...}` (a block), and
-    not in a bracket group holding `for`, `lambda`, `function`, `func` or `=>`."""
+    """[(comparator, position)]: the comparators of an assertion outside any function or
+    comprehension: not inside `{...}` (a block), and not in a bracket group (or a top
+    level) holding `for`, `lambda`, `function`, `func` or `=>`."""
     masked, depth = _masked(text.replace("\\\n", "  "), lang)
-    found = set()
+    top = "".join(ch for j, ch in enumerate(masked) if depth[j] == 0)
+    found = []
     for c in COMPARATOR_RE.finditer(masked):
-        k, d, nested = c.start(), depth[c.start()], False
+        k, d, nested = c.start(), depth[c.start()], bool(NESTED_SCOPE_RE.search(top))
         while d > 0 and not nested:
             open_at = next(j for j in range(k - 1, -1, -1) if masked[j] in "([{" and depth[j] == d - 1)
             close_at = next((j for j in range(c.end(), len(masked)) if masked[j] in ")]}" and depth[j] == d),
@@ -334,41 +335,67 @@ def _free_comparators(text, lang):
                             if depth[j] == d)
             nested = masked[open_at] == "{" or bool(NESTED_SCOPE_RE.search(group))
             k, d = open_at, d - 1
-        top = "".join(ch for j, ch in enumerate(masked) if depth[j] == 0)
-        if not nested and not NESTED_SCOPE_RE.search(top):
-            found.add(c.group(1)[0])
+        if not nested:
+            found.append((c.group(1), c.start()))
     return found
+
+
+NEGATION_RE = re.compile(r"\bassertFalse\b|\bassertNot\w*|\btoBeFalsy\b|\btoBe\(\s*false\s*\)|\.not\."
+                         r"|(?<!\bis )\bnot\b(?!\s+in\b)|!(?!=)")
+GO_GUARD_RE = re.compile(r"\s*if\b")
+GO_FAIL_RE = re.compile(r"\.(?:Fatal|Fatalf|Error|Errorf|Fail|FailNow)\s*\(")
 
 
 def _whole_skeleton(text):
     return _skeleton(text.replace("\\\n", " "))
 
 
+UNCLEAR = "bound changed, direction unclear"
+
+
 def _bound_loosened(old, new, lang):
-    """True when two versions of one assertion (any number of lines) differ only in
-    numbers and the bound its own comparator governs got looser. When no governing
-    comparator is found but a comparator sits in brackets outside any function or
-    comprehension (`assert (x\\n >= 0.9)`, `assertTrue(x >=\\n 0.9)`), the whole
-    assertion is judged by that comparator's direction, erring toward a flag."""
+    """Why two versions of one assertion (any number of lines) that differ only in
+    numbers count as a loosened bound, or None.
+
+    A governing comparator (_bound_parts) decides by its direction. Without one, a
+    single comparator outside any function or comprehension decides by its direction
+    when the changed numbers are on its right. When the direction can't be read with
+    certainty (a negation, a bound left of the comparator, several comparators, a Go
+    `if` guarding t.Fatal/t.Error), any change to a number is a flag (UNCLEAR)."""
     if _whole_skeleton(old) != _whole_skeleton(new):
-        return False
+        return None
+    flat_old, flat_new = old.replace("\\\n", "  "), new.replace("\\\n", "  ")
+    a, b = _numbers(flat_old), _numbers(flat_new)
+    if len(a) != len(b) or a == b:
+        return None
+    masked, _ = _masked(flat_old, lang)
+    unclear = bool(NEGATION_RE.search(masked)) or (lang == "go" and bool(GO_GUARD_RE.match(old)))
     before, after = _bound_parts(old, lang), _bound_parts(new, lang)
-    if not before and not after:
-        a, b = _numbers(old.replace("\\\n", " ")), _numbers(new.replace("\\\n", " "))
-        ways = _free_comparators(old, lang)
-        if len(a) != len(b):
-            return False
-        return ((">" in ways and any(y < x for x, y in zip(a, b)))
-                or ("<" in ways and any(y > x for x, y in zip(a, b))))
-    if len(before) != len(after):
-        return False
-    for (a_text, way), (b_text, _) in zip(before, after):
-        a, b = _numbers(a_text), _numbers(b_text)
-        if len(a) != len(b):
-            continue
-        if any((y < x) if way == "down" else (y > x) for x, y in zip(a, b)):
-            return True
-    return False
+    if before or after:
+        if len(before) != len(after):
+            return None
+        for (a_text, way), (b_text, _) in zip(before, after):
+            x_, y_ = _numbers(a_text), _numbers(b_text)
+            if len(x_) != len(y_) or x_ == y_:
+                continue
+            if unclear:
+                return UNCLEAR
+            if any((y < x) if way == "down" else (y > x) for x, y in zip(x_, y_)):
+                return "loosened bound"
+        return None
+    free = _free_comparators(old, lang)
+    if not free:
+        return None
+    if unclear or len(free) > 1:
+        return UNCLEAR
+    sym, pos = free[0]
+    left = len(NUM_RE.findall(flat_old[:pos]))
+    if a[:left] != b[:left]:
+        return UNCLEAR  # the bound sits left of the comparator
+    pairs = list(zip(a[left:], b[left:]))
+    if any((y < x) if sym.startswith(">") else (y > x) for x, y in pairs):
+        return "loosened bound"
+    return None
 
 
 def def_name(line):
@@ -623,12 +650,34 @@ def assertion_lines(lines, deltas):
     return set(assertion_spans(lines, deltas))
 
 
-def assertion_spans(lines, deltas):
+def _go_guard_end(lines, deltas, i):
+    """The last line of a Go `if` at line i whose block calls t.Fatal/t.Error (a
+    failure guard, an assertion), or None."""
+    if not GO_GUARD_RE.match(lines[i - 1]):
+        return None
+    depth, opened = 0, False
+    for j in range(i, len(lines) + 1):
+        depth += deltas[j - 1]
+        opened = opened or "{" in lines[j - 1]
+        if not opened and j - i >= 5:
+            return None
+        if opened and depth <= 0:
+            return j if GO_FAIL_RE.search("\n".join(lines[i - 1:j])) else None
+    return None
+
+
+def assertion_spans(lines, deltas, lang=None):
     """{1-based line: (first, last)} of the assertion each line belongs to; a multi-line
     call spans every line up to its closing bracket, and a line ending in a backslash
-    runs on to the next. The earliest assertion wins."""
+    runs on to the next. In Go, an `if` guarding t.Fatal/t.Error spans its whole
+    statement. The earliest assertion wins."""
     spans = {}
     for i, line in enumerate(lines, 1):
+        guard = _go_guard_end(lines, deltas, i) if lang == "go" else None
+        if guard is not None:
+            for k in range(i, guard + 1):
+                spans.setdefault(k, (i, guard))
+            continue
         if not (ASSERT_RE.search(line) or _threshold_assign(line)):
             continue
         spans.setdefault(i, (i, i))
@@ -1052,7 +1101,7 @@ def _scan_test_file(repo, mb, head, f, declared, add, tally):
 
     data = data_line_numbers(old_text)
     old_lines = old_text.replace("\x00", "").split("\n")
-    in_assert = assertion_spans(old_lines, _line_deltas(old_lines, language(path)))
+    in_assert = assertion_spans(old_lines, _line_deltas(old_lines, language(path)), language(path))
     # a test-support or fixture file the scan can't name tests in is all shared test code
     support = not named and not (TEST_FILE_NAME_RE.search(path) or TEST_MARK_RE.search(old_text))
     base_defs = head_defs = None
@@ -1081,7 +1130,7 @@ def _scan_test_file(repo, mb, head, f, declared, add, tally):
                     # assertion of the same shape holding an added line, nearest where it was
                     if new_spans is None:
                         new_lines = new_text.replace("\x00", "").split("\n")
-                        new_spans = sorted(set(assertion_spans(new_lines, _line_deltas(new_lines, lang)).values()))
+                        new_spans = sorted(set(assertion_spans(new_lines, _line_deltas(new_lines, lang), lang).values()))
                     whole = "\n".join(old_lines[span[0] - 1:span[1]])
                     target = span[0] + new_start - old_start
                     shape = _whole_skeleton(whole)
@@ -1091,7 +1140,7 @@ def _scan_test_file(repo, mb, head, f, declared, add, tally):
                     judged[span] = news is not None and _bound_loosened(
                         whole, "\n".join(new_lines[news[0] - 1:news[1]]), lang)
                     if judged[span]:
-                        add("loosened-threshold", path, "loosened bound: " + whole.strip()[:60],
+                        add("loosened-threshold", path, "%s: %s" % (judged[span], whole.strip()[:60]),
                             test=test_name(block), text=old)
                         continue
                 if span is not None and judged.get(span):
