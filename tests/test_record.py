@@ -8,12 +8,14 @@ check each against the allowlist, so a new token can't silently vanish.
 
 import os
 import re
+import subprocess
 import sys
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import temper_record  # noqa: E402
+from helpers import temp_git_repo  # noqa: E402
 
 
 def read(*parts):
@@ -89,6 +91,50 @@ class SkillTokenTests(unittest.TestCase):
             self.assertIn(k, temper_record.ALERT_KINDS)
         for c in re.findall(r'"classification":"([^"]+)"', self.text):
             self.assertIn(c, temper_record.REDIRECT_CLASSES)
+
+
+class AmendedBlobLookupTests(unittest.TestCase):
+    """amended_blob finds the run checkout where each harness makes it (RC2.1)."""
+
+    RUN = "20261210-blob-ab12"
+
+    def _git(self, cwd, *args):
+        return subprocess.run(["git", *args], cwd=cwd, check=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True).stdout.strip()
+
+    def _checkout(self, repo, *parts, text):
+        path = os.path.join(repo, *parts, self.RUN)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        self._git(repo, "worktree", "add", "-q", "--detach", path, "HEAD")
+        with open(os.path.join(path, "spec.md"), "w", encoding="utf-8") as fh:
+            fh.write(text)
+        return path
+
+    def _hash(self, cwd):
+        return self._git(cwd, "hash-object", "--", "spec.md")
+
+    def test_finds_the_claude_code_checkout(self):
+        with temp_git_repo() as repo:
+            path = self._checkout(repo, ".claude", "worktrees", text="claude\n")
+            self.assertEqual(temper_record.amended_blob(self.RUN, "spec.md", cwd=repo), self._hash(path))
+
+    def test_still_finds_a_temper_worktrees_checkout(self):
+        with temp_git_repo() as repo:
+            path = self._checkout(repo, ".temper", "worktrees", text="temper\n")
+            self.assertEqual(temper_record.amended_blob(self.RUN, "spec.md", cwd=repo), self._hash(path))
+
+    def test_prefers_the_claude_code_checkout_when_both_exist(self):
+        with temp_git_repo() as repo:
+            claude = self._checkout(repo, ".claude", "worktrees", text="claude\n")
+            self._checkout(repo, ".temper", "worktrees", text="temper\n")
+            self.assertEqual(temper_record.amended_blob(self.RUN, "spec.md", cwd=repo), self._hash(claude))
+
+    def test_falls_back_to_cwd_checkout_when_neither_exists(self):
+        with temp_git_repo() as repo:
+            with open(os.path.join(repo, "spec.md"), "w", encoding="utf-8") as fh:
+                fh.write("here\n")
+            self.assertEqual(temper_record.amended_blob(self.RUN, "spec.md", cwd=repo), self._hash(repo))
+            self.assertEqual(temper_record.amended_blob(self.RUN, "missing.md", cwd=repo), temper_record.NULL_BLOB)
 
 
 if __name__ == "__main__":

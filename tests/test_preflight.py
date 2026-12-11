@@ -59,9 +59,10 @@ class PreflightTests(unittest.TestCase):
     def test_all_probes_pass(self):
         with Env() as e:
             r = pf.run_preflight(e.repo, gh=gh_ok, reviewer_cmd="python3")
-            self.assertEqual([p["status"] for p in r["probes"]], [pf.PASS] * 8, r["probes"])
+            self.assertEqual([p["status"] for p in r["probes"]], [pf.PASS] * 7, r["probes"])
             self.assertFalse(r["stop"])
-            self.assertFalse(r["serial"])
+            self.assertNotIn("serial", r)
+            self.assertEqual(r["notes"], [])
             self.assertEqual(r["alerts"], [])
             self.assertTrue(r["reviewer_run"])
 
@@ -154,20 +155,68 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual(probe(r, "clean_tree")["status"], pf.FAIL)
             self.assertTrue(r["stop"])
 
-    def test_no_worktrees_means_serial(self):
-        def no_wt(repo, args, timeout=None):
-            if args[:2] == ["worktree", "add"]:
-                return 128, "", "fatal: cannot create .git/worktrees: Operation not permitted"
+    def test_no_worktrees_probe(self):
+        seen = []
+
+        def spy(repo, args, timeout=None):
+            seen.append(list(args))
             return pf.run_git(repo, args, timeout or 30)
 
         with Env() as e:
-            r = pf.run_preflight(e.repo, gh=gh_ok, git=no_wt)
-            self.assertEqual(probe(r, "worktrees")["status"], pf.FAIL)
-            self.assertTrue(r["serial"])
+            for harness in (None, "codex", "claude-code"):
+                r = pf.run_preflight(e.repo, gh=gh_ok, git=spy, harness=harness)
+                self.assertNotIn("worktrees", [p["name"] for p in r["probes"]])
+                self.assertNotIn("wt:", r["summary"])
+                self.assertNotIn("serial", r)
+        self.assertFalse([a for a in seen if a[0] == "worktree"])
+        self.assertFalse(hasattr(pf, "probe_worktrees"))
+
+    def test_claude_worktrees_ignore_missing_is_noted_not_a_stop(self):
+        with Env() as e:
+            r = pf.run_preflight(e.repo, gh=gh_ok, harness="claude-code")
+            p = probe(r, "claude_ignore")
+            self.assertEqual(p["status"], pf.FAIL)
+            self.assertIn(".claude/worktrees/", p["detail"])
+            self.assertIn("re-run setup", p["fix"])
+            self.assertIn("add `.claude/worktrees/` to .gitignore", p["fix"])
             self.assertFalse(r["stop"])
-            fix = probe(r, "worktrees")["fix"]
-            self.assertIn("side-by-side workers are unavailable", fix)
-            self.assertNotIn("lanes", fix)
+            self.assertEqual(r["stop_fixes"], [])
+            self.assertEqual(r["alerts"], [])
+            self.assertEqual(r["notes"], [p["fix"]])
+            self.assertIn("cignore:FAIL", r["summary"])
+
+    def test_claude_worktrees_ignore_present_passes(self):
+        with Env() as e:
+            with open(os.path.join(e.repo, ".gitignore"), "a") as fh:
+                fh.write(".claude/worktrees/\n")
+            g(e.repo, "commit", "-q", "-am", "ignore worktrees")
+            r = pf.run_preflight(e.repo, gh=gh_ok, harness="claude-code")
+            self.assertEqual(probe(r, "claude_ignore")["status"], pf.PASS)
+            self.assertEqual(r["notes"], [])
+            self.assertFalse(r["stop"])
+
+    def test_claude_worktrees_ignore_not_probed_on_codex(self):
+        with Env() as e:
+            for harness in ("codex", None):
+                r = pf.run_preflight(e.repo, gh=gh_ok, harness=harness)
+                self.assertNotIn("claude_ignore", [p["name"] for p in r["probes"]])
+                self.assertEqual(r["notes"], [])
+
+    def test_cli_notes_the_claude_worktrees_rule_and_exits_0(self):
+        script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                              "scripts", "temper_preflight.py")
+        bindir = tempfile.mkdtemp(prefix="temper-bin-")
+        self.addCleanup(shutil.rmtree, bindir, True)
+        os.symlink(shutil.which("git"), os.path.join(bindir, "git"))
+        with open(os.path.join(bindir, "gh"), "w") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(os.path.join(bindir, "gh"), 0o755)
+        env = dict(os.environ, PATH=bindir)
+        with Env() as e:
+            proc = subprocess.run([sys.executable, script, "--repo", e.repo, "--harness", "claude-code"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, env=env)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("note: re-run setup", proc.stdout)
 
     def test_gh_failure_alerts_and_continues(self):
         with Env() as e:
@@ -268,22 +317,7 @@ class HardeningTests(unittest.TestCase):
             self.assertEqual(loose_count(e.repo), before)
             self.assertEqual(refs(e.repo), rb)
 
-    def test_no_worktree_metadata_after_failed_add_or_remove(self):
-        def half(repo, args, timeout=None):
-            rc = pf.run_git(repo, args, timeout or 30)
-            if args[:2] == ["worktree", "add"]:
-                return 128, "", "fatal: injected"
-            if args[:2] == ["worktree", "remove"]:
-                return 1, "", "injected"
-            return rc
-
-        with Env() as e:
-            r = pf.probe_worktrees(e.repo, half)
-            self.assertEqual(r["status"], pf.FAIL)
-            wt = os.path.join(e.repo, ".git", "worktrees")
-            self.assertFalse(os.path.isdir(wt) and os.listdir(wt))
-
-    def test_worktree_add_is_no_checkout_and_push_skips_hooks(self):
+    def test_push_skips_hooks(self):
         seen = []
 
         def spy(repo, args, timeout=None):
@@ -292,8 +326,6 @@ class HardeningTests(unittest.TestCase):
 
         with Env() as e:
             pf.run_preflight(e.repo, gh=gh_ok, git=spy)
-        add = next(a for a in seen if a[:2] == ["worktree", "add"])
-        self.assertIn("--no-checkout", add)
         push = next(a for a in seen if a[0] == "push")
         self.assertIn("--no-verify", push)
         self.assertIn("--dry-run", push)
@@ -338,14 +370,6 @@ class HardeningTests(unittest.TestCase):
             self.assertEqual(len(os.listdir(admin)), 1)
             kept = os.listdir(admin)
             pf.run_preflight(e.repo, gh=gh_ok)
-            self.assertEqual(os.listdir(admin), kept)
-            # and with a failing remove, only the scratch admin dir goes
-            def half(repo, args, timeout=None):
-                rc = pf.run_git(repo, args, timeout or 30)
-                if args[:2] == ["worktree", "remove"]:
-                    return 1, "", "injected"
-                return rc
-            pf.probe_worktrees(e.repo, half)
             self.assertEqual(os.listdir(admin), kept)
 
     def test_subprocess_sees_env_and_closed_stdin(self):

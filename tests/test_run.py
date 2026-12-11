@@ -6,6 +6,7 @@ the real repo, the network or user config.
 
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -1357,6 +1358,515 @@ class FinalReviewRound3Tests(unittest.TestCase):
             self.assertIn("never reviewed", str(cm.exception))
             off = self.cli_init(r, "--no-review-gate")
             self.assertFalse(tr.status(r.repo, off)["review_gate"])
+
+
+
+class RunStartPreflightTests(unittest.TestCase):
+    """run-start: no `serial` (no worktree probe); the harness reaches preflight; notes come back."""
+
+    def test_run_start_passes_the_harness_and_returns_notes_not_serial(self):
+        seen = []
+
+        def fake(repo, reviewer_cmd, reviewer_health, harness=None):
+            seen.append(harness)
+            notes = ["re-run setup, or add `.claude/worktrees/` to .gitignore"] if harness == "claude-code" else []
+            return {"probes": [], "stop": False, "stop_fixes": [], "alerts": [], "notes": notes,
+                    "stale_base": False, "reviewer_run": False, "summary": "git:ok"}
+
+        import temper_models
+        models = {"standard": {"model": "m", "effort": "medium"}}
+        for harness in ("claude-code", "codex"):
+            with temp_git_repo() as repo, mock.patch.object(tr, "_default_preflight", fake), \
+                    mock.patch.object(temper_models, "resolve", return_value=models):
+                write(os.path.join(repo, ".gitignore"), ".temper/\n")
+                run = temper_record.new_run("start", cwd=repo)
+                res = tr.start_run(repo, run, 2, "feature", harness)
+                self.assertNotIn("serial", res)
+                self.assertEqual(bool(res["notes"]), harness == "claude-code")
+                self.assertIsNone(res["stop"])
+                with open(os.path.join(temper_record.run_dir(run, repo), "preflight.json"), encoding="utf-8") as fh:
+                    self.assertNotIn("serial", json.load(fh))
+        self.assertEqual(seen, ["claude-code", "codex"])
+
+
+class CleanupEnv:
+    """A main checkout with a bare origin and run checkouts under .claude/worktrees/
+    (and .temper/worktrees/); gh is a fake answering from `self.prs`. With
+    `subdir`, the main checkout is a repo of its own in that folder of the
+    throwaway one (a root whose path has a space, say)."""
+
+    def __init__(self, subdir=None):
+        self.subdir = subdir
+
+    def __enter__(self):
+        self.cm = temp_git_repo()
+        self.root = os.path.realpath(self.cm.__enter__())
+        if self.subdir:
+            self.root = os.path.join(self.root, self.subdir)
+            os.makedirs(self.root)
+            g(self.root, "init", "-q")
+            for k, v in (("user.name", "Temper Test"), ("user.email", "temper-test@example.invalid"),
+                         ("commit.gpgsign", "false")):
+                g(self.root, "config", "--local", k, v)
+            write(os.path.join(self.root, "README.md"), "# throwaway\n")
+            g(self.root, "add", "README.md")
+            g(self.root, "commit", "-q", "-m", "initial commit")
+        self.bare = tempfile.mkdtemp(prefix="temper-bare-")
+        subprocess.run(["git", "init", "-q", "--bare", self.bare], check=True)
+        write(os.path.join(self.root, ".gitignore"), ".temper/\n.claude/worktrees/\n")
+        g(self.root, "add", ".gitignore")
+        g(self.root, "commit", "-q", "-m", "ignore")
+        g(self.root, "remote", "add", "origin", self.bare)
+        g(self.root, "push", "-q", "origin", "HEAD:refs/heads/main")
+        self.prs = {}          # branch -> list of PR dicts, as gh would print them
+        self.gh_calls = []
+        return self
+
+    def __exit__(self, *exc):
+        shutil.rmtree(self.bare, ignore_errors=True)
+        return self.cm.__exit__(*exc)
+
+    def gh(self, argv, cwd, timeout):
+        self.gh_calls.append((list(argv), cwd, timeout))
+        branch = argv[argv.index("--head") + 1]
+        return 0, json.dumps(self.prs.get(branch, [])), ""
+
+    def checkout(self, slug="done", where=(".claude", "worktrees"), branch=None, live=False, push=True):
+        run = temper_record.new_run(slug, cwd=self.root)
+        path = os.path.join(self.root, *where, run)
+        branch = branch or "temper/pr-%s" % run
+        g(self.root, "worktree", "add", "-q", "-b", branch, path, "HEAD")
+        write(os.path.join(path, "work-%s.txt" % run), "work\n")
+        g(path, "add", ".")
+        g(path, "commit", "-q", "-m", "work")
+        if push:
+            g(path, "push", "-q", "origin", "HEAD:refs/heads/%s" % branch)
+        if live:
+            write(temper_record.live_path(run, self.root), "")
+        return run, os.path.realpath(path), branch, g(path, "rev-parse", "HEAD").strip()
+
+    def merged(self, branch, head, number=7):
+        self.prs[branch] = [{"number": number, "state": "MERGED", "headRefOid": head, "url": "u",
+                             "isCrossRepository": False}]
+
+    def remote_heads(self):
+        return g(self.bare, "for-each-ref", "--format=%(refname:short)").split()
+
+    def local_branches(self):
+        return g(self.root, "for-each-ref", "--format=%(refname:short)", "refs/heads").split()
+
+    def run(self, apply=True, **kw):
+        return tr.cleanup(self.root, apply=apply, gh=self.gh, **kw)
+
+
+def entry(res, run):
+    return next(c for c in res["checkouts"] if c["run"] == run)
+
+
+class CleanupTests(unittest.TestCase):
+    """temper_run.py cleanup (FL1.7)."""
+
+    def test_merged_run_checkout_and_branches_are_removed(self):
+        with CleanupEnv() as e:
+            run, path, branch, head = e.checkout()
+            e.merged(branch, head)
+            res = e.run()
+            self.assertFalse(res["skipped"])
+            self.assertFalse(os.path.exists(path))
+            self.assertNotIn(branch, e.local_branches())
+            self.assertNotIn(branch, e.remote_heads())
+            c = entry(res, run)
+            self.assertEqual(c["state"], "merged")
+            self.assertEqual(sorted(c["removed"]), sorted([path, branch, "origin/%s" % branch]))
+            self.assertEqual(res["failed"], [])
+            self.assertTrue(any("worktree remove" in cmd for cmd in res["commands"]))
+            self.assertTrue(any("branch -D %s" % branch in cmd for cmd in res["commands"]))
+            self.assertTrue(any("--delete %s" % branch in cmd for cmd in res["commands"]))
+            self.assertEqual(len(res["summary"]), 1)
+            self.assertIn("removed", res["summary"][0])
+
+    def test_dry_run_by_default_changes_nothing_and_lists_the_commands(self):
+        with CleanupEnv() as e:
+            run, path, branch, head = e.checkout()
+            e.merged(branch, head)
+            res = tr.cleanup(e.root, gh=e.gh)
+            self.assertFalse(res["apply"])
+            self.assertTrue(os.path.isdir(path))
+            self.assertIn(branch, e.local_branches())
+            self.assertIn(branch, e.remote_heads())
+            self.assertEqual(len(res["commands"]), 3)
+            self.assertIn("would remove", res["summary"][0])
+            self.assertTrue(all(not c["ran"] for c in entry(res, run)["commands"]))
+
+    def test_old_temper_worktrees_checkouts_are_cleaned_too(self):
+        with CleanupEnv() as e:
+            run, path, branch, head = e.checkout(where=(".temper", "worktrees"))
+            e.merged(branch, head)
+            e.run()
+            self.assertFalse(os.path.exists(path))
+            self.assertNotIn(branch, e.local_branches())
+
+    def test_only_run_checkouts_with_a_record_are_considered(self):
+        with CleanupEnv() as e:
+            others = []
+            for name in ("my-own-work", "20261210-agent-ab12"):  # no record for the second
+                p = os.path.join(e.root, ".claude", "worktrees", name)
+                g(e.root, "worktree", "add", "-q", "-b", "user/%s" % name, p, "HEAD")
+                e.merged("user/%s" % name, g(p, "rev-parse", "HEAD").strip())
+                others.append(p)
+            res = e.run()
+            self.assertEqual(res["checkouts"], [])
+            self.assertEqual(e.gh_calls, [])
+            for p in others:
+                self.assertTrue(os.path.isdir(p))
+
+    def test_gh_failure_or_timeout_skips_cleanup(self):
+        with CleanupEnv() as e:
+            run, path, branch, head = e.checkout()
+            e.merged(branch, head)
+            for rc, err in ((1, "HTTP 401: Bad credentials"), (124, "timed out after 20s")):
+                res = tr.cleanup(e.root, apply=True, gh=lambda argv, cwd, t: (rc, "", err))
+                self.assertTrue(res["skipped"])
+                self.assertIn(err, res["message"])
+                self.assertIn("gh api user", res["message"])
+                self.assertIn("run continues", res["message"])
+                self.assertEqual(res["commands"], [])
+            self.assertTrue(os.path.isdir(path))
+            self.assertIn(branch, e.local_branches())
+
+    def test_gh_is_asked_with_a_time_limit(self):
+        with CleanupEnv() as e:
+            _, _, branch, _ = e.checkout()
+            e.run(timeout=5)
+            argv, cwd, timeout = e.gh_calls[0]
+            self.assertEqual(timeout, 5)
+            self.assertEqual(argv[:3], ["gh", "pr", "list"])
+            self.assertEqual(argv[argv.index("--head") + 1], branch)
+
+    def test_real_gh_timeout_is_a_failure_not_a_hang(self):
+        d = tempfile.mkdtemp(prefix="temper-fakebin-")
+        self.addCleanup(shutil.rmtree, d, True)
+        write(os.path.join(d, "gh"), "#!/bin/sh\nexec /bin/sleep 10\n")
+        os.chmod(os.path.join(d, "gh"), 0o755)
+        with CleanupEnv() as e:
+            e.checkout()
+            with mock.patch.dict(os.environ, {"PATH": d + os.pathsep + os.environ["PATH"]}):
+                start = time.time()
+                res = tr.cleanup(e.root, apply=True, timeout=1)
+            self.assertLess(time.time() - start, 8)
+            self.assertTrue(res["skipped"])
+            self.assertIn("timed out", res["message"])
+
+    def test_a_live_run_on_the_branch_keeps_everything(self):
+        with CleanupEnv() as e:
+            run, path, branch, head = e.checkout(live=True)
+            e.merged(branch, head)
+            res = e.run()
+            c = entry(res, run)
+            self.assertEqual(c["action"], "keep")
+            self.assertIn(run, c["reason"])
+            self.assertIn("--outcome abandoned", c["fix"])
+            self.assertTrue(os.path.isdir(path))
+            self.assertIn(branch, e.local_branches())
+            self.assertEqual(res["commands"], [])
+
+    def test_a_live_follow_up_run_on_the_branch_keeps_it(self):
+        with CleanupEnv() as e:
+            run, path, branch, head = e.checkout()
+            e.merged(branch, head)
+            follow = temper_record.new_run("follow", cwd=e.root)
+            write(temper_record.live_path(follow, e.root), "")
+            write(os.path.join(temper_record.run_dir(follow, e.root), "state.json"), json.dumps({"branch": branch}))
+            res = e.run()
+            self.assertEqual(entry(res, run)["action"], "keep")
+            self.assertIn(follow, entry(res, run)["reason"])
+            self.assertTrue(os.path.isdir(path))
+
+    def test_a_live_run_on_another_branch_does_not_block(self):
+        with CleanupEnv() as e:
+            run, path, branch, head = e.checkout()
+            e.checkout("other", live=True)
+            e.merged(branch, head)
+            e.run()
+            self.assertFalse(os.path.exists(path))
+
+    def test_uncommitted_changes_keep_the_checkout_and_its_branch(self):
+        with CleanupEnv() as e:
+            run, path, branch, head = e.checkout()
+            e.merged(branch, head)
+            write(os.path.join(path, "scratch.txt"), "unsaved\n")
+            res = e.run()
+            c = entry(res, run)
+            self.assertTrue(os.path.isdir(path))
+            self.assertIn(path, c["kept"])
+            self.assertIn("uncommitted changes", c["fix"])
+            self.assertIn(branch, e.local_branches())
+            self.assertIn(branch, e.remote_heads())  # remote only goes with the local branch
+
+    def test_the_current_folder_is_kept(self):
+        with CleanupEnv() as e:
+            run, path, branch, head = e.checkout()
+            e.merged(branch, head)
+            res = e.run(here=[os.path.join(path, "sub")])
+            c = entry(res, run)
+            self.assertTrue(os.path.isdir(path))
+            self.assertIn("current folder", c["fix"])
+            self.assertIn(branch, e.local_branches())
+
+    def test_a_branch_with_later_commits_is_kept_and_named(self):
+        with CleanupEnv() as e:
+            run, path, branch, head = e.checkout()
+            e.merged(branch, head)
+            write(os.path.join(path, "later.txt"), "later\n")
+            g(path, "add", ".")
+            g(path, "commit", "-q", "-m", "later")
+            res = e.run()
+            c = entry(res, run)
+            self.assertFalse(os.path.exists(path))  # the clean checkout still goes
+            self.assertIn(branch, e.local_branches())
+            self.assertIn(branch, e.remote_heads())
+            self.assertIn("commits after", c["branch_note"])
+            self.assertIn("git -C %s branch -D %s" % (e.root, branch), c["branch_note"])
+
+    def test_a_remote_branch_with_later_commits_is_kept(self):
+        with CleanupEnv() as e:
+            run, path, branch, head = e.checkout()
+            e.merged(branch, head)
+            other = tempfile.mkdtemp(prefix="temper-clone-")
+            self.addCleanup(shutil.rmtree, other, True)
+            g(other, "clone", "-q", "-b", branch, e.bare, "c")
+            clone = os.path.join(other, "c")
+            g(clone, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-q",
+              "--allow-empty", "-m", "remote later")
+            g(clone, "push", "-q", "origin", branch)
+            res = e.run()
+            c = entry(res, run)
+            self.assertNotIn(branch, e.local_branches())
+            self.assertIn(branch, e.remote_heads())
+            self.assertIn("origin/%s" % branch, c["kept"])
+            # the tip check alone keeps it: no push is even tried, so nothing failed
+            self.assertIn("commits after", c["remote_note"])
+            self.assertFalse([cmd for cmd in res["commands"] if " push " in cmd])
+            self.assertEqual(res["failed"], [])
+
+    def later_remote_commit(self, e, branch):
+        other = tempfile.mkdtemp(prefix="temper-clone-")
+        self.addCleanup(shutil.rmtree, other, True)
+        g(other, "clone", "-q", "-b", branch, e.bare, "c")
+        clone = os.path.join(other, "c")
+        g(clone, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-q",
+          "--allow-empty", "-m", "remote later")
+        g(clone, "push", "-q", "origin", branch)
+
+    def test_the_lease_keeps_a_remote_branch_that_moves_after_the_tip_check(self):
+        with CleanupEnv() as e:
+            run, path, branch, head = e.checkout()
+            e.merged(branch, head)
+
+            def git(argv, cwd, timeout):
+                out = tr._run_tool(argv, cwd, timeout)
+                if "ls-remote" in argv:  # someone pushes between the check and the delete
+                    self.later_remote_commit(e, branch)
+                return out
+
+            res = tr.cleanup(e.root, apply=True, gh=e.gh, git=git)
+            c = entry(res, run)
+            self.assertIn(branch, e.remote_heads())
+            self.assertNotEqual(g(e.bare, "rev-parse", "refs/heads/%s" % branch).strip(), head)
+            self.assertIn("origin/%s" % branch, c["kept"])
+            self.assertEqual(len(res["failed"]), 1)
+            self.assertIn("--force-with-lease=refs/heads/%s:%s" % (branch, head), res["failed"][0]["cmd"])
+
+    def test_a_branch_temper_did_not_make_is_never_deleted(self):
+        with CleanupEnv() as e:
+            run, path, branch, head = e.checkout(branch="someone/feature")
+            e.merged(branch, head)
+            res = e.run()
+            c = entry(res, run)
+            self.assertFalse(os.path.exists(path))
+            self.assertIn("someone/feature", e.local_branches())
+            self.assertIn("someone/feature", e.remote_heads())
+            self.assertIn("not made by temper", c["branch_note"])
+
+    def test_closed_unmerged_open_and_no_pr_are_left_alone(self):
+        with CleanupEnv() as e:
+            r1, p1, b1, h1 = e.checkout("closed")
+            r2, p2, b2, h2 = e.checkout("open")
+            r3, p3, b3, h3 = e.checkout("nopr")
+            e.prs[b1] = [{"number": 1, "state": "CLOSED", "headRefOid": h1}]
+            e.prs[b2] = [{"number": 2, "state": "OPEN", "headRefOid": h2},
+                         {"number": 3, "state": "MERGED", "headRefOid": h2}]
+            res = e.run()
+            for run, path, branch in ((r1, p1, b1), (r2, p2, b2), (r3, p3, b3)):
+                self.assertEqual(entry(res, run)["action"], "leave")
+                self.assertTrue(os.path.isdir(path))
+                self.assertIn(branch, e.local_branches())
+            self.assertEqual(res["commands"], [])
+            self.assertEqual(len(res["summary"]), 3)
+
+    def test_a_failing_git_command_is_reported_and_the_rest_continue(self):
+        with CleanupEnv() as e:
+            r1, p1, b1, h1 = e.checkout("one")
+            r2, p2, b2, h2 = e.checkout("two")
+            e.merged(b1, h1)
+            e.merged(b2, h2, number=8)
+
+            def git(argv, cwd, timeout):
+                if "worktree" in argv and p1 in argv:
+                    return 128, "", "fatal: Operation not permitted"
+                return tr._run_tool(argv, cwd, timeout)
+
+            res = tr.cleanup(e.root, apply=True, gh=e.gh, git=git)
+            failed = res["failed"]
+            self.assertIn("worktree remove %s" % p1, failed[0]["cmd"])
+            self.assertIn("Operation not permitted", failed[0]["error"])
+            self.assertIn("run it yourself", failed[0]["error"])
+            # the branch deletes wait on the removal, listed in order, not dropped
+            self.assertEqual(len(failed), 3)
+            self.assertIn("branch -D %s" % b1, failed[1]["cmd"])
+            self.assertIn("--delete %s" % b1, failed[2]["cmd"])
+            for f in failed[1:]:
+                self.assertIn("not run", f["error"])
+                self.assertIn("failed first", f["error"])
+            self.assertFalse(any(c["ran"] for c in entry(res, r1)["commands"][1:]))
+            self.assertTrue(os.path.isdir(p1))
+            self.assertIn(b1, e.local_branches())
+            self.assertIn(b1, e.remote_heads())
+            self.assertFalse(os.path.exists(p2))
+            self.assertNotIn(b2, e.local_branches())
+            # the approved retry runs every listed command in order: nothing is left behind
+            for f in failed:
+                subprocess.run(shlex.split(f["cmd"]), check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertFalse(os.path.exists(p1))
+            self.assertNotIn(b1, e.local_branches())
+            self.assertNotIn(b1, e.remote_heads())
+
+    def test_a_failed_local_branch_delete_holds_back_the_remote_delete(self):
+        with CleanupEnv() as e:
+            run, path, branch, head = e.checkout()
+            e.merged(branch, head)
+
+            def git(argv, cwd, timeout):
+                if "branch" in argv and "-D" in argv:
+                    return 1, "", "error: injected"
+                return tr._run_tool(argv, cwd, timeout)
+
+            res = tr.cleanup(e.root, apply=True, gh=e.gh, git=git)
+            self.assertFalse(os.path.exists(path))
+            self.assertEqual([("branch -D" in f["cmd"], "--delete" in f["cmd"]) for f in res["failed"]],
+                             [(True, False), (False, True)])
+            self.assertIn("not run", res["failed"][1]["error"])
+            self.assertIn(branch, e.remote_heads())
+
+    def test_a_failed_ls_remote_still_lists_the_remote_delete_after_it(self):
+        with CleanupEnv() as e:
+            run, path, branch, head = e.checkout()
+            e.merged(branch, head)
+
+            def git(argv, cwd, timeout):
+                if "ls-remote" in argv:
+                    return 128, "", "fatal: proxy refused the connection"
+                return tr._run_tool(argv, cwd, timeout)
+
+            res = tr.cleanup(e.root, apply=True, gh=e.gh, git=git)
+            self.assertFalse(os.path.exists(path))
+            self.assertNotIn(branch, e.local_branches())
+            self.assertIn(branch, e.remote_heads())
+            failed = res["failed"]
+            self.assertEqual(len(failed), 2)
+            self.assertIn("ls-remote", failed[0]["cmd"])
+            self.assertIn("proxy refused", failed[0]["error"])
+            self.assertIn("--force-with-lease=refs/heads/%s:%s" % (branch, head), failed[1]["cmd"])
+            self.assertIn("--delete %s" % branch, failed[1]["cmd"])
+            self.assertIn("not run", failed[1]["error"])
+            self.assertFalse(entry(res, run)["commands"][-1]["ran"])
+            self.assertIn("origin/%s" % branch, entry(res, run)["kept"])
+            # the approved retry runs every listed command in order: the remote branch goes too
+            for f in failed:
+                subprocess.run(shlex.split(f["cmd"]), check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertNotIn(branch, e.remote_heads())
+
+    def test_fork_prs_with_the_same_branch_name_are_ignored(self):
+        with CleanupEnv() as e:
+            r1, p1, b1, h1 = e.checkout("blocked")
+            r2, p2, b2, h2 = e.checkout("closed")
+            fork = {"headRefOid": "f" * 40, "url": "u", "isCrossRepository": True}
+            # an outsider's open fork PR must not hold back cleanup of the merged one
+            e.prs[b1] = [dict(fork, number=9, state="OPEN"),
+                         {"number": 7, "state": "MERGED", "headRefOid": h1, "url": "u", "isCrossRepository": False}]
+            # a merged fork PR must not make the user's closed, unmerged one look merged
+            e.prs[b2] = [dict(fork, number=10, state="MERGED"),
+                         {"number": 8, "state": "CLOSED", "headRefOid": h2, "url": "u", "isCrossRepository": False}]
+            res = e.run()
+            self.assertEqual((entry(res, r1)["pr"], entry(res, r1)["state"]), (7, "merged"))
+            self.assertFalse(os.path.exists(p1))
+            self.assertEqual((entry(res, r2)["pr"], entry(res, r2)["action"]), (8, "leave"))
+            self.assertTrue(os.path.isdir(p2))
+            argv = e.gh_calls[0][0]
+            self.assertIn("isCrossRepository", argv[argv.index("--json") + 1].split(","))
+
+    def test_fix_commands_are_quoted_for_a_root_with_spaces(self):
+        def named(text):
+            return shlex.split(text.rsplit("`", 2)[1])
+
+        with CleanupEnv(subdir="my repo; x") as e:
+            r1, p1, b1, h1 = e.checkout("here")
+            r2, p2, b2, h2 = e.checkout("dirty")
+            r3, p3, b3, h3 = e.checkout("later")
+            for b, h in ((b1, h1), (b2, h2), (b3, h3)):
+                e.merged(b, h)
+            write(os.path.join(p2, "scratch.txt"), "unsaved\n")
+            write(os.path.join(p3, "later.txt"), "later\n")
+            g(p3, "add", ".")
+            g(p3, "commit", "-q", "-m", "later")
+            res = e.run(apply=False, here=[p1])
+            for run, path in ((r1, p1), (r2, p2)):
+                self.assertEqual(named(entry(res, run)["fix"]), ["git", "-C", e.root, "worktree", "remove", path])
+            self.assertEqual(named(entry(res, r3)["branch_note"]), ["git", "-C", e.root, "branch", "-D", b3])
+
+    def test_dry_run_never_lists_a_kept_checkouts_branch_for_deletion(self):
+        with CleanupEnv() as e:
+            r1, p1, b1, h1 = e.checkout("dirty")
+            r2, p2, b2, h2 = e.checkout("here")
+            e.merged(b1, h1)
+            e.merged(b2, h2, number=8)
+            write(os.path.join(p1, "scratch.txt"), "unsaved\n")
+            res = e.run(apply=False, here=[p2])
+            for run, path, branch in ((r1, p1, b1), (r2, p2, b2)):
+                c = entry(res, run)
+                self.assertNotIn(branch, c["removed"])
+                self.assertNotIn("origin/%s" % branch, c["removed"])
+                self.assertIn(branch, c["kept"])
+                self.assertFalse([cmd for cmd in res["commands"] if branch in cmd])
+                self.assertTrue(os.path.isdir(path))
+
+    def test_a_symlink_named_for_a_run_is_never_a_candidate(self):
+        with CleanupEnv() as e:
+            run, path, branch, head = e.checkout(where=(".temper", "worktrees"))
+            e.merged(branch, head)
+            link_dir = os.path.join(e.root, ".claude", "worktrees")
+            os.makedirs(link_dir, exist_ok=True)
+            other = temper_record.new_run("linked", cwd=e.root)
+            os.symlink(path, os.path.join(link_dir, other))
+            res = e.run(apply=False)
+            self.assertEqual([c["run"] for c in res["checkouts"]], [run])
+            self.assertEqual(entry(res, run)["path"], os.path.realpath(path))
+
+    def test_cli_prints_json_and_exits_0_when_gh_fails(self):
+        d = tempfile.mkdtemp(prefix="temper-fakebin-")
+        self.addCleanup(shutil.rmtree, d, True)
+        write(os.path.join(d, "gh"), "#!/bin/sh\necho 'not logged in' >&2\nexit 1\n")
+        os.chmod(os.path.join(d, "gh"), 0o755)
+        script = os.path.join(os.path.dirname(HERE), "scripts", "temper_run.py")
+        with CleanupEnv() as e:
+            e.checkout()
+            proc = subprocess.run([sys.executable, script, "--repo", e.root, "cleanup", "--apply"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
+                                  env=dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"]))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            out = json.loads(proc.stdout)
+            self.assertTrue(out["skipped"])
+            self.assertIn("not logged in", out["message"])
 
 
 if __name__ == "__main__":

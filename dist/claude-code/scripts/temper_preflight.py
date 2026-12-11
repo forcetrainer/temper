@@ -3,15 +3,21 @@
 
 Usage:
   temper_preflight.py [--repo DIR] [--branch NAME] [--remote NAME]
-                      [--reviewer CMD] [--json]
+                      [--reviewer CMD] [--harness claude-code|codex] [--json]
 
 Prints one line per probe and a summary line (the value for the `run.start`
 `preflight` field, at most 100 characters). Exits 1 when the run must stop
 (`.git` not writable, `.temper/` not ignored, or a dirty tree), else 0.
 
-No probe changes a real branch or ref: scratch objects, refs and worktrees
-are created under throwaway names and removed, and the push probe is a
-dry run. Probes never apply a fix and never touch harness settings (X3).
+No probe changes a real branch or ref: scratch objects and refs are created
+under throwaway names and removed, and the push probe is a dry run. Probes
+never apply a fix and never touch harness settings (X3).
+
+There is no worktree probe: on Claude Code the run-checkout check runs at
+intake, when temper enters the run checkout (flow FL1.5), and a side-by-side
+worktree that can't be made means that task runs in the run checkout (BU5.5).
+On Claude Code (`--harness claude-code`) the `.claude/worktrees/` ignore rule
+is probed too; when it is missing that is noted with its fix, never a stop.
 
 Python 3 standard library only.
 """
@@ -24,7 +30,6 @@ import shlex
 import shutil
 import subprocess
 import sys
-import tempfile
 
 PASS, FAIL, SKIPPED = "pass", "fail", "skipped"
 # Probes whose failure stops the run before any work (HA5 table, FL7.4).
@@ -157,44 +162,6 @@ def probe_git_writable(repo, git):
     return _result("git_writable", True, "scratch object and ref written and deleted")
 
 
-def _drop_scratch_admin(path):
-    """If the scratch worktree still has its `.git` file, remove only its own
-    admin dir (.git/worktrees/<name>). Never `git worktree prune`: that would
-    delete the user's own stale worktree metadata."""
-    dotgit = os.path.join(path, ".git")
-    try:
-        with open(dotgit, encoding="utf-8") as fh:
-            line = fh.readline().strip()
-    except OSError:
-        return
-    if line.startswith("gitdir:"):
-        admin = line[len("gitdir:"):].strip()
-        if os.path.basename(os.path.dirname(admin)) == "worktrees":
-            shutil.rmtree(admin, ignore_errors=True)
-
-
-def probe_worktrees(repo, git):
-    """Add and remove a scratch worktree (no checkout: no hooks, fast)."""
-    scratch = tempfile.mkdtemp(prefix="temper-preflight-wt-")
-    path = os.path.join(scratch, "wt")
-    try:
-        rc, _, err = git(repo, ["worktree", "add", "--no-checkout", "--detach", path, "HEAD"],
-                         timeout=LOCAL_TIMEOUT)
-        if rc != 0:
-            return _result("worktrees", False, _first_line(err) or "worktree add failed",
-                           "allow `git worktree add` and `git worktree remove` for this "
-                           "session (under a sandbox they must run outside it); side-by-side workers are unavailable until then")
-        rc, _, err = git(repo, ["worktree", "remove", "--force", path], timeout=LOCAL_TIMEOUT)
-        if rc != 0:
-            return _result("worktrees", False, _first_line(err) or "worktree remove failed",
-                           "allow `git worktree remove` for this session; side-by-side workers are unavailable until then")
-        return _result("worktrees", True, "scratch worktree added and removed")
-    finally:
-        git(repo, ["worktree", "remove", "--force", path], timeout=LOCAL_TIMEOUT)
-        _drop_scratch_admin(path)
-        shutil.rmtree(scratch, ignore_errors=True)
-
-
 def probe_network(repo, git, remote):
     rc, _, err = git(repo, ["ls-remote", remote], timeout=NET_TIMEOUT)
     if rc != 0:
@@ -227,6 +194,25 @@ def probe_ignore_rule(repo, git):
             return _result("ignore_rule", False, _first_line(err) or "git check-ignore failed",
                            "run temper from inside a git repository, then re-run")
     return _result("ignore_rule", True, ".temper/ is ignored")
+
+
+CLAUDE_WORKTREES = ".claude/worktrees/"
+
+
+def probe_claude_ignore(repo, git):
+    """Claude Code only: run checkouts live in `.claude/worktrees/` (FL1.5), so
+    that folder must be ignored. Missing on projects set up before it: noted
+    with the fix, never a stop (temper stages explicit paths only)."""
+    for target in (CLAUDE_WORKTREES, CLAUDE_WORKTREES + "preflight/README.md"):
+        rc, _, err = git(repo, ["check-ignore", "-q", target], timeout=LOCAL_TIMEOUT)
+        if rc == 1:
+            return _result("claude_ignore", False, "%s is not ignored" % target,
+                           "re-run setup (/temper:setup), or add `%s` to .gitignore; work continues, "
+                           "since temper stages explicit paths only" % CLAUDE_WORKTREES)
+        if rc != 0:
+            return _result("claude_ignore", False, _first_line(err) or "git check-ignore failed",
+                           "run temper from inside a git repository, then re-run")
+    return _result("claude_ignore", True, "%s is ignored" % CLAUDE_WORKTREES)
 
 
 def probe_gh(repo, gh):
@@ -287,26 +273,33 @@ def current_branch(repo, git):
 
 
 def run_preflight(repo, branch=None, remote="origin", reviewer_cmd=None,
-                  git=run_git, gh=run_gh, which=shutil.which, cmd=run_cmd, reviewer_health=None):
+                  git=run_git, gh=run_gh, which=shutil.which, cmd=run_cmd, reviewer_health=None,
+                  harness=None):
     """Run every probe; return a dict:
       probes: list of {name, status, detail, fix}
       stop: True if the run must stop before any work (with `stop_fixes`)
-      serial: True if worktrees are unavailable (side-by-side workers are unavailable)
       alerts: list of probe names (gh, push) to alert on; work continues locally
+      notes: fixes for failures that are noted only (the `.claude/worktrees/`
+             ignore rule on Claude Code); work continues
       stale_base: True if fetching from the remote failed
       reviewer_run: False when the second-family reviewer is "not run"
       reviewer_checked: True only when a health command showed it responds
       summary: short string for the run.start `preflight` field
-    `git`, `gh` and `which` are injectable so tests never touch the network."""
+    The `.claude/worktrees/` ignore probe runs only when `harness` is
+    "claude-code". `git`, `gh` and `which` are injectable so tests never touch
+    the network."""
     if not os.path.isdir(repo):
         raise PreflightError("repo directory %s does not exist: pass --repo <existing git repo>" % repo)
     branch = branch or current_branch(repo, git)
     probes = [
         probe_git_writable(repo, git),
-        probe_worktrees(repo, git),
         probe_network(repo, git, remote),
         probe_push(repo, git, remote, branch),
         probe_ignore_rule(repo, git),
+    ]
+    if harness == "claude-code":
+        probes.append(probe_claude_ignore(repo, git))
+    probes += [
         probe_gh(repo, gh),
         probe_clean_tree(repo, git),
         probe_reviewer(repo, reviewer_cmd, which, cmd, reviewer_health),
@@ -318,8 +311,8 @@ def run_preflight(repo, branch=None, remote="origin", reviewer_cmd=None,
         "probes": probes,
         "stop": bool(stops),
         "stop_fixes": [p["fix"] for p in stops],
-        "serial": failed("worktrees"),
         "alerts": [n for n in ("gh", "push") if failed(n)],
+        "notes": [p["fix"] for p in probes if p["name"] == "claude_ignore" and p["status"] == FAIL],
         "stale_base": failed("network"),
         "reviewer_run": by_name["reviewer"]["status"] == PASS,
         "reviewer_checked": by_name["reviewer"]["status"] == PASS and bool(reviewer_health),
@@ -329,8 +322,8 @@ def run_preflight(repo, branch=None, remote="origin", reviewer_cmd=None,
 
 def summarize(probes):
     """One line, at most 100 characters, for the run.start preflight field."""
-    short = {"git_writable": "git", "worktrees": "wt", "network": "net", "push": "push",
-             "ignore_rule": "ignore", "gh": "gh", "clean_tree": "clean", "reviewer": "rev"}
+    short = {"git_writable": "git", "network": "net", "push": "push", "ignore_rule": "ignore",
+             "claude_ignore": "cignore", "gh": "gh", "clean_tree": "clean", "reviewer": "rev"}
     mark = {PASS: "ok", FAIL: "FAIL", SKIPPED: "off"}
     text = " ".join("%s:%s" % (short[p["name"]], mark[p["status"]]) for p in probes)
     return text[:100]
@@ -343,11 +336,13 @@ def main(argv=None):
     ap.add_argument("--remote", default="origin")
     ap.add_argument("--reviewer")
     ap.add_argument("--reviewer-health", help="command that checks the reviewer responds")
+    ap.add_argument("--harness", choices=("claude-code", "codex"), default=None,
+                    help="claude-code also checks the .claude/worktrees/ ignore rule")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
     try:
         result = run_preflight(os.path.abspath(args.repo), args.branch, args.remote, args.reviewer,
-                             reviewer_health=args.reviewer_health)
+                             reviewer_health=args.reviewer_health, harness=args.harness)
     except PreflightError as exc:
         sys.stderr.write("preflight: %s\n" % exc)
         return 2
@@ -358,6 +353,8 @@ def main(argv=None):
             print("%-12s %-8s %s" % (p["name"], p["status"], p["detail"]))
             if p["status"] == FAIL and p["fix"]:
                 print("             fix: %s" % p["fix"])
+        for note in result["notes"]:
+            print("note: %s" % note)
         print(result["summary"])
     if result["stop"]:
         sys.stderr.write("preflight: stop before any work. %s\n" % " | ".join(result["stop_fixes"]))
