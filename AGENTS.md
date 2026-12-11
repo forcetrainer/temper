@@ -36,8 +36,9 @@ Run this from the repo root. It must exit 0 before any change is considered done
 - Scripts never merge PRs and never edit harness settings or permissions.
 - Tests never read the real Codex catalog or the user's config. Use the helpers
   in `tests/helpers.py` (for example `temp_git_repo()`) for throwaway git repos.
-- Don't edit or delete existing tests to make them pass. If a spec or plan looks
-  wrong, stop and report it.
+- Never edit or delete a test to make it pass. Tests for behaviour that an
+  approved spec removes are deleted along with that behaviour. If a spec or
+  plan looks wrong, stop and report it.
 
 ## Setup notes
 

@@ -61,7 +61,7 @@ Then, for each task:
 - **One agent builds it** and writes tests that prove it works.
 - **A different agent reviews it.** It never reviews its own work ([evidence](evidence/independent-review.md)), and every problem it reports must point to the exact code and explain what goes wrong.
 - **Real problems are fixed.** Style and test-polish suggestions are saved for the PR instead of holding up the work.
-- **Independent tasks run side by side,** up to three at once ([evidence](evidence/parallel-execution.md)).
+- **Tasks run one at a time,** in the run checkout. Only when two tasks are clearly independent (no dependency between them, no shared files) may a few build side by side, each in its own copy of the code ([evidence](evidence/parallel-execution.md)).
 
 ## 6. Final check
 

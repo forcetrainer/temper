@@ -27,6 +27,8 @@ No source measures a speed-up for parallel tasks *within one plan*. The gains pe
 - Only the controller lands tasks, one at a time, in plan order. If landing changed anything the reviewer saw, checks re-run and the changed lines are reviewed again.
 - Every run records its real speed-up. If it stays below 1.15×, parallel tasks switch off.
 
+**2026-12-10 note:** the rule above is replaced. Tasks now run one at a time in the run checkout. Side-by-side workers are an optional judgement by the orchestrator, used only when tasks are clearly independent and their files don't overlap. The sources and the research above still stand; the 3-at-once rule, the automatic 1.15× switch-off and the speed-up measurement were removed.
+
 ## What would change this
 
 Measured speed-ups from real runs, either well above or below the estimate, or a rise in defects found at final review in runs that used parallel tasks.
