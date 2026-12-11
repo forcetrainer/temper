@@ -697,6 +697,41 @@ class DeclaredTestChangesTests(unittest.TestCase):
         self.assertEqual([(f["kind"], f["test"]) for f in flags], [("edited-assertion", "test_m")])
         self.assertEqual(self.scan(test_changes=tc(rewrite=[rel + "::test_m"]))["flags"], [])
 
+    def test_a_loosened_bound_on_a_continuation_line_is_a_loosened_threshold(self):
+        rel = "tests/test_l.py"
+        head = "import unittest\n\n\nclass L(unittest.TestCase):\n    def test_a(self):\n"
+        declared = tc(rewrite=[rel + "::test_a"])
+        self.base_with(rel, head + "        self.assertGreaterEqual(\n            score(),\n            0.9,\n        )\n")
+        self.edit(rel, "0.9,", "0.5,")
+        self.assertEqual([(f["kind"], f["test"]) for f in self.scan(test_changes=declared)["flags"]],
+                         [("loosened-threshold", "test_a")])
+        rel = "tests/test_t.py"
+        declared = tc(rewrite=[rel + "::test_a"])
+        self.base_with(rel, head + "        self.assertLess(elapsed(),\n                        2.0)\n")
+        self.edit(rel, "2.0)", "9.0)")
+        self.assertEqual(kinds(self.scan(test_changes=declared)), ["loosened-threshold"])
+        self.reset()
+        self.edit(rel, "2.0)", "1.0)")
+        self.assertEqual(kinds(self.scan()), ["edited-assertion"])  # tightened: an ordinary rewrite
+        self.assertEqual(self.scan(test_changes=declared)["flags"], [])
+
+    def test_an_arrow_in_a_multi_line_assertion_is_not_a_comparator(self):
+        rel = "web/arrow.test.js"
+        self.base_with(rel, "it('doubles', () => {\n  expect(\n    [1, 2].map((x) => x * 2),\n"
+                            "  ).toEqual([2, 4]);\n});\n")
+        self.edit(rel, "x * 2", "x * 1")
+        self.assertEqual(kinds(self.scan()), ["edited-assertion"])
+        self.assertEqual(self.scan(test_changes=tc(rewrite=[rel + "::doubles"]))["flags"], [])
+
+    def test_a_regex_literal_bracket_does_not_stretch_a_test_over_later_helpers(self):
+        rel = "web/re.test.js"
+        # Without regex-literal lexing, `/\(/` opens a bracket that `/\)/` closes much
+        # later, so the test would swallow helper() and the indentation fallback never runs.
+        self.base_with(rel, "it('t', () => {\n  expect(/\\(/.test(s)).toBe(true);\n});\n\n"
+                            "function helper() {\n  return 1;\n}\n\nconst CLOSE = /\\)/;\n")
+        self.edit(rel, "return 1;", "return 2;")
+        self.assertEqual(kinds(self.scan(test_changes=tc(rewrite=[rel + "::t"]))), ["shared-test-code"])
+
     def test_go_suite_methods_are_named(self):
         rel = "pkg/s_test.go"
         self.base_with(rel, "package x\n\ntype Suite struct{ suite.Suite }\n\n"

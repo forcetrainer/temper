@@ -197,7 +197,7 @@ def _loosened(old, new):
         if re.search(r"(^|_)(min|minimum)(_|$)|Min(imum)?", name, re.I):
             return any(y < x for x, y in zip(a, b))
         return any(y > x for x, y in zip(a, b))
-    if re.search(r">=?|assertGreater|toBeGreaterThan", old):
+    if re.search(r"(?<![=-])>=?|assertGreater|toBeGreaterThan", old):  # not an arrow (=>, ->)
         return any(y < x for x, y in zip(a, b))
     if re.search(r"<=?|assertLess|toBeLessThan|delta|atol|rtol|tolerance|timeout|threshold", old, re.I):
         return any(y > x for x, y in zip(a, b))
@@ -461,19 +461,25 @@ def _brace_end(lines, deltas, i):
 
 def assertion_lines(lines, deltas):
     """1-based numbers of every line inside an assertion's full extent (a multi-line call)."""
-    marked = set()
+    return set(assertion_spans(lines, deltas))
+
+
+def assertion_spans(lines, deltas):
+    """{1-based line: (first, last)} of the assertion each line belongs to; a multi-line
+    call spans every line up to its closing bracket. The earliest assertion wins."""
+    spans = {}
     for i, line in enumerate(lines, 1):
         if not (ASSERT_RE.search(line) or _threshold_assign(line)):
             continue
-        marked.add(i)
-        depth, span = 0, []
+        spans.setdefault(i, (i, i))
+        depth = 0
         for j in range(i, len(lines) + 1):
             depth += deltas[j - 1]
-            span.append(j)
             if depth <= 0:
-                marked.update(span)
+                for k in range(i, j + 1):
+                    spans.setdefault(k, (i, j))
                 break
-    return marked
+    return spans
 
 
 def layout(path, text):
@@ -886,7 +892,7 @@ def _scan_test_file(repo, mb, head, f, declared, add, tally):
 
     data = data_line_numbers(old_text)
     old_lines = old_text.replace("\x00", "").split("\n")
-    in_assert = assertion_lines(old_lines, _line_deltas(old_lines, language(path)))
+    in_assert = assertion_spans(old_lines, _line_deltas(old_lines, language(path)))
     # a test-support or fixture file the scan can't name tests in is all shared test code
     support = not named and not (TEST_FILE_NAME_RE.search(path) or TEST_MARK_RE.search(old_text))
     base_defs = head_defs = None
@@ -901,7 +907,18 @@ def _scan_test_file(repo, mb, head, f, declared, add, tally):
             block = old_lay.test_at(lineno) if named else None
             if is_assert:
                 pair = next((n for n in a_lines if _skeleton(n) == _skeleton(old)), None)
-                if pair and _loosened(old, pair):  # precise, wherever it is
+                loose = bool(pair) and _loosened(old, pair)
+                first, last = in_assert.get(lineno, (lineno, lineno))
+                if not loose and first != last:
+                    # a line of a multi-line assertion (the expected value on a continuation
+                    # line, say): judge the bound against the whole assertion's comparator
+                    pair = pair or next((n for n in added if _skeleton(n) == _skeleton(old)), None)
+                    if pair is not None:
+                        whole = old_lines[first - 1:last]
+                        edited = list(whole)
+                        edited[lineno - first] = pair
+                        loose = _loosened("\n".join(whole), "\n".join(edited))
+                if loose:  # precise, wherever it is
                     add("loosened-threshold", path, "%s -> %s" % (old.strip()[:40], pair.strip()[:40]),
                         test=test_name(block), text=old)
                     continue
