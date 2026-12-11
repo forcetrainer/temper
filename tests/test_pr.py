@@ -299,6 +299,24 @@ class PRBodyTests(unittest.TestCase):
             self.assertNotIn("test_z", att)
             self.assertIn("**Subset added or changed after the plan was first pinned:** task 1", att)
 
+    def test_older_allowed_events_still_render_as_accepted(self):
+        with RunRepo() as r:
+            r.ev({"ev": "tamper", "task": 1, "kind": "allowed", "paths": ["tests/test_one.py"]})
+            r.ev({"ev": "ruling", "task": 1, "ruling": "tamper allow: spec changed the check", "summary": "x"})
+            r.ev({"ev": "tamper", "task": 1, "kind": "clean", "paths": []})
+            att = section(r.body(), 2)
+            self.assertIn("**Test edits accepted (task 1: spec changed the check):** `tests/test_one.py`", att)
+            self.assertNotIn("open", att)
+
+    def test_unreadable_first_pin_is_reported_not_dropped(self):
+        with RunRepo() as r:
+            first = os.path.join(temper_record.run_dir(r.run, r.repo), tr.PLAN_FIRST)
+            os.remove(first)
+            os.mkdir(first)  # a copy that can't be read
+            att = section(r.body(), 2)
+            self.assertIn("could not be listed", att)
+            self.assertIn("amend-plan", att)
+
     def test_non_numeric_issues_name_the_fix(self):
         with RunRepo() as r:
             with self.assertRaises(tp.PRError) as cm:

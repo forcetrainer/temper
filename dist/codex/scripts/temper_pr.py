@@ -312,6 +312,17 @@ def tamper_status(events):
     open_by, order, acked, latest = {}, [], [], {}
     for e in events:
         ev = e.get("ev")
+        if ev == "tamper" and e.get("kind") == "allowed":  # an older record's --allow: accepted by a ruling
+            key = e.get("task", "final")
+            acked.append((key, {"allowed": True, "kind": "allowed", "paths": list(e.get("paths", []))}, ""))
+            continue
+        if ev == "ruling" and str(e.get("ruling", "")).startswith("tamper allow"):
+            key = e.get("task", "final")
+            for i in range(len(acked) - 1, -1, -1):
+                if acked[i][0] == key and acked[i][1].get("allowed"):
+                    acked[i] = (key, acked[i][1], e["ruling"][len("tamper allow"):].lstrip(": ").strip())
+                    break
+            continue
         if ev == "tamper":
             key = e.get("task", "final")
             if all(isinstance(e.get(c), int) and not isinstance(e.get(c), bool)
@@ -359,6 +370,10 @@ def _tamper_summary(counts):
 
 def _tamper_item(key, f, ack):
     where = "task %s" % key if key != "final" else "final review"
+    if f.get("allowed"):
+        return ("**Test edits accepted (%s: %s):** %s"
+                % (where, clean(ack or "no reason recorded"),
+                   ", ".join(_code(p) for p in f.get("paths", [])) or "no paths"))
     state = "open" if ack is None else "accepted: %s" % clean(ack or "no reason recorded")
     if f.get("legacy"):
         paths = ", ".join(_code(p) for p in f.get("paths", [])) or "no paths"
@@ -371,8 +386,11 @@ def _added_after_first_pin(run):
     run_id = os.path.basename(run["dir"])
     try:
         added = temper_run.declared_since_first_pin(run["root"], run_id)
-    except (temper_run.RunError, OSError):
-        return []
+    except (temper_run.RunError, OSError) as exc:
+        return ["**Alert:** the Test changes and Subset lines added since the plan was first pinned could not "
+                "be listed (%s). Fix the pinned plan copies under `.temper/runs/%s/` (restore plan-first.md "
+                "and the current pin, or re-run `temper_run.py amend-plan`), then render the PR body again."
+                % (clean(exc), run_id)]
     items = []
     for entry in added["tests"]:
         m = re.match(r"^(task \d+) (delete|rewrite): (.*)$", entry)
@@ -437,7 +455,8 @@ def _attention(run, inp, resolved_later=None, security=()):
         items.append(_tamper_item(key, f, ack))
     for precise in (False, True):  # then accepted ones: undeclared, then precise-check
         for key, f, ack in tam["acked"]:
-            if (f.get("kind") not in DECLARED_CHECK_KINDS and not f.get("legacy")) == precise:
+            if (f.get("kind") not in DECLARED_CHECK_KINDS and not f.get("legacy")
+                    and not f.get("allowed")) == precise:
                 items.append(_tamper_item(key, f, ack))
     items.extend(_added_after_first_pin(run))
     for t in _list(inp, "tamper"):
