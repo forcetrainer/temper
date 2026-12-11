@@ -26,6 +26,7 @@
 
 1. One task: build, then an independent reviewer ([review](review.md) RV2). Docs, copy and config changes skip the reviewer, unless they touch a sensitive path or a dependency manifest ([docs-model](docs-model.md) DM8).
    - Acceptance: the touched tests plus the full suite (no plan, so no written acceptance commands).
+   - No Test changes are declared: gear 1 changes no specified behaviour, so every test it deletes or rewrites is a tamper flag ([build](build.md) BU1.7, [review](review.md) RV8). Clearing one takes escalating to gear 2, where Test changes are declared, or a `tamper-ack` shown in the PR.
    - Then the final-review checks that apply: security pass when triggered, dependency audit, tamper scan, full suite ([review](review.md) RV7 items 2, 4, 5, 6).
    - Preflight runs when the user says go.
 2. No spec change. If the work turns out to change specified behaviour, it escalates to gear 2.
@@ -37,7 +38,7 @@
 2. **Code with no owning spec:** temper first writes an **as built** section for only the touched area, from code and tests, marked descriptive ([docs-model](docs-model.md) DM2.5). The user approves the amendment, not the as-built text.
 3. The amendment gets a spec review ([review](review.md) RV5). No gap-finder.
 4. **Gate:** the user approves the amendment (FL6).
-5. One task; its brief is generated from the amendment. No plan file. Same task loop and final review as gear 3.
+5. One task; its brief is generated from the amendment. No committed plan file: a one-task plan, kept in the run record, carries its Acceptance and its Test changes ([build](build.md) BU1.7). Same task loop and final review as gear 3.
 
 ## FL4. Gear 3 design
 
@@ -108,12 +109,12 @@ No spec, no gates, no reviewer. A branch named `spike/<run id>`, marked not for 
 
 The orchestrator pushes and opens the PR; it never merges (X3). The "explain in plain terms?" offer applies here too (FL6.2). Body, in order:
 1. **What changed, and how to try it,** in plain terms.
-2. **Needs your attention:** blockers; alerts; security fixes outside the plan; approval-class and sensitive-path flags; the unverified checklist. When empty, it says "Nothing needs your attention."
+2. **Needs your attention:** blockers; alerts; tamper flags left open, undeclared or on a precise check, and Test changes and **Subset:** lines added mid-run ([review](review.md) RV8.4); security fixes outside the plan; approval-class and sensitive-path flags; the unverified checklist. When empty, it says "Nothing needs your attention."
 3. **Decisions** (rulings).
 4. **Spec changes** since approval.
 5. **Advisory findings** (collapsed).
 6. **Deferred work:** issues filed or staged.
-7. **Run summary:** gear, tiers and resolved models, wall and machine time, tokens, stops, and the local run-record path.
+7. **Run summary:** gear, tiers and resolved models, wall and machine time, tokens, stops, the tamper summary line (RV8.4), and the local run-record path.
 
 If the push or PR creation can't be done, the run ends with the branch committed locally and the exact commands to push and open the PR, with the body saved to a file.
 

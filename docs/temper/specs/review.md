@@ -10,7 +10,7 @@ No agent reviews work it wrote. Every reviewer is a fresh agent at the reviewed 
 ## RV2. Task reviewer
 
 1. Input: the task diff against its start commit, including new and untracked files; the task's spec sections; the acceptance results.
-2. Checks: the change does what the task's spec sections promise; real bugs; each new test fails without the change (by reverting or mutating the change in a scratch copy, never in the run checkout).
+2. Checks: the change does what the task's spec sections promise; real bugs; each new test fails without the change (by reverting or mutating the change in a scratch copy, never in the run checkout); and each test the task deleted or rewrote under its Test changes ([build](build.md) BU1.7) checked behaviour the task's spec sections change; and, when the task has a **Subset:** acceptance, that it includes the test files exercising what the task changes ([build](build.md) BU1.2). Each one that fails is a finding with effect `behaviour`.
 3. Output: a verdict in the schema `schemas/verdict.json`. Every finding is reported, none filtered. Each finding has: location, evidence (glossary), effect (`behaviour`, `test-quality`, `style`, `rule`), severity (high, medium, low), a summary of at most 100 characters, and three flags: `security` (a security problem), `human_action` (needs an action only a human can take), `breaks_relied_behaviour` (the fix would change behaviour users rely on). The schema `schemas/verdict.json` is owned here.
 4. The reviewer writes nothing to the repo.
 5. An invalid verdict gets one retry, by resuming the reviewer with the validation error.
@@ -45,12 +45,12 @@ Deferrals per run are recorded. A deferral of a finding located on the branch is
 
 ## RV6. Plan review
 
-One contradiction-only pass by a cold reviewer: does the plan contradict the spec, or itself? A contradiction fixes the plan. If the spec is wrong, it is amended, shown in Spec changes, and the fix is verified by resuming the reviewer. No stop unless the fix is a real fork.
+One contradiction-only pass by a cold reviewer: does the plan contradict the spec, or itself? Among the contradictions: a Test changes entry for a test whose behaviour the spec keeps, and a **Subset:** acceptance that leaves out test files exercising what the task changes ([build](build.md) BU1.2). A contradiction fixes the plan. If the spec is wrong, it is amended, shown in Spec changes, and the fix is verified by resuming the reviewer. No stop unless the fix is a real fork.
 
 ## RV7. Final review
 
 Runs after the last task finishes. In parallel, all read-only:
-1. **Main reviewer** at the plan's highest tier: the whole change against its specs, focused on the seams between tasks, seeded with every finding from the task reviews. Its prompt includes the security line (RV9.1).
+1. **Main reviewer** at the plan's highest tier: the whole change against its specs, focused on the seams between tasks, seeded with every finding from the task reviews. It also checks each test that final-review fix commits deleted or rewrote under the combined Test changes, as RV2.2 does for a task. Its prompt includes the security line (RV9.1).
 2. **Security pass** (RV9.2), when triggered.
 3. **Second-family reviewer** (RV10), when configured and responding.
 4. **Dependency audit** (the ecosystem's own tool) when package files changed.
@@ -61,7 +61,20 @@ Findings go through RV3–RV4 and the same fix loop, at most 2 rounds: fixes go 
 
 ## RV8. Tamper scan
 
-`temper_tamper.py` flags, in a diff: deleted, skipped or disabled tests; edits to existing tests outside the task's spec sections; loosened assertions or thresholds; edits to acceptance commands; special-casing of test inputs in implementation code (best effort). Edits that match a recorded `plan.amend` or `spec.change` event are not flags; they are listed in Spec changes. Other flags in the task loop are not disposition findings: they block finishing the task until a re-scan of the task is clean or a `tamper-ack` ruling accepts them ([build](build.md) BU6.2). Flags at final review lead the PR.
+`temper_tamper.py` reads a diff and the plan's Test changes ([build](build.md) BU1.7), from the plan pinned in the run record: the task's for a task scan, every task's combined for the final scan. Run on its own, `temper_tamper.py scan` uses the same with `--run` and `--task`, the combined set with `--run` alone, and none (every deletion and rewrite flags) without `--run`. It has two kinds of check.
+
+1. **Precise checks,** never covered by Test changes (except shared test code deleted along with a whole class or file declared under `delete:`, [build](build.md) BU1.7):
+   - spec text edited since the approval commit;
+   - edited acceptance commands in a plan;
+   - a new skip, disable or focus marker, and test-runner config that deselects tests or lowers a coverage threshold;
+   - a loosened numeric threshold in a test;
+   - a change that hides a diff (`.gitattributes`, a test or config file changed with no readable diff);
+   - a changed or removed line of shared test code, which belongs to no single test (helpers, set-up, expected-data tables; [build](build.md) BU1.7). Added lines, such as a new import, helper or test file, are not flagged.
+2. **Declared-change checks:** a deleted test file, a test that is no longer defined, and an edited or removed assertion in an existing test are flagged only when the test isn't in the Test changes that apply: the task's for a task scan; every task's, combined, for the final scan. A test deleted is one flag; the assertions inside it are not flagged again.
+3. **Acknowledgements carry forward by flag.** A flag is identified by its kind, file, test name (or none, for a file-level flag) and a hash of the changed line's text, with whitespace normalised, so a line moving within its file keeps its identity. The record holds the hash, never the text. A `tamper-ack` accepts the flags open at that moment; a later scan of the same task, and the final scan, don't raise an accepted flag again, so a fix commit that touches the same file raises only its own new flags. A scan whose flags are unchanged since the last recorded one records nothing new; a clean scan of a task is always recorded. Acknowledgements recorded before flags had identities (runs started by an older temper) don't carry forward: the next scan raises those flags again, as before.
+4. **In the PR** ([flow](flow.md) FL13): one summary line (tests deleted and rewritten, how many were declared, how many weren't); and, under Needs your attention, every undeclared flag, every acknowledged precise-check flag, and every Test changes entry and **Subset:** line not in the first pinned plan ([build](build.md) BU1.6), each by name. Among those tamper items, flags still open at final review come first. For an older run whose record has no counts, the summary line is left out.
+
+Edits that match a recorded `plan.amend` or `spec.change` event are not flags; they are listed in Spec changes. There is no other exemption: no per-file allow list. Flags in the task loop are not disposition findings: they block finishing the task until a re-scan of the task is clean or a `tamper-ack` ruling accepts them ([build](build.md) BU6.2). The scan doesn't detect special-casing of test inputs in implementation code; the task reviewer does (RV2).
 
 ## RV9. Security
 
