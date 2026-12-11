@@ -718,6 +718,31 @@ class DeclaredTamperTests(unittest.TestCase):
             self.assertEqual([x["test"] for x in final["flags"]], ["test_old"])
             self.assertFalse(acked & {x["id"] for x in final["flags"]})
 
+    def test_editing_an_acknowledged_line_again_raises_a_new_flag(self):
+        with Fixture(plan=plan_with(), extra={"tests/test_two.py": TWO_TESTS}) as f:
+            run, lane, edited, first = self.three_edits(f)
+            acked = {x["id"] for x in first["flags"]}
+            tr.tamper_ack(f.repo, run, 1, "the spec changed these values")
+            self.commit(f, run, lane, edited.replace("(2, 20)", "(2, 99999)"), kind="fix", round_=1)
+            res = tr.tamper_check(f.repo, run, 1)
+            self.assertTrue(res["open"])
+            self.assertEqual([(x["kind"], x["test"]) for x in res["flags"]], [("edited-assertion", "test_a")])
+            self.assertNotIn(res["flags"][0]["id"], acked)
+            final = tr.tamper_check(f.repo, run, "final")
+            self.assertEqual([x["test"] for x in final["flags"]], ["test_a"])
+
+    def test_the_recorded_flag_clips_a_long_test_name_to_100_characters(self):
+        name = "test_" + "x" * 120
+        text = TWO_TESTS.replace("test_old", name)
+        with Fixture(plan=plan_with(), extra={"tests/test_two.py": text}) as f:
+            run, lane = self.start(f)
+            self.commit(f, run, lane, text.replace("    def %s(self):\n        self.assertEqual(1, 1)\n\n" % name, ""))
+            res = tr.tamper_check(f.repo, run, 1)
+            self.assertEqual([x["test"] for x in res["flags"]], [name])
+            recorded = events(f.repo, run, "tamper")[-1]["flags"][0]["test"]
+            self.assertEqual(len(recorded), 100)
+            self.assertTrue(name.startswith(recorded[:99]))
+
     def test_an_unchanged_flag_set_records_no_second_event(self):
         with Fixture(plan=plan_with(), extra={"tests/test_two.py": TWO_TESTS}) as f:
             run, lane, edited, first = self.three_edits(f)

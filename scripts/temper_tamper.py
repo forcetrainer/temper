@@ -1048,6 +1048,17 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), docs_root=None, 
     return result
 
 
+def _counterpart(old, idx, added):
+    """The added line a changed line became, for its flag identity (RV8.3): the added
+    line of the same shape nearest its place in the hunk, else the one at its place,
+    else "" (a removal). An unchanged line that moves is never a flag; any further
+    edit to the new version gives the flag a new identity."""
+    same = [i for i, line in enumerate(added) if _skeleton(line) == _skeleton(old)]
+    if same:
+        return added[min(same, key=lambda i: abs(i - idx))]
+    return added[idx] if idx < len(added) else ""
+
+
 def _scan_test_file(repo, mb, head, f, declared, add, tally):
     """Flags for one added or modified test file (RV8)."""
     path, status = f["path"], f["status"]
@@ -1116,13 +1127,14 @@ def _scan_test_file(repo, mb, head, f, declared, add, tally):
             if old in added or not old.strip():
                 continue
             lineno = old_start + idx
+            changed = old + "\n" + _counterpart(old, idx, added)  # its identity text (RV8.3)
             is_assert = bool(ASSERT_RE.search(old) or _threshold_assign(old)) or lineno in in_assert
             block = old_lay.test_at(lineno) if named else None
             if is_assert:
                 pair = next((n for n in a_lines if _skeleton(n) == _skeleton(old)), None)
                 if pair and _loosened(old, pair):  # precise, wherever it is
                     add("loosened-threshold", path, "%s -> %s" % (old.strip()[:40], pair.strip()[:40]),
-                        test=test_name(block), text=old)
+                        test=test_name(block), text=old + "\n" + pair)
                     continue
                 span = in_assert.get(lineno)
                 if span is not None and span not in judged:
@@ -1141,19 +1153,20 @@ def _scan_test_file(repo, mb, head, f, declared, add, tally):
                         whole, "\n".join(new_lines[news[0] - 1:news[1]]), lang)
                     if judged[span]:
                         add("loosened-threshold", path, "%s: %s" % (judged[span], whole.strip()[:60]),
-                            test=test_name(block), text=old)
+                            test=test_name(block),
+                            text=old + "\n" + "\n".join(new_lines[news[0] - 1:news[1]]))
                         continue
                 if span is not None and judged.get(span):
                     continue  # the loosened assertion is one flag
             if support:
-                add("shared-test-code", path, "shared test code changed or removed: " + old.strip()[:60], text=old)
+                add("shared-test-code", path, "shared test code changed or removed: " + old.strip()[:60], text=changed)
                 continue
             if not named:  # a language the scan can't name tests in: any entry for the file covers it
                 if is_assert or lineno in data:
                     tally["rewritten"][(path, None)] = declared.any_for(path)
                 if (is_assert or lineno in data) and not declared.any_for(path):
                     what = "changed or removed: " if is_assert else "expected data changed: "
-                    add("edited-assertion", path, what + old.strip()[:60], text=old)
+                    add("edited-assertion", path, what + old.strip()[:60], text=changed)
                 if TESTDEF_RE.search(old):
                     if base_defs is None:
                         base_defs, head_defs = def_counts(old_text), def_counts(new_text)
@@ -1173,9 +1186,9 @@ def _scan_test_file(repo, mb, head, f, declared, add, tally):
                     tally["rewritten"][(path, id(block))] = covered("rewrite", block)
                 if (is_assert or lineno in data) and not covered("rewrite", block):
                     what = "changed or removed: " if is_assert else "expected data changed: "
-                    add("edited-assertion", path, what + old.strip()[:60], test=block["name"], text=old)
+                    add("edited-assertion", path, what + old.strip()[:60], test=block["name"], text=changed)
             elif not shared_covered(lineno):
-                add("shared-test-code", path, "shared test code changed or removed: " + old.strip()[:60], text=old)
+                add("shared-test-code", path, "shared test code changed or removed: " + old.strip()[:60], text=changed)
 
 
 def main(argv=None):
