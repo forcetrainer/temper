@@ -95,7 +95,7 @@ This run is driven by the installed temper 0.2.0, which doesn't read Test change
   python3 -m unittest discover -s tests
   ```
 - **Tier:** complex. It changes state, records and the finish gate together, and must stay compatible with runs already in flight.
-- **Depends:** 1, 6
+- **Depends:** 1, 7
 
 ## Task 4: PR body: tamper summary line and by-name attention items
 
@@ -176,6 +176,25 @@ This run is driven by the installed temper 0.2.0, which doesn't read Test change
 - **Tier:** complex. It pairs old and new lines inside a multi-line assertion in the scan's trickiest code.
 - **Depends:** 1 (it builds on task 2's commits, already on the run branch; task 2 itself is blocked)
 
+## Task 7: Flag a changed bound when the governing comparator is unclear
+
+- **Goal:** Close task 6's open review blocker, erring toward a flag. In a multi-line assertion, when the scan finds the comparator that governs a changed number clearly (the assertion's own kind, a tolerance keyword, or a top-level comparator of a bare `assert`), it judges loosening by that comparator, as task 6 does. When it can't (the comparator sits inside brackets, as in `assert (\n score()\n >= 0.9\n)`, `self.assertTrue(\n score() >=\n 0.9)` or `expect(score() >=\n 0.9).toBe(true)`), it falls back to judging the whole assertion, as `f619dc2` did, so a loosened bound is flagged `loosened-threshold` and a `rewrite:` entry doesn't cover it.
+- **Spec:** [review#RV8]
+- **Files:** `scripts/temper_tamper.py`, `tests/test_tamper.py`, `dist/**`
+- **Tests:**
+  - With `rewrite: `tests/test_x.py::test_a`` declared, 0.9 to 0.1 gives `loosened-threshold` in each of: `assert (\n        score()\n        >= 0.9\n    )`; `self.assertTrue(\n    score() >=\n    0.9)`; JS `expect(score() >=\n    0.9).toBe(true)`.
+  - With the same rewrite, 0.9 to 0.95 in each gives no flag.
+  - Task 6's tests still pass. A comparator nested in an arrow function or comprehension, where a governing comparator is found, still doesn't decide an unrelated number. Where none is found, an unrelated number change in an assertion that holds a nested `>` may be flagged, which is the accepted cost.
+- **Test changes:** none expected.
+- **Acceptance:**
+  ```
+  python3 build/generate.py
+  python3 build/generate.py --check
+  python3 -m unittest discover -s tests
+  ```
+- **Tier:** complex. It is the same delicate pairing code, now with a fallback rule.
+- **Depends:** 1 (it builds on task 6's commits, already on the run branch; task 6 itself is blocked)
+
 ## Decisions made while planning
 
 - **Five tasks, run serially.** Tasks 2–4 build on each other's record fields. Task 5 needs only task 1's parser, but it shares `tests/test_brief.py` and `dist/` with tasks 2–4, so it depends on task 4 and runs last.
@@ -183,3 +202,4 @@ This run is driven by the installed temper 0.2.0, which doesn't read Test change
 - **Declarations are kept short.** Entries name the tests known now to change. A worker that finds another reports it, and the plan is amended (BU3.7). This run's temper doesn't enforce the lists, so the run's own tamper flags are acknowledged against them.
 - **Escalation for gear 1 `amend-plan`** is read from a recorded `escalate` event (from 1 to 2 or 3) in the live log. No new state field is added.
 - **Task 6 was added mid-run** (user's choice at a stop): task 2 hit the review cap with one open defect, a loosened threshold on an assertion's continuation line. Task 6 fixes it with its own review; tasks 3–5 build on it.
+- **Task 7 was added mid-run** (user's choice at a second stop): task 6 hit the review cap when its narrower comparator rule missed bounds inside brackets. Task 7 flags whenever the governing comparator is unclear, accepting a rare extra flag over a missed weakening.
