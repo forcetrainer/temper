@@ -55,7 +55,7 @@ CLI (run from inside the run checkout; every command prints JSON):
   temper_run.py second-family <run> [--spec P ...] [--base SHA] [--timeout SECS]
                                               the second-family reviewer (RV10); "not run" is never a pass
 
-The plan is pinned: init copies it into the run record (plan.md, with its
+The plan is pinned: init copies it into the run record (plan.md, plus plan-first.md, the first pin, which never changes; with its
 sha256 in state.json), and acceptance and scheduling read only that copy.
 
 Config: temper.toml at the checkout root (docs_root, test_command, ci, explain,
@@ -329,6 +329,7 @@ def _clip(text, n=100):
 
 
 PLAN_PIN = "plan.md"  # the run's pinned copy of its plan, in the run record
+PLAN_FIRST = "plan-first.md"  # the plan as first pinned at init; amend-plan and resume never change it
 
 
 def _sha256(data):
@@ -337,6 +338,10 @@ def _sha256(data):
 
 def _pin_path(st):
     return os.path.join(_run_dir(st["root"], st["run"]), PLAN_PIN)
+
+
+def _first_pin_path(st):
+    return os.path.join(_run_dir(st["root"], st["run"]), PLAN_FIRST)
 
 
 def _plan(st):
@@ -359,6 +364,31 @@ def _plan(st):
         return temper_plan.parse(path)
     except temper_plan.PlanError as exc:
         raise RunError(str(exc))
+
+
+def _refuse_gear1_test_changes(tasks, rel, how):
+    """FL2, BU1.7: a gear 1 run declares no Test changes."""
+    named = [t["id"] for t in tasks if temper_plan.has_test_changes(t)]
+    if named:
+        raise RunError("plan %s declares Test changes in task(s) %s, but a gear 1 run declares none (FL2); remove the "
+                       "Test changes lines, or %s"
+                       % (rel, ", ".join(map(str, named)), how))
+
+
+def _escalated(st):
+    """True when the run's log records an `escalate` to gear 2 or 3."""
+    try:
+        with open(temper_record.live_path(st["run"], st["root"]), encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(ev, dict) and ev.get("ev") == "escalate" and str(ev.get("to", "")).strip() in ("2", "3"):
+                    return True
+    except (OSError, temper_record.RecordError):
+        pass
+    return False
 
 
 def _read_plan(path, gear, rel):
@@ -467,6 +497,8 @@ def init_run(cwd, run_id, plan, gear=3, timeout=DEFAULT_TIMEOUT, now=None, tampe
     if rel.startswith(".."):
         raise RunError("plan %s is outside the run checkout %s; pass a plan under docs/temper/plans/" % (plan, checkout))
     tasks, plan_data = _read_plan(plan_abs, gear, rel)
+    if gear == 1:
+        _refuse_gear1_test_changes(tasks, rel, "start the run at gear 2 or 3")
     if _git(root, "check-ignore", "-q", ".temper/", check=False,
             env={"GIT_LITERAL_PATHSPECS": "0"}).returncode != 0:
         raise RunError("`.temper/` is not ignored by git; add the line `.temper/` to .gitignore (setup does this). The run checkout "
@@ -491,6 +523,10 @@ def init_run(cwd, run_id, plan, gear=3, timeout=DEFAULT_TIMEOUT, now=None, tampe
         "klass": _run_class(root, run_id),
     }
     _pin_plan(st, plan_data)
+    first = _first_pin_path(st)
+    with open(first + ".tmp", "wb") as fh:
+        fh.write(plan_data)
+    os.replace(first + ".tmp", first)
     for t in tasks:
         st["tasks"][str(t["id"])] = _new_lane()
     _save(st)
@@ -528,6 +564,10 @@ def amend_plan(cwd, run_id, plan, ruling, summary=None, now=None):
         if rel.startswith(".."):
             raise RunError("plan %s is outside the run checkout %s; pass the plan in the run checkout" % (plan, checkout))
         tasks, data = _read_plan(plan_abs, st.get("gear"), rel)
+        if st.get("gear") == 1 and not _escalated(st):
+            _refuse_gear1_test_changes(tasks, rel, "record the escalation to gear 2 first (`temper_record.py append "
+                                       "%s '{\"ev\":\"escalate\",\"from\":\"1\",\"to\":\"2\"}'`), then amend again"
+                                       % st["run"])
         if _git(checkout, "ls-files", "--error-unmatch", "--", rel, check=False).returncode == 0:
             committed = _git(checkout, "show", "HEAD:%s" % rel, check=False)
             if committed.returncode != 0 or committed.stdout != data:
@@ -539,14 +579,39 @@ def amend_plan(cwd, run_id, plan, ruling, summary=None, now=None):
             raise RunError("the amended plan drops task(s) %s, which already started or finished; keep them in the "
                            "plan and add new tasks for the change (FL9.2)" % ", ".join(map(str, gone)))
         old = st.get("plan_sha256")
+        try:
+            previous = temper_plan.parse(_pin_path(st)) if old else []
+        except temper_plan.PlanError:
+            previous = []
+        added = temper_plan.diff_declared(previous, tasks)
         sha = _pin_plan(st, data)
         st["plan"] = rel
         for t in tasks:
             st["tasks"].setdefault(str(t["id"]), _new_lane())
-        _ev(st, {"ev": "plan.amend", "path": rel, "summary": _clip(summary or ruling)}, now)
+        event = {"ev": "plan.amend", "path": rel, "summary": _clip(summary or ruling)}
+        if added["tests"]:
+            event["tests"] = [_clip(e, 300) for e in added["tests"]]
+        if added["subset"]:
+            event["subset"] = added["subset"]
+        _ev(st, event, now)
         _ev(st, {"ev": "ruling", "ruling": _clip("plan amended: %s" % ruling),
                  "summary": _clip("plan re-pinned (sha256 %s, was %s)" % (sha[:12], (old or "none")[:12]))}, now)
         return {"run": run_id, "plan": rel, "plan_sha256": sha, "previous": old, "tasks": len(tasks)}
+
+
+def declared_since_first_pin(cwd, run_id):
+    """Test changes entries and **Subset:** tasks in the run's current plan pin that the
+    plan as first pinned at init did not have (BU1.6): {"tests": [...], "subset": [...]}.
+    Empty for a run with no first-pin copy."""
+    st = _load(_root(cwd), run_id)
+    empty = {"tests": [], "subset": []}
+    first = _first_pin_path(st)
+    if not os.path.exists(first):
+        return empty
+    try:
+        return temper_plan.diff_declared(temper_plan.parse(first), temper_plan.parse(_pin_path(st)))
+    except temper_plan.PlanError as exc:
+        raise RunError(str(exc))
 
 
 def _adopt_committed_plan(st, now=None):

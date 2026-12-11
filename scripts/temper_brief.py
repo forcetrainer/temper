@@ -3,7 +3,7 @@
 
 A brief holds: the task's goal; the spec sections it delivers; one hop of the
 cross-cutting specs those specs link to; the project's constraints; the task's
-Tests and Acceptance; the three standing rules (verbatim from build BU3.1) and
+Tests and Acceptance; the four standing rules (verbatim from build BU3.1) and
 the working rules (run touched tests each cycle, lowest-level coverage, the
 project's anti-patterns file if present, a word budget).
 
@@ -54,10 +54,13 @@ import temper_run  # noqa: E402
 DEFAULT_WORD_BUDGET = 4000
 REPORT_WORDS = 300
 
-# The three standing rules, verbatim from build BU3.1 (a test keeps them in step with the spec).
+# The four standing rules, verbatim from build BU3.1 (a test keeps them in step with the spec).
 STANDING_RULES = (
     "don't hard-code to make tests pass; implement the general behaviour",
-    "don't edit or delete existing tests, unless the task's spec sections change the behaviour they check",
+    "don't edit or delete existing tests other than those in the task's Test changes, and never add a skip or "
+    "loosen a threshold in one; if another existing test, or shared test code, needs to change, stop and report it",
+    "a final-review fix worker's Test changes are every task's, combined; a gear 1 worker, including a gear 1 PR "
+    "follow-up, has none; a gear 2 PR follow-up has its one-task plan's",
     "if the plan or spec looks wrong, stop and report it; don't invent a workaround",
 )
 
@@ -372,6 +375,7 @@ def assemble(repo, goal, spec_refs, files=(), tests="", acceptance=(), title=Non
         out.append("- %s. %s" % (STANDING_RULES[0], ANTI_HARD_CODING))
         out.append("- %s." % STANDING_RULES[1])
         out.append("- %s." % STANDING_RULES[2])
+        out.append("- %s." % STANDING_RULES[3])
         out.append("")
         out.append("## Working rules")
         out.append("")

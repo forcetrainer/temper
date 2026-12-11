@@ -635,6 +635,18 @@
         },
         "summary": {
           "$ref": "#/$defs/summary"
+        },
+        "tests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/path"
+          }
+        },
+        "subset": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/task"
+          }
         }
       },
       "required": [

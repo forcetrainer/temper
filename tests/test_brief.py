@@ -213,7 +213,7 @@ class BriefContentTests(unittest.TestCase):
         with open(os.path.join(REPO, "docs/temper/specs/build.md"), encoding="utf-8") as fh:
             bu3 = tb.extract_section(fh.read(), "BU3")
         bullets = [ln.strip()[2:].rstrip(";.") for ln in bu3.splitlines() if ln.strip().startswith("- ")]
-        self.assertEqual(len(bullets), 3)
+        self.assertEqual(len(bullets), 4)
         for rule, spec_line in zip(tb.STANDING_RULES, bullets):
             self.assertTrue(spec_line.startswith(rule), (rule, spec_line))
 

@@ -1869,5 +1869,112 @@ class CleanupTests(unittest.TestCase):
             self.assertIn("not logged in", out["message"])
 
 
+
+TC_LINES = "- **Tests:** it works\n- **Test changes:**\n  - delete: `tests/a.py::test_x`\n  - rewrite: `tests/a.py::TestK`"
+
+
+def with_extra(tasks, extra, task_id=1):
+    """plan_text (or a plan text) with extra field lines (Test changes, Subset) in one task."""
+    text = tasks if isinstance(tasks, str) else plan_text(tasks)
+    head, tail = text.split("## Task %d:" % task_id, 1)
+    return head + "## Task %d:" % task_id + tail.replace("- **Tests:** it works", extra, 1)
+
+
+class DeclaredTestsTests(unittest.TestCase):
+    def _gear1_repo(self, repo):
+        write(os.path.join(repo, ".gitignore"), ".temper/\n")
+        g(repo, "add", ".gitignore")
+        g(repo, "commit", "-q", "-m", "ignore")
+        g(repo, "switch", "-q", "-c", "run-branch")
+
+    def test_init_refuses_test_changes_at_gear_1_and_accepts_them_at_gear_2(self):
+        with temp_git_repo() as repo:
+            repo = os.path.realpath(repo)
+            self._gear1_repo(repo)
+            plan = with_extra([simple(1)], TC_LINES)
+            run = temper_record.new_run("typo", cwd=repo)
+            path = ".temper/plan-%s.md" % run
+            write(os.path.join(repo, path), plan)
+            with self.assertRaises(tr.RunError) as cm:
+                tr.init_run(repo, run, path, gear=1)
+            self.assertIn("gear 1 run declares none", str(cm.exception))
+            self.assertIn("gear 2 or 3", str(cm.exception))
+            self.assertFalse(os.path.exists(os.path.join(temper_record.run_dir(run, repo), "state.json")))
+            tr.init_run(repo, run, path, gear=2)
+
+    def test_amend_plan_adding_test_changes_needs_an_escalate_at_gear_1(self):
+        with temp_git_repo() as repo:
+            repo = os.path.realpath(repo)
+            self._gear1_repo(repo)
+            run = temper_record.new_run("typo", cwd=repo)
+            path = "docs/plan.md"
+            gear1 = lambda t: t.replace("- **Spec:** [build#BU5]", "- **Spec:** none (gear 1)")
+            write(os.path.join(repo, path), gear1(plan_text([simple(1)])))
+            g(repo, "add", path)
+            g(repo, "commit", "-q", "-m", "plan")
+            tr.init_run(repo, run, path, gear=1)
+            write(os.path.join(repo, path), gear1(with_extra([simple(1)], TC_LINES)))
+            g(repo, "commit", "-q", "-am", "plan: test changes")
+            with self.assertRaises(tr.RunError) as cm:
+                tr.amend_plan(repo, run, path, "need a test change")
+            self.assertIn("record the escalation to gear 2", str(cm.exception))
+            temper_record.append_event(run, {"ev": "escalate", "from": "1", "to": "2", "reason": "spec"}, cwd=repo)
+            tr.amend_plan(repo, run, path, "need a test change")
+            ev = events(repo, run, "plan.amend")[-1]
+            self.assertEqual(ev["tests"], ["task 1 delete: tests/a.py::test_x", "task 1 rewrite: tests/a.py::TestK"])
+
+    def test_first_pin_is_kept_and_plan_amend_lists_what_the_new_pin_adds(self):
+        t1, t2 = simple(1), simple(2)
+        first = with_extra([t1, t2], TC_LINES)
+        with Run([t1, t2]) as r:
+            self.assertTrue(os.path.exists(os.path.join(temper_record.run_dir(r.run, r.repo), "plan-first.md")))
+        with temp_git_repo() as repo:
+            repo = os.path.realpath(repo)
+            self._gear1_repo(repo)
+            run = temper_record.new_run("feat", cwd=repo)
+            write(os.path.join(repo, "docs/plan.md"), first)
+            g(repo, "add", "docs/plan.md")
+            g(repo, "commit", "-q", "-m", "plan")
+            tr.init_run(repo, run, "docs/plan.md", gear=3)
+            rd = temper_record.run_dir(run, repo)
+
+            def read(name):
+                with open(os.path.join(rd, name), encoding="utf-8") as fh:
+                    return fh.read()
+            self.assertEqual(read("plan-first.md"), first)
+            self.assertEqual(tr.declared_since_first_pin(repo, run), {"tests": [], "subset": []})
+            # amendment 1: one more entry in task 1, a Subset on task 2
+            second = with_extra([t1, t2], TC_LINES + "\n  - delete: `tests/c.py`")
+            second = with_extra(second, "- **Tests:** it works\n- **Subset:** too slow", 2)
+            write(os.path.join(repo, "docs/plan.md"), second)
+            g(repo, "commit", "-q", "-am", "amend 1")
+            tr.amend_plan(repo, run, "docs/plan.md", "one")
+            ev = events(repo, run, "plan.amend")[-1]
+            self.assertEqual(ev["tests"], ["task 1 delete: tests/c.py"])
+            self.assertEqual(ev["subset"], [2])
+            self.assertEqual(read("plan-first.md"), first)
+            # amendment 2 changes nothing declared: the event lists nothing, the first-pin comparison still does
+            write(os.path.join(repo, "docs/plan.md"), second.replace("fixture", "fixture two"))
+            g(repo, "commit", "-q", "-am", "amend 2")
+            tr.amend_plan(repo, run, "docs/plan.md", "two")
+            ev = events(repo, run, "plan.amend")[-1]
+            self.assertNotIn("tests", ev)
+            self.assertNotIn("subset", ev)
+            self.assertEqual(read("plan-first.md"), first)
+            self.assertEqual(tr.declared_since_first_pin(repo, run),
+                             {"tests": ["task 1 delete: tests/c.py"], "subset": [2]})
+            # resume's re-pin of a committed plan edit keeps the first pin
+            write(os.path.join(repo, "docs/plan.md"), second.replace("fixture", "fixture three"))
+            g(repo, "commit", "-q", "-am", "edit 3")
+            tr.resume(repo, run)
+            self.assertEqual(read("plan-first.md"), first)
+            self.assertEqual(tr.declared_since_first_pin(repo, run)["subset"], [2])
+
+    def test_declared_since_first_pin_is_empty_without_a_first_pin_copy(self):
+        with Run([simple(1)]) as r:
+            os.remove(os.path.join(temper_record.run_dir(r.run, r.repo), "plan-first.md"))
+            self.assertEqual(tr.declared_since_first_pin(r.repo, r.run), {"tests": [], "subset": []})
+
+
 if __name__ == "__main__":
     unittest.main()

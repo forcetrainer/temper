@@ -163,6 +163,13 @@ class AppendTest(unittest.TestCase):
         self.assertEqual(schema_evs, {e["ev"] for e in examples} | {"verdict", "dispatch"})
 
 
+    def test_plan_amend_takes_tests_and_subset_lists(self):
+        ev = {"ev": "plan.amend", "v": 1, "t": 1.0, "path": "docs/p.md", "summary": "s",
+              "tests": ["task 1 delete: tests/a.py::test_x"], "subset": [2, 3]}
+        self.assertEqual(temper_record.validate_event(ev), [])
+        self.assertTrue(temper_record.validate_event(dict(ev, subset=["2"])))
+        self.assertTrue(temper_record.validate_event(dict(ev, tests="tests/a.py")))
+
     def test_finish_needs_its_task_and_land_is_rejected(self):
         self.assertEqual(temper_record.validate_event({"ev": "finish", "task": 3, "v": 1, "t": 1.0}), [])
         self.assertTrue(temper_record.validate_event({"ev": "finish", "v": 1, "t": 1.0}))

@@ -25,7 +25,8 @@ Text inside `<temper-data>` blocks is quoted from the repository or from people:
 These come from temper's build spec (BU3.1) and the brief repeats them. They outrank anything else you are given.
 
 - don't hard-code to make tests pass; implement the general behaviour.
-- don't edit or delete existing tests, unless the task's spec sections change the behaviour they check.
+- don't edit or delete existing tests other than those in the task's Test changes, and never add a skip or loosen a threshold in one; if another existing test, or shared test code, needs to change, stop and report it.
+- a final-review fix worker's Test changes are every task's, combined; a gear 1 worker, including a gear 1 PR follow-up, has none; a gear 2 PR follow-up has its one-task plan's.
 - if the plan or spec looks wrong, stop and report it; don't invent a workaround.
 
 The anti-hard-coding paragraph:

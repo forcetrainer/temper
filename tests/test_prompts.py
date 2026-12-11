@@ -59,7 +59,7 @@ def security_line():
 
 
 def standing_rules():
-    """BU3.1's three standing rules, as the spec words them."""
+    """BU3.1's four standing rules, as the spec words them."""
     body = section("build.md", "BU3")
     tail = body.split("standing rules:", 1)[1]
     rules = []
@@ -68,8 +68,8 @@ def standing_rules():
             break
         rule = line[5:].strip().rstrip(";.")
         rules.append(re.sub(r"\s*\([^)]*\)$", "", rule))
-    if len(rules) != 3:
-        raise AssertionError("expected three standing rules in build.md BU3.1, found %r" % rules)
+    if len(rules) != 4:
+        raise AssertionError("expected four standing rules in build.md BU3.1, found %r" % rules)
     return rules
 
 
@@ -162,7 +162,7 @@ class WorkerPromptTest(unittest.TestCase):
 
     def test_standing_rules_verbatim_from_build_spec(self):
         rules = standing_rules()
-        self.assertTrue(rules[2].startswith("if the plan or spec looks wrong, stop and report it"))
+        self.assertTrue(rules[3].startswith("if the plan or spec looks wrong, stop and report it"))
         for where, text in self.prompts.items():
             for rule in rules:
                 with self.subTest(where=where, rule=rule):
