@@ -123,7 +123,7 @@ This run is driven by the installed temper 0.2.0, which doesn't read Test change
   python3 -m unittest discover -s tests
   ```
 - **Tier:** standard. A rendering change over the record fields task 3 defines.
-- **Depends:** 3
+- **Depends:** 7 (it builds on task 3's commits, already on the run branch; task 3 is blocked on #16, a re-raised-flag nuisance left for a separate fix)
 
 ## Task 5: Briefs, agent prompts, skill and guide
 
@@ -203,3 +203,4 @@ This run is driven by the installed temper 0.2.0, which doesn't read Test change
 - **Escalation for gear 1 `amend-plan`** is read from a recorded `escalate` event (from 1 to 2 or 3) in the live log. No new state field is added.
 - **Task 6 was added mid-run** (user's choice at a stop): task 2 hit the review cap with one open defect, a loosened threshold on an assertion's continuation line. Task 6 fixes it with its own review; tasks 3–5 build on it.
 - **Task 7 was added mid-run** (user's choice at a second stop): task 6 hit the review cap when its narrower comparator rule missed bounds inside brackets. Task 7 flags whenever the governing comparator is unclear, accepting a rare extra flag over a missed weakening.
+- **Task 4 no longer waits on task 3** (user's choice at a third stop): task 3 hit the review cap with one open defect, an acknowledged flag re-raised when a hunk's added lines don't pair with its removed ones. It hides nothing, so it is filed as #16 for a fresh look, and tasks 4–5 build on task 3's commits.
