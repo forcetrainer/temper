@@ -25,20 +25,22 @@ Skills: `setup`, `export`, and the flow entry (a request in plain words, or the 
 ## HA4. setup
 
 User-run, any time:
-1. Scaffold the docs root (or adopt, [docs-model](docs-model.md) DM9), `.temper/` and its ignore rule.
+1. Scaffold the docs root (or adopt, [docs-model](docs-model.md) DM9), `.temper/` and its ignore rule, and on Claude Code an ignore rule for `.claude/worktrees/`, where run checkouts live ([flow](flow.md) FL1.5).
 2. Propose the security file seed.
 3. Detect the test command and CI config; record them in config.
 4. Run every probe (HA5), plus `python3` and the test command.
 5. For each failure, print the cause (sandbox, network or auth) and the **narrowest** fix for this harness and where it goes; never apply it (X3). "Re-run setup to confirm."
+6. On Claude Code, say that the run-checkout check ([flow](flow.md) FL1.5) runs only when a run starts, and name the settings it needs: writes outside the session's working directory allowed (`permissions.blockWritesOutsideWorkingDirectories`) and the main checkout root in the sandbox's write roots.
 
 ## HA5. Preflight (every build, the moment the user approves or says go)
 
+The run-checkout check (Claude Code) is not a preflight probe: it runs earlier, at intake, when temper enters the run checkout ([flow](flow.md) FL1.5), and is the only worktree check. There is no probe for side-by-side worktrees; a side-by-side worktree that can't be made means that task runs in the run checkout ([build](build.md) BU5).
+
 Probes, each a few seconds, none touching real branches:
 - `.git` writable: write and delete a scratch object and ref;
-- worktrees: add and remove a scratch worktree;
 - network to the remote: `git ls-remote origin`;
 - push: `git push --dry-run` of the run branch;
-- the `.temper/` ignore rule exists;
+- the `.temper/` ignore rule exists, and on Claude Code the `.claude/worktrees/` one;
 - `gh`: `gh api user`, not `gh auth status`, which fails when any secondary account's token is stale even though the active account works;
 - clean working tree;
 - second-family reviewer, if configured: its binary is found, and its health command, if one is configured, succeeds. With no health command it is reported as "found, not checked", never as "responding".
@@ -48,9 +50,9 @@ On a failure, first try to resolve it: request elevation **for that specific com
 | Still failing | Behaviour |
 |---|---|
 | `.git` not writable or tree not clean | stop before any work (FL7.4) with the exact fix |
-| worktrees | no side-by-side workers ([build](build.md) BU5); recorded in `run.start` |
 | `gh` or push | alert; work continues locally; issues staged; at the end, the exact push and PR commands |
 | fetch | noted as "possibly stale base" |
+| `.claude/worktrees/` ignore rule missing (projects set up before it) | noted, with the fix (re-run setup, or add `.claude/worktrees/` to `.gitignore`); work continues, since temper stages explicit paths only |
 | second-family reviewer | recorded "not run" |
 
 Results are recorded in `run.start`.
@@ -80,6 +82,7 @@ Each bullet ends with its source. Doc pages for Codex moved from developers.open
 - `gh` under the sandbox: Go CLIs such as `gh` can fail TLS verification under macOS Seatbelt; documented fix is `"excludedCommands": ["gh *"]`. Source: code.claude.com/docs/en/sandboxing. Verified 2026-12-10.
 - `git worktree` under the sandbox: when the session's working directory is a linked worktree, the sandbox allows writes to the main repo's shared `.git` (not `hooks/` or `config`), so `git commit` works from the worktree root (not from a subdirectory: `index.lock` error). Creating a worktree is separate: this session's own sandbox note says `.git/worktrees` is read-only, so `git worktree add`/`remove` must run outside the sandbox. The docs do not state this for `add` explicitly. Source: code.claude.com/docs/en/sandboxing; code.claude.com/docs/en/worktrees; this session's sandbox notice. Verified 2026-12-10.
 - Agent tool `isolation: "worktree"` and `worktree.baseRef`: subagent worktrees go under `.claude/worktrees/` and branch from the repository's default branch on the remote (`"fresh"`, the default) unless `worktree.baseRef` is `"head"` (current local HEAD, which carries unpushed commits); it cannot name a branch; a clean worktree is removed on finish. Unverified: a per-call `baseRef` (a feature request, issue 74091, found no evidence it exists). Source: code.claude.com/docs/en/worktrees; /sub-agents. Verified 2026-12-10.
+- `EnterWorktree` and `ExitWorktree` (built-in tools): `EnterWorktree` with `name` makes a git worktree under `.claude/worktrees/` on a new branch, based on `worktree.baseRef` (`fresh`, the default: the remote default branch; `head`: local HEAD), and moves the session's working directory into it; it refuses a new `name` while the session is already in a worktree. With `path` it enters an existing worktree that `git worktree list` shows; from inside a worktree, only one under `.claude/worktrees/`. `ExitWorktree` returns the session to where it was: `keep` leaves the worktree and branch on disk; `remove` deletes the worktree and its branch, and refuses uncommitted or unmerged work unless `discard_changes` is set. It acts only on a worktree this session made with `EnterWorktree`; one entered with `path`, or made in an earlier session, is never removed by it. Unverified: the name of the branch `EnterWorktree` makes, and whether the launch directory stays writable after entering (FL1.5's run-checkout check tests this). Source: the tools' own descriptions in this session. Verified 2026-12-10.
 - Token usage: the Agent SDK / `claude -p --output-format json` result carries `usage` (main loop only, excludes subagents), `total_cost_usd` and `modelUsage` (both include subagents, per model). stream-json messages from subagents carry `parent_tool_use_id`, with per-step `usage` on assistant messages (per-step `output_tokens` is a placeholder; read output from the result). Unverified: a per-subagent total in the Agent tool's own result. Source: code.claude.com/docs/en/agent-sdk/cost-tracking; /headless. Verified 2026-12-10.
 
 **Other checks**
