@@ -2,7 +2,7 @@
 
 **Spec:** the amendment in commit `3e5367d` (approved at gate 1, 2026-12-10): [build#BU5], [build#BU6], [build#BU8] and the linked edits. **Goal:** tasks run one at a time in the run checkout; side-by-side workers become prose limits; the lane machinery (scheduler, landing, patch-id checks, lane salvage, hold/release, speedup and the lanes-off rule) is removed. The acceptance gate stays.
 
-Removal only: no task adds machinery beyond the `finish` gate and its event, which replace landing. Every task regenerates `dist/` with `python3 build/generate.py` and leaves the suite green. Tests of removed behaviour are deleted, not replaced (user's decision at gate 1); tests that used `land` or `lanes=` only as a step to reach other behaviour are changed to the new step, with their assertions unchanged. Each deleted or edited test is flagged by the tamper scan and acknowledged with a ruling citing this spec change.
+Removal only: no task adds machinery beyond the `finish` gate and its event, which replace landing. Every task regenerates `dist/` with `python3 build/generate.py`. Each task's acceptance runs only the test files it touches plus `generate.py --check`; workers run only those too (brief rule I4). The full suite runs once, at final review (amended after task 1: the full suite takes about 4 minutes and was being run several times per task). Tests of removed behaviour are deleted, not replaced (user's decision at gate 1); tests that used `land` or `lanes=` only as a step to reach other behaviour are changed to the new step, with their assertions unchanged. Each deleted or edited test is flagged by the tamper scan and acknowledged with a ruling citing this spec change.
 
 ---
 
@@ -37,7 +37,8 @@ Removal only: no task adds machinery beyond the `finish` gate and its event, whi
   - deleted: tests of landing, patch-id reopen, rebase conflicts, hold/release, orphan lanes, attempt branches, relanding on resume.
 - **Acceptance:**
   ```
-  python3 -m unittest discover -s tests
+  python3 -m unittest tests.test_run tests.test_record_append tests.test_record_compact tests.test_pr tests.test_e2e tests.test_brief
+  python3 build/generate.py --check
   python3 scripts/temper_run.py land x 2>&1 | grep -q "invalid choice"
   ```
 - **Tier:** complex (resume and crash semantics; the finish gate replaces an enforcement point)
@@ -55,7 +56,8 @@ Removal only: no task adds machinery beyond the `finish` gate and its event, whi
   - deleted: speedup, lanes-off rule, announcement and lanes-on tests.
 - **Acceptance:**
   ```
-  python3 -m unittest discover -s tests
+  python3 -m unittest tests.test_run tests.test_pr tests.test_record tests.test_record_append tests.test_record_compact tests.test_audit
+  python3 build/generate.py --check
   python3 scripts/temper_run.py lanes-on 2>&1 | grep -q "invalid choice"
   ```
 - **Tier:** standard (removal across records, PR and audit; clear test path)
@@ -71,7 +73,8 @@ Removal only: no task adds machinery beyond the `finish` gate and its event, whi
   - the build prompt names `finish` as the task's last step and states the side-by-side limits (at most 3 building, counting the run checkout; no shared files; when in doubt, serial).
 - **Acceptance:**
   ```
-  python3 -m unittest discover -s tests
+  python3 -m unittest tests.test_prompts tests.test_generate
+  python3 build/generate.py --check
   ! grep -rniE "\blanes?\b|\bland\b|hold <run>|release <run>" src/skills src/agents
   ```
 - **Tier:** standard (prose that must match the scripts exactly)
@@ -85,7 +88,7 @@ Removal only: no task adds machinery beyond the `finish` gate and its event, whi
 - **Tests:** none (documentation).
 - **Acceptance:**
   ```
-  python3 -m unittest discover -s tests
+  python3 build/generate.py --check
   ! grep -n "up to three at once" docs/guide/flow.md
   ```
 - **Tier:** trivial (docs only, no behaviour)
