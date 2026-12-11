@@ -74,6 +74,20 @@ Findings go through RV3–RV4 and the same fix loop, at most 2 rounds: fixes go 
 3. **Acknowledgements carry forward by flag.** A flag is identified by its kind, file, test name (or none, for a file-level flag) and a hash of the changed line's text, with whitespace normalised, so a line moving within its file keeps its identity. The record holds the hash, never the text. A `tamper-ack` accepts the flags open at that moment; a later scan of the same task, and the final scan, don't raise an accepted flag again, so a fix commit that touches the same file raises only its own new flags. A scan whose flags are unchanged since the last recorded one records nothing new; a clean scan of a task is always recorded. Acknowledgements recorded before flags had identities (runs started by an older temper) don't carry forward: the next scan raises those flags again, as before.
 4. **In the PR** ([flow](flow.md) FL13): one summary line (tests deleted and rewritten, how many were declared, how many weren't); and, under Needs your attention, every undeclared flag, every acknowledged precise-check flag, and every Test changes entry and **Subset:** line not in the first pinned plan ([build](build.md) BU1.6), each by name. Among those tamper items, flags still open at final review come first. For an older run whose record has no counts, the summary line is left out.
 
+Settled during the build, where the items above were silent:
+
+- **When the direction is unclear, the scan flags.** A changed bound counts as a loosened threshold, whichever way it moved, in any of these cases:
+  - the comparator that governs it can't be read clearly;
+  - the assertion is negated;
+  - the bound sits left of its comparator;
+  - the bound has a threshold, limit or budget name with no min, max, timeout or tolerance hint;
+  - the bound is in a Go `if` guard that fails the test.
+
+  A comparator nested in a lambda, arrow function or comprehension doesn't decide an unrelated number. Numbers are read whole, including exponents and leading dots.
+- **Test hooks and `describe` blocks are shared test code, not tests.** This covers `beforeEach`, `test.use` and the like. A `describe` still gives its tests their group name. Comment lines directly above a test belong to it.
+- **Some files can't be named test by test.** In a language the scan can't name tests in, a file counts as a test file if it is named like one or holds test markers, and any entry for that file covers it. Any other file there, such as a fixture or support file, is shared test code.
+- **A `delete:` entry covers only that deletion.** It doesn't cover edits to a test that survives, and a bare file covers only that file's deletion.
+
 Edits that match a recorded `plan.amend` or `spec.change` event are not flags; they are listed in Spec changes. There is no other exemption: no per-file allow list. Flags in the task loop are not disposition findings: they block finishing the task until a re-scan of the task is clean or a `tamper-ack` ruling accepts them ([build](build.md) BU6.2). The scan doesn't detect special-casing of test inputs in implementation code; the task reviewer does (RV2).
 
 ## RV9. Security
