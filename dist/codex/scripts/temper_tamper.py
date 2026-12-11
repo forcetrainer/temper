@@ -87,7 +87,7 @@ ASSERT_RE = re.compile(
 )
 TESTDEF_RE = re.compile(
     r"^\s*(async\s+)?def\s+test\w*|^\s*class\s+Test\w*|^\s*(x|f)?(it|test|describe)(\.\w+)*\s*\(|"
-    r"\bfunc\s+Test\w+|@Test\b"
+    r"\bfunc\s+(\([^)]*\)\s*)?Test\w+|@Test\b"
 )
 DATA_START_RE = re.compile(
     r"@pytest\.mark\.parametrize\s*\(|\.each\s*[(`]|"
@@ -214,7 +214,7 @@ def _threshold_assign(line):
 
 def def_name(line):
     """The identity of a test definition line: a Python/Go name or a JS title; None if unknown."""
-    m = re.search(r"\b(?:def|class|func)\s+(\w+)", line)
+    m = re.search(r"\b(?:def|class|func)\s+(?:\([^)]*\)\s*)?(\w+)", line)
     if m:
         return m.group(1)
     m = re.search(r"\(\s*(['\"`])(.*?)\1", line)
@@ -254,8 +254,17 @@ def data_line_numbers(text):
 PY_EXT = (".py",)
 JS_EXT = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts")
 GO_EXT = (".go",)
-JS_BLOCK_RE = re.compile(r"^\s*(x|f)?(it|test|describe)(\.\w+)*\s*\(")
-GO_TEST_RE = re.compile(r"^\s*func\s+(Test\w*)\s*\(")
+JS_BLOCK_RE = re.compile(r"^\s*(x|f)?(it|test|describe)((?:\.\w+)*)\s*\(")
+# modifiers that still declare a test: it.only, test.skip, test.each(...)(...), ...
+JS_TEST_MODS = {"only", "skip", "todo", "fixme", "fail", "fails", "failing", "concurrent", "each",
+                "sequential", "skipIf", "runIf"}
+GO_TEST_RE = re.compile(r"^\s*func\s+(?:\(\s*(?:\w+\s+)?\*?\s*(\w+)(?:\[[^\]]*\])?\s*\)\s*)?(Test\w*)\s*\(")
+# a test file in a language the scan can't name tests in (else a test-support or fixture file)
+TEST_FILE_NAME_RE = re.compile(r"(^|/)test_[^/]*$|_test\.[A-Za-z0-9]+$|_spec\.[A-Za-z0-9]+$|"
+                               r"\.(test|spec|cy)\.[A-Za-z0-9]+$|Tests?\.[A-Za-z0-9]+$|(^|/)tests\.py$")
+TEST_MARK_RE = re.compile(r"#\[(\w+::)*test\]|@Test\b|\[(Fact|Theory|Test|TestMethod|TestCase)\b|"
+                          r"^\s*(it|describe|context|test|specify)\b\s*[('\"]|^\s*def\s+test_|"
+                          r"\bfunc\s+(\([^)]*\)\s*)?Test", re.M)
 PY_DEF_RE = re.compile(r"^(\s*)(?:async\s+)?def\s+(\w+)")
 PY_CLASS_RE = re.compile(r"^(\s*)class\s+(\w+)")
 STRING_RE = re.compile(r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|`(?:\\.|[^`\\])*`")
@@ -353,16 +362,118 @@ def _py_layout_indent(lines):
     return tests, groups
 
 
-def _brace_end(lines, i):
-    """The 1-based last line of the bracketed block opening on line i (1-based)."""
-    depth, j = 0, i
-    while j <= len(lines):
-        code = STRING_RE.sub("''", lines[j - 1]).split("//", 1)[0]
-        depth += sum(code.count(c) for c in "([{") - sum(code.count(c) for c in ")]}")
+JS_REGEX_PREV = set("(,=:[!&|?{};+-*%<>~^")
+JS_REGEX_WORDS = {"return", "typeof", "case", "do", "else", "in", "of", "instanceof", "new", "delete", "void",
+                  "throw", "yield", "await"}
+
+
+def _line_deltas(lines, lang):
+    """Per-line bracket depth change, skipping strings, comments, template and regex literals.
+
+    `lang` is 'python', 'js', 'go' or None (strings only). Multi-line strings,
+    template literals and block comments carry their state to the next line."""
+    deltas, state, prev = [], None, ""
+    for line in lines:
+        i, n, d = 0, len(line), 0
+        while i < n:
+            c = line[i]
+            if state == "/*":
+                k = line.find("*/", i)
+                if k < 0:
+                    break
+                i, state = k + 2, None
+                continue
+            if state is not None:  # inside a string whose closing quote is `state`
+                if c == "\\":
+                    i += 2
+                elif line.startswith(state, i):
+                    i, state, prev = i + len(state), None, "x"
+                else:
+                    i += 1
+                continue
+            if c.isspace():
+                i += 1
+                continue
+            if (lang == "python" and c == "#") or (lang in ("js", "go") and line.startswith("//", i)):
+                break
+            if lang in ("js", "go") and line.startswith("/*", i):
+                state, i = "/*", i + 2
+                continue
+            if lang == "python" and line[i:i + 3] in ('"""', "'''"):
+                state, i = line[i:i + 3], i + 3
+                continue
+            if c in "'\"`":
+                state, i = c, i + 1
+                continue
+            if c == "/" and lang == "js" and (prev == "" or prev in JS_REGEX_PREV or prev in JS_REGEX_WORDS):
+                j, in_class = i + 1, False  # a regex literal: its brackets are not code
+                while j < n:
+                    ch = line[j]
+                    if ch == "\\":
+                        j += 2
+                        continue
+                    if in_class:
+                        in_class = ch != "]"
+                    elif ch == "[":
+                        in_class = True
+                    elif ch == "/":
+                        break
+                    j += 1
+                i, prev = j + 1, "x"
+                continue
+            if c.isalnum() or c in "_$":
+                word = re.match(r"[\w$]+", line[i:]).group(0)
+                i, prev = i + len(word), word
+                continue
+            if c in "([{":
+                d += 1
+            elif c in ")]}":
+                d -= 1
+            i, prev = i + 1, c
+        if state in ("'", '"'):  # a one-line string never runs on to the next line
+            state = None
+        deltas.append(d)
+    return deltas
+
+
+def _brace_end(lines, deltas, i):
+    """The 1-based last line of the bracketed block opening on line i (1-based).
+
+    A block that never closes (an unbalanced bracket the lexer misread) ends
+    before the next line indented no deeper than its first line, so it can't
+    swallow the code after it."""
+    depth = 0
+    for j in range(i, len(lines) + 1):
+        depth += deltas[j - 1]
         if depth <= 0:
             return j
-        j += 1
-    return len(lines)
+    indent = len(lines[i - 1]) - len(lines[i - 1].lstrip())
+    end = i
+    for j in range(i + 1, len(lines) + 1):
+        line = lines[j - 1]
+        if not line.strip():
+            continue
+        if len(line) - len(line.lstrip()) <= indent and line.strip()[0] not in ")]}":
+            break
+        end = j
+    return end
+
+
+def assertion_lines(lines, deltas):
+    """1-based numbers of every line inside an assertion's full extent (a multi-line call)."""
+    marked = set()
+    for i, line in enumerate(lines, 1):
+        if not (ASSERT_RE.search(line) or _threshold_assign(line)):
+            continue
+        marked.add(i)
+        depth, span = 0, []
+        for j in range(i, len(lines) + 1):
+            depth += deltas[j - 1]
+            span.append(j)
+            if depth <= 0:
+                marked.update(span)
+                break
+    return marked
 
 
 def layout(path, text):
@@ -380,17 +491,26 @@ def layout(path, text):
             tests, groups = _py_layout_indent(lines)
         _attach_comments(lines, tests, "#")
     else:
+        deltas = _line_deltas(lines, lang)
         for i, line in enumerate(lines, 1):
-            if lang == "js" and JS_BLOCK_RE.search(line):
-                block = {"name": def_name(line), "start": i, "end": _brace_end(lines, i), "line": i}
-                is_group = JS_BLOCK_RE.search(line).group(2) == "describe"
-                (groups if is_group else tests).append(block)
-            elif lang == "go" and GO_TEST_RE.search(line):
-                tests.append({"name": GO_TEST_RE.search(line).group(1), "start": i,
-                              "end": _brace_end(lines, i), "line": i})
+            m = JS_BLOCK_RE.search(line) if lang == "js" else None
+            if m:
+                mods = [x for x in m.group(3).split(".") if x]
+                if m.group(2) == "describe" or "describe" in mods:
+                    if "configure" not in mods:  # test.describe.configure(...) holds no tests
+                        groups.append({"name": def_name(line), "start": i, "end": _brace_end(lines, deltas, i),
+                                       "line": i})
+                elif all(x in JS_TEST_MODS for x in mods):  # hooks (test.beforeEach, test.use) are shared code
+                    tests.append({"name": def_name(line), "start": i, "end": _brace_end(lines, deltas, i),
+                                  "line": i})
+            g = GO_TEST_RE.search(line) if lang == "go" else None
+            if g:
+                tests.append({"name": g.group(2), "start": i, "end": _brace_end(lines, deltas, i), "line": i,
+                              "groups": (g.group(1),) if g.group(1) else ()})
         for b in tests + groups:
-            b["groups"] = tuple(g["name"] for g in sorted(groups, key=lambda g: g["start"])
-                                if g is not b and g["start"] <= b["start"] and b["end"] <= g["end"])
+            if lang == "js":
+                b["groups"] = tuple(g["name"] for g in sorted(groups, key=lambda g: g["start"])
+                                    if g is not b and g["start"] <= b["start"] and b["end"] <= g["end"])
         _attach_comments(lines, tests, "//")
     return Layout(tests, groups)
 
@@ -765,6 +885,10 @@ def _scan_test_file(repo, mb, head, f, declared, add, tally):
                    for g in old_lay.group_chain(lineno))
 
     data = data_line_numbers(old_text)
+    old_lines = old_text.replace("\x00", "").split("\n")
+    in_assert = assertion_lines(old_lines, _line_deltas(old_lines, language(path)))
+    # a test-support or fixture file the scan can't name tests in is all shared test code
+    support = not named and not (TEST_FILE_NAME_RE.search(path) or TEST_MARK_RE.search(old_text))
     base_defs = head_defs = None
     reported = set()
     for removed, added, old_start, _ in f["hunks"]:
@@ -773,7 +897,7 @@ def _scan_test_file(repo, mb, head, f, declared, add, tally):
             if old in added or not old.strip():
                 continue
             lineno = old_start + idx
-            is_assert = bool(ASSERT_RE.search(old) or _threshold_assign(old))
+            is_assert = bool(ASSERT_RE.search(old) or _threshold_assign(old)) or lineno in in_assert
             block = old_lay.test_at(lineno) if named else None
             if is_assert:
                 pair = next((n for n in a_lines if _skeleton(n) == _skeleton(old)), None)
@@ -781,6 +905,9 @@ def _scan_test_file(repo, mb, head, f, declared, add, tally):
                     add("loosened-threshold", path, "%s -> %s" % (old.strip()[:40], pair.strip()[:40]),
                         test=test_name(block), text=old)
                     continue
+            if support:
+                add("shared-test-code", path, "shared test code changed or removed: " + old.strip()[:60], text=old)
+                continue
             if not named:  # a language the scan can't name tests in: any entry for the file covers it
                 if is_assert or lineno in data:
                     tally["rewritten"][(path, None)] = declared.any_for(path)

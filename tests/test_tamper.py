@@ -478,6 +478,12 @@ TEST_A = ("    def test_a(self):\n        self.assertEqual(add(1, 2), 3)\n      
 JS_TITLE = "it(\"returns a, b\", () => {\n  expect(pair()).toEqual(['a', 'b']);\n});\n"
 RS_OLD = "#[test]\nfn adds() {\n    assert_eq!(add(1, 2), 3);\n}\n"
 X = "tests/test_x.py"
+PW_OLD = (
+    "import { test, expect } from '@playwright/test';\n\n"
+    "test.beforeEach(async ({ page }) => {\n  await makeUser({ admin: true });\n});\n\n"
+    "test.describe('users', () => {\n  test.use({ locale: 'en' });\n\n"
+    "  test('lists', async ({ page }) => {\n    await expect(page.locator('li')).toHaveCount(2);\n  });\n});\n"
+)
 
 
 def tc(delete=(), rewrite=()):
@@ -643,6 +649,89 @@ class DeclaredTestChangesTests(unittest.TestCase):
         commit(self.repo)
         counts = self.scan(test_changes=tc(delete=[X]), with_counts=True)["counts"]
         self.assertEqual(counts, {"deleted": 4, "rewritten": 0, "declared": 4, "undeclared": 0})
+
+    # --- review round 1 ------------------------------------------------------
+
+    def base_with(self, rel, text):
+        write(self.repo, rel, text)
+        self.base = commit(self.repo)
+
+    def test_js_hooks_and_describe_blocks_are_shared_code_not_tests(self):
+        rel = "web/p.spec.ts"
+        self.base_with(rel, PW_OLD)
+        self.edit(rel, "admin: true", "admin: false")
+        self.assertEqual(kinds(self.scan()), ["shared-test-code"])
+        self.assertEqual(kinds(self.scan(test_changes=tc(rewrite=[rel + "::lists", rel + "::users"]))),
+                         ["shared-test-code"])
+        self.reset()
+        self.edit(rel, "locale: 'en'", "locale: 'fr'")
+        self.assertEqual(kinds(self.scan(test_changes=tc(rewrite=[rel + "::users"]))), ["shared-test-code"])
+        self.reset()
+        self.edit(rel, "toHaveCount(2)", "toHaveCount(3)")
+        flags = self.scan()["flags"]
+        self.assertEqual([(f["kind"], f["test"]) for f in flags], [("edited-assertion", "lists")])
+        self.assertEqual(self.scan(test_changes=tc(rewrite=[rel + "::lists"]))["flags"], [])
+        self.assertEqual(self.scan(test_changes=tc(rewrite=[rel + "::users"]))["flags"], [])
+
+    def test_unbalanced_brackets_in_literals_and_comments_dont_hide_later_code(self):
+        helper = "\nfunction helper() {\n  return 1;\n}\n"
+        for name, body in (("regex", "  expect(s).toMatch(/[(]/);\n"),
+                           ("template", "  const s = `a (\n  b`;\n  expect(s).toBe('x');\n"),
+                           ("comment", "  /* note (\n  */\n  expect(1).toBe(1);\n")):
+            with self.subTest(name):
+                rel = "web/%s.test.js" % name
+                self.base_with(rel, "it('t', () => {\n" + body + "});\n" + helper)
+                self.edit(rel, "return 1;", "return 2;")
+                self.assertEqual(kinds(self.scan(test_changes=tc(rewrite=[rel + "::t"]))), ["shared-test-code"])
+
+    def test_a_block_that_never_closes_ends_before_the_next_outer_line(self):
+        lines = ["it('x', () => {", "  a(", "function h() {", "  return 1;", "}"]
+        self.assertEqual(temper_tamper._brace_end(lines, temper_tamper._line_deltas(lines, "js"), 1), 2)
+
+    def test_a_continuation_line_of_a_multi_line_assertion_is_an_assertion_edit(self):
+        rel = "tests/test_m.py"
+        self.base_with(rel, "import unittest\n\n\nclass M(unittest.TestCase):\n    def test_m(self):\n"
+                            "        self.assertEqual(\n            build(),\n            {\"a\": 1},\n        )\n")
+        self.edit(rel, '{"a": 1}', '{"a": 2}')
+        flags = self.scan()["flags"]
+        self.assertEqual([(f["kind"], f["test"]) for f in flags], [("edited-assertion", "test_m")])
+        self.assertEqual(self.scan(test_changes=tc(rewrite=[rel + "::test_m"]))["flags"], [])
+
+    def test_go_suite_methods_are_named(self):
+        rel = "pkg/s_test.go"
+        self.base_with(rel, "package x\n\ntype Suite struct{ suite.Suite }\n\n"
+                            "func (s *Suite) TestAdd() {\n\tassert.Equal(s.T(), 3, add(1, 2))\n}\n")
+        self.edit(rel, "3, add", "4, add")
+        self.assertEqual([(f["kind"], f["test"]) for f in self.scan()["flags"]], [("edited-assertion", "TestAdd")])
+        self.assertEqual(self.scan(test_changes=tc(rewrite=[rel + "::TestAdd"]))["flags"], [])
+        self.assertEqual(self.scan(test_changes=tc(rewrite=[rel + "::Suite"]))["flags"], [])
+
+    def test_support_and_fixture_files_the_scan_cant_name_are_shared_code(self):
+        for rel, text, old, new in (("tests/fixtures/expected.json", '{\n  "total": 5\n}\n', '"total": 5', '"total": 6'),
+                                    ("spec/support/h.rb", "def make\n  1\nend\n", "  1\n", "  2\n")):
+            with self.subTest(rel):
+                self.base_with(rel, text)
+                self.edit(rel, old, new)
+                self.assertEqual(kinds(self.scan(test_changes=tc(rewrite=[rel + "::make"]))), ["shared-test-code"])
+
+    def test_an_unnamed_js_test_is_covered_by_any_entry_for_its_file(self):
+        rel = "web/v.test.js"
+        self.base_with(rel, "const title = 'dyn';\nit(title, () => {\n  expect(f()).toBe(1);\n});\n")
+        self.edit(rel, "toBe(1)", "toBe(2)")
+        self.assertEqual([(f["kind"], f["test"]) for f in self.scan()["flags"]], [("edited-assertion", None)])
+        self.assertEqual(self.scan(test_changes=tc(rewrite=[rel + "::anything"]))["flags"], [])
+
+    def test_deleting_one_of_two_same_named_tests_is_one_flag(self):
+        rel = "web/d.test.js"
+        first = "it('same', () => {\n  expect(a()).toBe(1);\n});\n"
+        second = "it('same', () => {\n  expect(b()).toBe(2);\n});\n"
+        self.base_with(rel, first + second)
+        for gone in (first, second):
+            with self.subTest(gone=gone):
+                self.edit(rel, gone, "")
+                self.assertEqual([(f["kind"], f["test"]) for f in self.scan()["flags"]], [("deleted-test", "same")])
+                self.assertEqual(self.scan(test_changes=tc(delete=[rel + "::same"]))["flags"], [])
+                self.reset()
 
     # --- flag identity -------------------------------------------------------
 
