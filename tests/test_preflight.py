@@ -165,6 +165,9 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual(probe(r, "worktrees")["status"], pf.FAIL)
             self.assertTrue(r["serial"])
             self.assertFalse(r["stop"])
+            fix = probe(r, "worktrees")["fix"]
+            self.assertIn("side-by-side workers are unavailable", fix)
+            self.assertNotIn("lanes", fix)
 
     def test_gh_failure_alerts_and_continues(self):
         with Env() as e:

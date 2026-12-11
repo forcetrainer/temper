@@ -101,7 +101,7 @@ class RunRepo:
         g(self.repo, "commit", "-q", "-m", "fixture")
         g(self.repo, "switch", "-q", "-c", "temper/fixture")
         self.run = temper_record.new_run("fixture", cwd=self.repo)
-        tr.init_run(self.repo, self.run, "docs/temper/plans/plan.md", lanes=1)
+        tr.init_run(self.repo, self.run, "docs/temper/plans/plan.md")
         return self
 
     def __exit__(self, *exc):
@@ -373,7 +373,7 @@ class FollowUpBodyTests(unittest.TestCase):
             follow = temper_record.new_run("fixture-follow", cwd=r.repo)
             plan = os.path.join(r.repo, ".temper", "plan-%s.md" % follow)
             write(plan, PLAN)
-            tr.init_run(r.repo, follow, plan, lanes=1, gear=2)
+            tr.init_run(r.repo, follow, plan, gear=2)
             temper_record.append_event(follow, {"ev": "ruling", "ruling": "renamed per review",
                                                 "summary": "collaborator asked"}, cwd=r.repo)
             body = tp.render(follow, {}, r.repo, earlier=[first])
@@ -408,7 +408,7 @@ class FollowUpBodyTests(unittest.TestCase):
             follow = temper_record.new_run("fixture-follow", cwd=r.repo)
             plan = os.path.join(r.repo, ".temper", "plan-%s.md" % follow)
             write(plan, PLAN)
-            tr.init_run(r.repo, follow, plan, lanes=1, gear=2)
+            tr.init_run(r.repo, follow, plan, gear=2)
             later = {"version": 2, "round": 2, "deferrals": [], "findings": {
                 "one.txt#abc": {"base_id": "one.txt#abc", "status": "resolved", "outcome": "fix"}}}
             d2 = temper_record.run_dir(follow, r.repo)
@@ -580,7 +580,7 @@ class GatedRunRepo(RunRepo):
         g(self.repo, "commit", "-q", "-m", "fixture")
         g(self.repo, "switch", "-q", "-c", "temper/fixture")
         self.run = temper_record.new_run("fixture", cwd=self.repo)
-        tr.init_run(self.repo, self.run, "docs/temper/plans/plan.md", lanes=1, tamper_gate=True)
+        tr.init_run(self.repo, self.run, "docs/temper/plans/plan.md", tamper_gate=True)
         return self
 
     def land_one(self):

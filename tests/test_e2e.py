@@ -15,10 +15,10 @@ answers, and `git` is a wrapper on PATH that logs its argv, then runs the
 real git. HOME points at an empty temp folder.
 
 Scenario: setup (scaffold), spec written and linted, approval commit, run-start
-(preflight against the local origin), plan, init; tasks 1 and 2 run in parallel
-lanes and land (2 first, then 1 rebased onto it); task 1 has a fix round;
-task 4's defect is still open after the round cap (a blocker); the session
-crashes in task 3's worker, and `resume` recovers it; a ruling; final review
+(preflight against the local origin), plan, init; tasks run one at a time in the
+run checkout, in plan order (1, 2, 3, 4); task 1 has a fix round; the session
+crashes in task 3's worker, and `resume` recovers it; task 4's defect is still
+open after the round cap (a blocker); a ruling; final review
 (main and second-family reviewers, each disposed on its own); final tamper
 scan; doc-sync; a staged deferral filed through gh; PR body rendered, pushed
 and opened; render's `after` commands (none pending here); end, compact.
@@ -496,35 +496,20 @@ class EndToEndRun(unittest.TestCase):
         o.git(*o.docs_commit("build.md", "plan"))
         r["init"] = o.run("init", o.run_id, "--plan", o.plan, "--gear", "3")
 
-        # --- build.md section 4: tasks 1 and 2 in parallel lanes ---
+        # --- build.md section 4: tasks run one at a time, in the run checkout ---
         r["next1"] = o.run("next", o.run_id)
         l1 = o.run("start", o.run_id, "1")
-        if l1["serial"]:
-            why = [e["summary"] for e in o.live_events() if e["ev"] == "ruling" and "serial" in e["ruling"]]
-            raise AssertionError(
-                "task 1's lane fell back to serial, so tasks 1 and 2 cannot run in parallel lanes: %s. The run "
-                "branch is %s (SKILL.md 1.5) and temper_run.py start names lane branches %s/task-<n>; git cannot "
-                "hold both refs. Fix the prompt's branch name or the script's lane branch names."
-                % (why, o.branch, o.branch))
-        l2 = o.run("start", o.run_id, "2")
-        assert not l2["serial"], "task 2's lane fell back to serial: %s" % l2.get("note")
-        r["lanes12"] = (l1, l2)
+        r["start1"] = l1
         r["brief1"] = read(o.brief(1))
-        o.brief(2)
         o.worker(l1["path"], {"calc/add.py": ADD_V1, "tests/test_add.py": TEST_ADD_V1})
         o.dispatch(1, "builder")
-        o.worker(l2["path"], {"calc/mul.py": MUL, "tests/test_mul.py": TEST_MUL})
-        o.dispatch(2, "builder")
         # The accept gate is on (init without --no-accept-gate): a commit before acceptance is refused.
         r["early_commit"] = o.sh(RUN_CMD + ["--repo", o.checkout, "commit", o.run_id, "1", "--type", "feat",
                                             "--subject", "add", "--path", "calc/add.py",
                                             "--path", "tests/test_add.py"], root, ok=(2,)).stderr
-        for n, lane, subject, paths in (
-                (1, l1, "add two numbers", ["calc/add.py", "tests/test_add.py"]),
-                (2, l2, "multiply two numbers", ["calc/mul.py", "tests/test_mul.py"])):
-            o.accept(n)
-            o.commit(n, "feat", subject, paths)
-            o.tamper(n)
+        o.accept(1)
+        o.commit(1, "feat", "add two numbers", ["calc/add.py", "tests/test_add.py"])
+        o.tamper(1)
         # Task 1's review finds a defect: a fix round.
         r["dispose1a"], r["reviewed1a"] = o.review(1, 1, [T1_FINDING])
         o.worker(l1["path"], {"calc/add.py": ADD_V2, "tests/test_add.py": TEST_ADD_V2})
@@ -533,37 +518,28 @@ class EndToEndRun(unittest.TestCase):
         o.commit(1, "fix", "reject anything that is not a number", ["calc/add.py", "tests/test_add.py"], round_=2)
         o.tamper(1)
         r["dispose1b"], r["reviewed1b"] = o.review(1, 2, [], resumed=True)
+        r["land1"] = o.finish_and_land(1)
+
+        # --- task 2 ---
+        r["next2"] = o.run("next", o.run_id)
+        l2 = o.run("start", o.run_id, "2")
+        r["start2"] = l2
+        o.brief(2)
+        o.worker(l2["path"], {"calc/mul.py": MUL, "tests/test_mul.py": TEST_MUL})
+        o.dispatch(2, "builder")
+        o.accept(2)
+        o.commit(2, "feat", "multiply two numbers", ["calc/mul.py", "tests/test_mul.py"])
+        o.tamper(2)
         # Task 2's review: an advisory finding and one in older code outside the plan (a deferral).
         r["dispose2"], r["reviewed2"] = o.review(2, 1, [
             finding("calc/mul.py:1", "def mul(a, b):", "mul has no docstring", effect="style", severity="low"),
             finding("calc/legacy.py:4", "total = total + v", "old_total fails on None values")])
-        # Both lanes reach step 13 together (task 2 finishes first): one `land` lands both, in plan order.
-        o.run("finish", o.run_id, "2")
-        o.run("finish", o.run_id, "1")
-        r["land12"] = o.run("land", o.run_id)["landed"]
-        r["land12_again"] = o.run("land", o.run_id)["landed"]
+        r["land2"] = o.finish_and_land(2)
 
-        # --- tasks 3 and 4 ---
-        r["next2"] = o.run("next", o.run_id)
+        # --- task 3 ---
+        r["next3a"] = o.run("next", o.run_id)
         l3 = o.run("start", o.run_id, "3")
-        l4 = o.run("start", o.run_id, "4")
         o.brief(3)
-        o.brief(4)
-        # Task 4: the defect survives the fix round, so the task is an open blocker (BU4.1).
-        o.worker(l4["path"], {"calc/report.py": REPORT_V1, "tests/test_report.py": TEST_REPORT})
-        o.dispatch(4, "builder")
-        o.accept(4)
-        o.commit(4, "feat", "the one-line product report", ["calc/report.py", "tests/test_report.py"])
-        o.tamper(4)
-        r["dispose4a"], r["reviewed4a"] = o.review(4, 1, [
-            finding("calc/report.py:4", "def report(a, b):\n    return \"%s x %s = %s\" % (a, b, a * b)", T4_SUMMARY)])
-        o.worker(l4["path"], {"calc/report.py": REPORT_V2})
-        o.dispatch(4, "builder", resumed=True)
-        o.accept(4)
-        o.commit(4, "fix", "compute the product once", ["calc/report.py"], round_=2)
-        o.tamper(4)
-        r["dispose4b"], r["reviewed4b"] = o.review(4, 2, [
-            finding("calc/report.py:4", "def report(a, b):\n    product = a * b", T4_SUMMARY)], resumed=True)
         # Task 3: the session dies while its worker is half-way through.
         o.worker(l3["path"], {"calc/stats.py": STATS_PARTIAL})
         r["lane3"] = l3
@@ -585,6 +561,26 @@ class EndToEndRun(unittest.TestCase):
         o.tamper(3)
         r["dispose3"], r["reviewed3"] = o.review(3, 1, [])
         r["land3"] = o.finish_and_land(3)
+
+        # --- task 4 ---
+        r["next4"] = o.run("next", o.run_id)
+        l4 = o.run("start", o.run_id, "4")
+        o.brief(4)
+        # Task 4: the defect survives the fix round, so the task is an open blocker (BU4.1).
+        o.worker(l4["path"], {"calc/report.py": REPORT_V1, "tests/test_report.py": TEST_REPORT})
+        o.dispatch(4, "builder")
+        o.accept(4)
+        o.commit(4, "feat", "the one-line product report", ["calc/report.py", "tests/test_report.py"])
+        o.tamper(4)
+        r["dispose4a"], r["reviewed4a"] = o.review(4, 1, [
+            finding("calc/report.py:4", "def report(a, b):\n    return \"%s x %s = %s\" % (a, b, a * b)", T4_SUMMARY)])
+        o.worker(l4["path"], {"calc/report.py": REPORT_V2})
+        o.dispatch(4, "builder", resumed=True)
+        o.accept(4)
+        o.commit(4, "fix", "compute the product once", ["calc/report.py"], round_=2)
+        o.tamper(4)
+        r["dispose4b"], r["reviewed4b"] = o.review(4, 2, [
+            finding("calc/report.py:4", "def report(a, b):\n    product = a * b", T4_SUMMARY)], resumed=True)
         r["next_done"] = o.run("next", o.run_id)
 
         # --- build.md section 5: final review ---
@@ -703,22 +699,22 @@ class EndToEndRun(unittest.TestCase):
         self.assertFalse(start["serial"])
         self.assertEqual(start["alerts"], [])
         self.assertTrue(start["reviewer_run"])
-        self.assertEqual(r["init"]["lanes"], 3)
+        self.assertEqual(r["init"]["lanes"], 1)
         self.assertIn("has no passing acceptance run", r["early_commit"])
 
-    def test_parallel_lanes_land_linearly(self):
+    def test_tasks_run_one_at_a_time_in_the_run_checkout_and_land_linearly(self):
         r = self.r
-        self.assertEqual(r["next1"]["start"], [1, 2])
-        l1, l2 = r["lanes12"]
-        self.assertEqual(l1["base"], l2["base"])  # both lanes start from the same run tip
-        self.assertNotEqual(l1["path"], l2["path"])
+        self.assertEqual(r["next1"]["start"], [1])
+        self.assertEqual(r["next2"]["start"], [2])
+        self.assertEqual(r["next3a"]["start"], [3])
+        self.assertEqual(r["next4"]["start"], [4])
+        l1, l2 = r["start1"], r["start2"]
+        self.assertEqual(l1["path"], l2["path"])  # the run checkout, never a lane worktree
+        self.assertEqual(l1["path"], self.o.checkout)
+        self.assertEqual(l1["branch"], self.o.branch)
         self.assertIn("AR1", r["brief1"])
-        self.assertFalse(l1["serial"])
-        self.assertFalse(l2["serial"])
-        self.assertEqual([(x["task"], x["landed"], x["patch_id_match"]) for x in r["land12"]],
-                         [(1, True, True), (2, True, True)])  # plan order, though task 2 finished first
-        self.assertEqual(r["land12_again"], [])
-        self.assertEqual(r["next2"]["start"], [3, 4])
+        self.assertEqual([(x["task"], x["landed"], x["patch_id_match"]) for x in r["land1"] + r["land2"]],
+                         [(1, True, True), (2, True, True)])
         lands = [e["task"] for e in r["live"] if e["ev"] == "land"]
         self.assertEqual(lands, [1, 2, 3])
         self.assertEqual(r["merges"], "")
@@ -729,6 +725,8 @@ class EndToEndRun(unittest.TestCase):
             "fix: reject anything that is not a number (task 1, round 2)",
             "feat: multiply two numbers (task 2)",
             "feat: the mean of a list of numbers (task 3)",
+            "feat: the one-line product report (task 4)",
+            "fix: compute the product once (task 4, round 2)",
             "docs: doc-sync",
         ])
         self.assertEqual(r["pushed"], r["head"])
@@ -752,8 +750,7 @@ class EndToEndRun(unittest.TestCase):
         self.assertEqual(r["lane3_status_after_resume"], "")
         self.assertTrue(r["show_stopped"].strip())
         self.assertEqual(r["next3"]["running"], [3])
-        self.assertEqual(r["next3"]["blocked"], [4])
-        self.assertIsNone(r["next3"]["stop"])  # nothing depends on the blocked task
+        self.assertEqual(r["next3"]["blocked"], [])  # task 4 has not started yet
         self.assertTrue(r["next_done"]["done"])
         self.assertEqual(r["next_done"]["blocked"], [4])
 
@@ -781,7 +778,8 @@ class EndToEndRun(unittest.TestCase):
                                   ("3", "Decisions"), ("4", "Spec changes"), ("5", "Advisory findings"),
                                   ("6", "Deferred work"), ("7", "Run summary")])
         attention = self.section("Needs your attention")
-        self.assertTrue(attention[0].startswith("- **Blocker (task 4):** review cap"), attention)
+        self.assertTrue(attention[0].startswith("- **Blocker (task 4):** commits "), attention)
+        self.assertIn("review cap", attention[0])
         self.assertNotIn("Nothing needs your attention.", attention)
         decisions = "\n".join(self.section("Decisions"))
         self.assertIn("Task 3: mean([]) raises ValueError — AR3 is silent on empty input", decisions)
@@ -811,7 +809,7 @@ class EndToEndRun(unittest.TestCase):
         self.assertEqual((head["out"], head["pr"]), ("pr-open", 7))
         self.assertEqual(head["resumes_warm"], 1)
         self.assertEqual(head["plan_tasks"], 4)
-        self.assertEqual(head["lanes"], 2)  # lanes actually used, from `end`
+        self.assertEqual(head["lanes"], 1)  # lanes actually used, from `end`
         self.assertEqual(head["tasks"], 4)
         tasks = {line["task"]: line for line in self.compact("t") if line["task"]}
         self.assertEqual(sorted(tasks), [1, 2, 3, 4])
@@ -841,7 +839,7 @@ class EndToEndRun(unittest.TestCase):
         self.assertEqual(len(ev("ruling", ruling="mean([]) raises ValueError", task=3)), 1)
         self.assertEqual(len(ev("ruling", ruling="uncommitted edits saved and cleared")), 1)
         blockers = ev("blocker")
-        self.assertEqual([(b["task"], b["sum"].startswith("review cap")) for b in blockers], [(4, True)])
+        self.assertEqual([(b["task"], "review cap" in b["sum"]) for b in blockers], [(4, True)])
         self.assertEqual([d.get("kind") for d in ev("defer")], ["staged", "issue"])
         self.assertEqual(ev("defer", kind="issue")[0]["issue"], 12)
         self.assertEqual([(g["which"], g["out"]) for g in ev("gate")], [("spec", "approved"), ("pr", "opened")])

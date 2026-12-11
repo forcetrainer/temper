@@ -82,8 +82,8 @@ def events(repo, run_id, name=None):
 class Run:
     """A temp repo with .temper/ ignored, a committed plan, and an initialised run."""
 
-    def __init__(self, tasks, lanes=3, gear=3, files=None, **kw):
-        self.tasks, self.lanes, self.gear, self.files, self.kw = tasks, lanes, gear, files or {}, kw
+    def __init__(self, tasks, gear=3, files=None, **kw):
+        self.tasks, self.gear, self.files, self.kw = tasks, gear, files or {}, kw
 
     def __enter__(self):
         self.cm = temp_git_repo()
@@ -97,7 +97,7 @@ class Run:
         g(self.repo, "switch", "-q", "-c", "run-branch")
         self.base = g(self.repo, "rev-parse", "HEAD").strip()
         self.run = temper_record.new_run("fixture", cwd=self.repo)
-        self.init = tr.init_run(self.repo, self.run, "docs/plan.md", lanes=self.lanes, gear=self.gear, **self.kw)
+        self.init = tr.init_run(self.repo, self.run, "docs/plan.md", gear=self.gear, **self.kw)
         return self
 
     def __exit__(self, *exc):
@@ -128,7 +128,7 @@ class CommitTests(unittest.TestCase):
     def test_commit_carries_trailers_and_stages_only_listed_paths(self):
         with Run([simple(1)]) as r:
             lane = tr.start_task(r.repo, r.run, 1)
-            self.assertNotEqual(lane["path"], r.repo)  # a worktree, not the main checkout
+            self.assertEqual(lane["path"], r.repo)  # the run checkout: no worktree
             write(os.path.join(lane["path"], "f1.txt"), "one\n")
             write(os.path.join(lane["path"], "stray.txt"), "not listed\n")
             with self.assertRaises(tr.RunError) as cm:
@@ -165,138 +165,62 @@ class CommitTests(unittest.TestCase):
             self.assertIn("Fixes-Run: 20261201-old-run-abcd", trailers)
 
 
-class LandingTests(unittest.TestCase):
-    def test_two_lanes_land_in_plan_order_as_linear_commits(self):
-        with Run([simple(1), simple(2)]) as r:
-            self.assertEqual(tr.next_tasks(r.repo, r.run)["start"], [1, 2])
-            l1 = tr.start_task(r.repo, r.run, 1)
-            l2 = tr.start_task(r.repo, r.run, 2)
-            self.assertEqual(l1["base"], l2["base"])  # both from the run tip
-            r.do(2, {"f2.txt": "two\n"})
-            r.do(1, {"f1.txt": "one\n"})
-            tr.finish_task(r.repo, r.run, 2)
-            tr.finish_task(r.repo, r.run, 1)
-            res = tr.land(r.repo, r.run)["landed"]
-            self.assertEqual([x["task"] for x in res], [1, 2])
-            self.assertTrue(all(x["landed"] and x["patch_id_match"] for x in res))
-            self.assertEqual(r.subjects(), ["feat: do task 1 (task 1)", "feat: do task 2 (task 2)"])
-            self.assertEqual(g(r.repo, "log", "--merges", "--format=%H"), "")
-            self.assertEqual(g(r.repo, "status", "--porcelain"), "")
-            lands = events(r.repo, r.run, "land")
-            self.assertEqual([(e["task"], e["patch_id_match"], e["re_review"]) for e in lands],
-                             [(1, True, False), (2, True, False)])
-            self.assertFalse(os.path.isdir(l1["path"]))  # lanes removed after landing
-            self.assertTrue(tr.next_tasks(r.repo, r.run)["done"])
-
-    def test_patch_id_mismatch_reruns_acceptance_and_asks_for_re_review(self):
-        shared = "1\n2\n3\n4\n5\n6\n7\n8\n"
-        with Run([simple(1), simple(2)], files={"shared.txt": shared}) as r:
-            tr.start_task(r.repo, r.run, 1)
-            tr.start_task(r.repo, r.run, 2)
-            # Files are informational: both workers touch shared.txt, in hunks close enough to change context.
-            r.do(1, {"f1.txt": "one\n", "shared.txt": shared.replace("2\n", "2a\n")})
-            r.do(2, {"f2.txt": "two\n", "shared.txt": shared.replace("5\n", "5b\n")})
-            tr.reviewed(r.repo, r.run, 1, 1, 0)
-            tr.reviewed(r.repo, r.run, 2, 1, 0)
-            tr.finish_task(r.repo, r.run, 1)
-            tr.finish_task(r.repo, r.run, 2)
-            before = len(events(r.repo, r.run, "acceptance"))
-            res = tr.land(r.repo, r.run)["landed"]
-            self.assertTrue(res[0]["patch_id_match"])
-            self.assertFalse(res[1]["patch_id_match"])
-            self.assertTrue(res[1]["re_review"])
-            self.assertTrue(res[1]["acceptance"]["ok"])
-            self.assertIn("..", res[1]["review_range"])
-            acc = events(r.repo, r.run, "acceptance")
-            self.assertEqual(len(acc), before + 1)
-            self.assertEqual(acc[-1]["task"], 2)
-            land2 = events(r.repo, r.run, "land")[-1]
-            self.assertEqual((land2["task"], land2["patch_id_match"], land2["re_review"]), (2, False, True))
-            with open(os.path.join(r.repo, "shared.txt")) as fh:
-                self.assertEqual(fh.read(), shared.replace("2\n", "2a\n").replace("5\n", "5b\n"))
-            self.assertEqual(g(r.repo, "log", "--merges", "--format=%H"), "")
-
-    def test_conflict_at_landing_re_runs_the_task_from_the_tip(self):
-        with Run([simple(1), simple(2)], files={"shared.txt": "x\n"}) as r:
-            tr.start_task(r.repo, r.run, 1)
-            tr.start_task(r.repo, r.run, 2)
-            r.do(1, {"shared.txt": "from one\n"})
-            r.do(2, {"shared.txt": "from two\n"})
-            tr.finish_task(r.repo, r.run, 1)
-            tr.finish_task(r.repo, r.run, 2)
-            res = tr.land(r.repo, r.run)["landed"]
-            self.assertTrue(res[0]["landed"])
-            self.assertEqual((res[1]["landed"], res[1]["action"]), (False, "rerun"))
-            self.assertEqual(g(r.repo, "status", "--porcelain"), "")
-            self.assertEqual(r.subjects(), ["feat: do task 1 (task 1)"])
-            self.assertEqual(tr.next_tasks(r.repo, r.run)["start"], [2])
-            again = tr.start_task(r.repo, r.run, 2)
-            self.assertEqual(again["base"], g(r.repo, "rev-parse", "HEAD").strip())
-
-    def test_overlap_missed_at_scheduling_makes_the_later_lane_wait(self):
-        with Run([simple(1), simple(2)], files={"shared.txt": "x\n"}) as r:
-            l1 = tr.start_task(r.repo, r.run, 1)
-            tr.start_task(r.repo, r.run, 2)
-            write(os.path.join(l1["path"], "shared.txt"), "editing\n")  # task 1 still running
-            r.do(2, {"shared.txt": "from two\n"})
-            tr.finish_task(r.repo, r.run, 2)
-            res = tr.land(r.repo, r.run)["landed"]
-            self.assertEqual((res[0]["task"], res[0]["landed"], res[0]["waiting_for"]), (2, False, 1))
-            self.assertEqual(r.subjects(), [])
-
-    def test_hotspot_task_runs_alone_until_it_lands(self):
-        with Run([simple(1, ["dist/app.js"]), simple(2), simple(3)]) as r:
+class StartTests(unittest.TestCase):
+    def test_next_names_the_first_task_whose_depends_are_finished(self):
+        with Run([simple(1), simple(2, depends=[1]), simple(3)]) as r:
             self.assertEqual(tr.next_tasks(r.repo, r.run)["start"], [1])
+            with self.assertRaises(tr.RunError) as cm:
+                tr.start_task(r.repo, r.run, 3)  # one at a time, in plan order
+            self.assertIn("temper_run.py next", str(cm.exception))
             tr.start_task(r.repo, r.run, 1)
-            self.assertEqual(tr.next_tasks(r.repo, r.run)["start"], [])
-            with self.assertRaises(tr.RunError):
-                tr.start_task(r.repo, r.run, 2)
-            r.do(1, {"dist/app.js": "x\n"})
+            self.assertEqual(tr.next_tasks(r.repo, r.run)["start"], [])  # task 1 holds the checkout
+            r.do(1, {"f1.txt": "one\n"})
             tr.finish_task(r.repo, r.run, 1)
             self.assertEqual(tr.next_tasks(r.repo, r.run)["start"], [])  # finished is not landed
             tr.land(r.repo, r.run)
-            self.assertEqual(tr.next_tasks(r.repo, r.run)["start"], [2, 3])
-
-
-class WorktreeFallbackTests(unittest.TestCase):
-    def test_worktree_failure_falls_back_to_serial_with_the_fix(self):
-        with Run([simple(1), simple(2)]) as r:
-            wt = os.path.join(r.repo, ".git", "worktrees")
-            os.makedirs(wt, exist_ok=True)
-            os.chmod(wt, stat.S_IRUSR | stat.S_IXUSR)  # read-only, as under the sandbox
-            lane = tr.start_task(r.repo, r.run, 1)
-            self.assertTrue(lane["serial"])
-            self.assertEqual(lane["path"], r.repo)
-            self.assertIn("git worktree add", lane["note"])
-            self.assertIn("outside", lane["note"])
-            self.assertEqual(tr.status(r.repo, r.run)["lanes"], 1)
-            rulings = events(r.repo, r.run, "ruling")
-            self.assertTrue(any("serial" in e["ruling"] for e in rulings))
-            self.assertEqual(tr.next_tasks(r.repo, r.run)["start"], [])  # serial: one at a time
-            r.do(1, {"f1.txt": "one\n"})
-            self.assertEqual(r.subjects(), ["feat: do task 1 (task 1)"])  # straight onto the run branch
-            tr.finish_task(r.repo, r.run, 1)
-            res = tr.land(r.repo, r.run)["landed"]
-            self.assertTrue(res[0]["landed"] and res[0]["patch_id_match"])
             self.assertEqual(tr.next_tasks(r.repo, r.run)["start"], [2])
 
-    def test_worktree_failure_while_lanes_run_raises_and_names_the_fix(self):
-        with Run([simple(1), simple(2)]) as r:
+    def test_next_skips_a_task_behind_an_open_blocker_then_stops(self):
+        with Run([simple(1), simple(2, depends=[1]), simple(3)]) as r:
             tr.start_task(r.repo, r.run, 1)
-            wt = os.path.join(r.repo, ".git", "worktrees")
-            os.chmod(wt, stat.S_IRUSR | stat.S_IXUSR)
-            with self.assertRaises(tr.WorktreeUnavailable) as cm:
-                tr.start_task(r.repo, r.run, 2)
-            self.assertIn("git worktree add", str(cm.exception))
-            self.assertIn("serial", str(cm.exception))
-            os.chmod(wt, stat.S_IRWXU)
-            self.assertEqual(tr.next_tasks(r.repo, r.run)["start"], [])  # waits for task 1 to land
+            tr.block_task(r.repo, r.run, 1, "stuck")
+            nxt = tr.next_tasks(r.repo, r.run)
+            self.assertEqual((nxt["start"], nxt["stop"]), ([3], None))
+            tr.start_task(r.repo, r.run, 3)
+            r.do(3, {"f3.txt": "three\n"})
+            tr.finish_task(r.repo, r.run, 3)
+            tr.land(r.repo, r.run)
+            nxt = tr.next_tasks(r.repo, r.run)
+            self.assertEqual(nxt["start"], [])
+            self.assertEqual(nxt["stop"]["task"], 2)
+            self.assertIn("task 2 depends on blocked task 1", nxt["stop"]["condition"])
 
-    def test_init_without_worktrees_is_serial(self):
-        with Run([simple(1), simple(2)], no_worktrees="preflight: worktrees probe failed") as r:
-            self.assertEqual(r.init["lanes"], 1)
+    def test_start_returns_the_run_checkout_and_creates_no_worktree(self):
+        with Run([simple(1)]) as r:
+            before = g(r.repo, "worktree", "list", "--porcelain")
+            lane = tr.start_task(r.repo, r.run, 1)
+            self.assertEqual((lane["path"], lane["branch"]), (r.repo, "run-branch"))
+            self.assertEqual(g(r.repo, "worktree", "list", "--porcelain"), before)
+            self.assertFalse(os.path.exists(os.path.join(r.repo, ".temper", "lanes")))
+            self.assertEqual(g(r.repo, "branch", "--list", "temper/*"), "")
+
+    def test_init_takes_no_lane_options(self):
+        with Run([simple(1)]) as r:
+            script = os.path.join(os.path.dirname(HERE), "scripts", "temper_run.py")
+            run = temper_record.new_run("again", cwd=r.repo)
+            for flag in (["--lanes", "1"], ["--hotspot", "x"], ["--no-worktrees", "why"]):
+                out = subprocess.run([sys.executable, script, "--repo", r.repo, "init", run,
+                                      "--plan", "docs/plan.md"] + flag,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+                self.assertEqual(out.returncode, 2, flag)
+            with self.assertRaises(TypeError):
+                tr.init_run(r.repo, run, "docs/plan.md", lanes=1)
+
+    def test_the_hotspots_key_in_temper_toml_is_not_read(self):
+        with Run([simple(1)], files={"temper.toml": 'hotspots = "not even a list"\n'}) as r:
+            self.assertNotIn("hotspots", tr.load_config(r.repo))
+            self.assertNotIn("hotspots", tr.status(r.repo, r.run))
             self.assertEqual(tr.next_tasks(r.repo, r.run)["start"], [1])
-            self.assertEqual(tr.start_task(r.repo, r.run, 1)["path"], r.repo)
 
 
 class LimitTests(unittest.TestCase):
@@ -341,7 +265,7 @@ class LimitTests(unittest.TestCase):
             self.assertNotIn("AssertionError", json.dumps(events(r.repo, r.run)))  # output never recorded
 
     def test_independent_tasks_continue_and_the_run_stops_before_a_dependent(self):
-        with Run([simple(1), simple(2, depends=[1]), simple(3)], lanes=1) as r:
+        with Run([simple(1), simple(2, depends=[1]), simple(3)]) as r:
             self.assertEqual(tr.next_tasks(r.repo, r.run)["start"], [1])
             tr.start_task(r.repo, r.run, 1)
             r.do(1, {"f1.txt": "one\n"})
@@ -364,7 +288,7 @@ class LimitTests(unittest.TestCase):
             self.assertEqual(len(events(r.repo, r.run, "stop")), 1)  # recorded once
 
     def test_blocker_with_no_dependents_ends_without_a_stop(self):
-        with Run([simple(1), simple(2)], lanes=1) as r:
+        with Run([simple(1), simple(2)]) as r:
             tr.start_task(r.repo, r.run, 1)
             tr.block_task(r.repo, r.run, 1, "worker stalled twice")
             tr.start_task(r.repo, r.run, 2)
@@ -392,49 +316,47 @@ class LimitTests(unittest.TestCase):
 class ResumeTests(unittest.TestCase):
     def test_resume_after_a_crash(self):
         with Run([simple(1), simple(2), simple(3)]) as r:
-            for n in (1, 2, 3):
-                tr.start_task(r.repo, r.run, n)
+            tr.start_task(r.repo, r.run, 1)
             r.do(1, {"f1.txt": "one\n"})
             tr.finish_task(r.repo, r.run, 1)
             tr.land(r.repo, r.run)
+            tr.start_task(r.repo, r.run, 2)
             r.do(2, {"f2.txt": "two\n"})
             tr.finish_task(r.repo, r.run, 2)  # committed and done, crash before landing
-            lane3 = tr.status(r.repo, r.run)["tasks"]["3"]["path"]
-            write(os.path.join(lane3, "f3.txt"), "half done\n")  # crashed worker's edits
             write(os.path.join(r.repo, "README.md"), "stray edit\n")
             # --- crash; a new orchestrator resumes from the record ---
             res = tr.resume(r.repo, r.run)
             self.assertEqual(res["mode"], "warm")
-            self.assertEqual(len(res["saved"]), 2)
-            for rel in res["saved"]:
-                self.assertTrue(rel.startswith(".temper/runs/%s/salvage/" % r.run))
-            saved = "".join(open(os.path.join(r.repo, p)).read() for p in res["saved"])
-            self.assertIn("half done", saved)
-            self.assertIn("stray edit", saved)
+            self.assertEqual(len(res["saved"]), 1)
+            self.assertTrue(res["saved"][0].startswith(".temper/runs/%s/salvage/" % r.run))
+            with open(os.path.join(r.repo, res["saved"][0])) as fh:
+                self.assertIn("stray edit", fh.read())
             self.assertEqual(g(r.repo, "status", "--porcelain"), "")
-            self.assertEqual(g(lane3, "status", "--porcelain"), "")
             self.assertEqual([x["task"] for x in res["relanded"]], [2])
             self.assertEqual(r.subjects(), ["feat: do task 1 (task 1)", "feat: do task 2 (task 2)"])  # 1 not redone
+            self.assertEqual(res["resume"], [])
+            self.assertEqual(tr.next_tasks(r.repo, r.run)["start"], [3])
+            # task 3 crashes half done: its edits are saved, and it resumes as running
+            tr.start_task(r.repo, r.run, 3)
+            write(os.path.join(r.repo, "f3.txt"), "half done\n")
+            res = tr.resume(r.repo, r.run)
             self.assertEqual(res["resume"], [3])
+            self.assertEqual(len(res["saved"]), 1)
+            self.assertIn("checkout", res["saved"][0])
             nxt = tr.next_tasks(r.repo, r.run)
-            self.assertNotIn(1, nxt["start"])
-            self.assertNotIn(2, nxt["start"])
+            self.assertEqual(nxt["start"], [])
             self.assertEqual(nxt["running"], [3])
-            ev = events(r.repo, r.run, "resume")
-            self.assertEqual(ev[-1]["mode"], "warm")
+            self.assertEqual(events(r.repo, r.run, "resume")[-1]["mode"], "warm")
             # the saved patch applies back cleanly
-            lane_patch = [p for p in res["saved"] if "task-3" in p][0]
-            g(lane3, "apply", os.path.join(r.repo, lane_patch))
-            with open(os.path.join(lane3, "f3.txt")) as fh:
+            g(r.repo, "apply", os.path.join(r.repo, res["saved"][0]))
+            with open(os.path.join(r.repo, "f3.txt")) as fh:
                 self.assertEqual(fh.read(), "half done\n")
 
     def test_resume_after_crash_mid_landing_does_not_land_twice(self):
         with Run([simple(1), simple(2)]) as r:
             tr.start_task(r.repo, r.run, 1)
-            tr.start_task(r.repo, r.run, 2)
             r.do(1, {"f1.txt": "one\n"})
-            tr.finish_task(r.repo, r.run, 1)
-            g(r.repo, "merge", "-q", "--ff-only", "temper/%s/task-1" % r.run)  # landed; state never saved
+            tr.finish_task(r.repo, r.run, 1)  # landed on the run branch; state never saved
             res = tr.resume(r.repo, r.run)
             self.assertEqual([(x["task"], x["patch_id_match"]) for x in res["relanded"]], [(1, True)])
             self.assertEqual(tr.status(r.repo, r.run)["tasks"]["1"]["status"], "landed")
@@ -443,11 +365,14 @@ class ResumeTests(unittest.TestCase):
     def test_unlanded_lane_no_longer_valid_is_replanned(self):
         with Run([simple(1), simple(2)]) as r:
             tr.start_task(r.repo, r.run, 1)
+            r.do(1, {"f1.txt": "one\n"})
+            tr.finish_task(r.repo, r.run, 1)
+            tr.land(r.repo, r.run)
             tr.start_task(r.repo, r.run, 2)
             r.do(2, {"f2.txt": "two\n"})
             tr.finish_task(r.repo, r.run, 2)
-            # a plan amendment: task 2 now depends on task 1, which has not landed
-            write(os.path.join(r.repo, "docs/plan.md"), plan_text([simple(1), simple(2, depends=[1])]))
+            # a plan amendment: task 2 now depends on a new task 3, which has not landed
+            write(os.path.join(r.repo, "docs/plan.md"), plan_text([simple(1), simple(2, depends=[3]), simple(3)]))
             g(r.repo, "commit", "-q", "-am", "amend plan")
             res = tr.resume(r.repo, r.run)
             self.assertEqual(res["replan"], [2])
@@ -463,98 +388,12 @@ class SpeedupTests(unittest.TestCase):
         write(os.path.join(d, "run.jsonl"),
               json.dumps({"k": "run", "v": 1, "run": name, "gear": gear, "speedup": sp, "lanes": lanes}) + "\n")
 
-    def _two_lane_run(self, r):
-        """Two lanes in parallel, but landing late: speedup (5 + 5) / 10 = 1.0."""
-        tr.start_task(r.repo, r.run, 1, now=100)
-        tr.start_task(r.repo, r.run, 2, now=100)
-        r.do(1, {"f1.txt": "one\n"})
-        r.do(2, {"f2.txt": "two\n"})
-        tr.finish_task(r.repo, r.run, 1, now=105)
-        tr.finish_task(r.repo, r.run, 2, now=105)
-        tr.land(r.repo, r.run, now=110)
-
     def _serial_run(self, r):
         for n in (1, 2):
             tr.start_task(r.repo, r.run, n, now=100 + n)
             r.do(n, {"f%d.txt" % n: "x\n"})
             tr.finish_task(r.repo, r.run, n, now=101 + n)
             tr.land(r.repo, r.run, now=101 + n)
-
-    def test_speedup_is_sum_of_lane_durations_over_build_wall(self):
-        with Run([simple(1), simple(2)]) as r:
-            tr.start_task(r.repo, r.run, 1, now=100)
-            tr.start_task(r.repo, r.run, 2, now=100)
-            r.do(1, {"f1.txt": "one\n"})
-            r.do(2, {"f2.txt": "two\n"})
-            tr.finish_task(r.repo, r.run, 1, now=110)
-            tr.finish_task(r.repo, r.run, 2, now=110)
-            tr.land(r.repo, r.run, now=110)
-            res = tr.end_run(r.repo, r.run, "pr-opened")
-            self.assertEqual((res["speedup"], res["lanes_used"]), (2.0, 2))
-            self.assertEqual(events(r.repo, r.run, "run.end")[-1]["speedup"], 2.0)
-            self.assertEqual(events(r.repo, r.run, "plan")[-1]["lanes"], 2)  # lanes actually used
-
-    def test_median_below_threshold_sets_lanes_to_one_with_a_ruling(self):
-        with Run([simple(1), simple(2)]) as r:
-            # 9 earlier gear-3 runs (5 below 1.15, 4 above) + this run (1.0): 6 below, 4 above
-            for i in range(9):
-                self._past(r.repo, "20261101-past-%04x" % i, 1000 + i, 3, 1.0 if i < 5 else 2.0)
-            self._two_lane_run(r)
-            res = tr.end_run(r.repo, r.run, "pr-opened")
-            self.assertEqual(res["speedup"], 1.0)
-            self.assertIsNotNone(res["lanes_ruling"])
-            self.assertEqual(tr.lane_setting(r.repo)["lanes"], 1)
-            self.assertTrue(tr.lane_setting(r.repo)["announce"])
-            self.assertTrue(any(e["ruling"].startswith("lanes: 1") for e in events(r.repo, r.run, "ruling")))
-            # the next run starts with lanes = 1, records a ruling, and says so
-            nxt = temper_record.new_run("next", cwd=r.repo)
-            init = tr.init_run(r.repo, nxt, "docs/plan.md", lanes=3)
-            self.assertEqual(init["lanes"], 1)
-            self.assertIn("lanes-on", init["note"])
-            self.assertTrue(any("automatic" in e["ruling"] for e in events(r.repo, nxt, "ruling")))
-            self.assertFalse(tr.lanes_announced(r.repo)["announce"])  # consumed once the PR said it
-            self.assertFalse(tr.lane_setting(r.repo)["announce"])
-            tr.lanes_on(r.repo)
-            self.assertNotEqual(tr.lane_setting(r.repo).get("lanes"), 1)
-
-    def test_non_gear_3_runs_are_ignored(self):
-        with Run([simple(1), simple(2)]) as r:
-            # 9 gear-3 runs: 4 below, 5 above; with this run (1.0): 5 and 5, median 1.5
-            for i in range(9):
-                self._past(r.repo, "20261101-past-%04x" % i, 1000 + i, 3, 1.0 if i < 4 else 2.0)
-            for i in range(6):  # recent slow runs at other gears must not count
-                self._past(r.repo, "20261102-gear-%04x" % i, 2000 + i, 1 + i % 2, 0.5)
-            self._two_lane_run(r)
-            res = tr.end_run(r.repo, r.run, "pr-opened")
-            self.assertIsNone(res["lanes_ruling"])
-            self.assertEqual(tr.lane_setting(r.repo), {})
-
-    def test_serial_past_runs_are_ignored(self):
-        with Run([simple(1), simple(2)]) as r:
-            for i in range(9):
-                self._past(r.repo, "20261101-past-%04x" % i, 1000 + i, 3, 1.0 if i < 4 else 2.0)
-            for i in range(5):  # recent gear-3 runs that used one lane (or fell back to serial)
-                self._past(r.repo, "20261102-serial-%04x" % i, 2000 + i, 3, 0.9, lanes=1)
-            self._two_lane_run(r)
-            self.assertIsNone(tr.end_run(r.repo, r.run, "pr-opened")["lanes_ruling"])
-
-    def test_runs_before_lanes_on_are_ignored(self):
-        with Run([simple(1), simple(2)]) as r:
-            for i in range(9):
-                self._past(r.repo, "20261101-past-%04x" % i, 1000 + i, 3, 1.0)
-            tr.lanes_on(r.repo, now=5000)
-            self._two_lane_run(r)
-            self.assertIsNone(tr.end_run(r.repo, r.run, "pr-opened")["lanes_ruling"])
-
-    def test_this_run_falling_back_to_serial_is_ignored(self):
-        with Run([simple(1), simple(2)], no_worktrees="worktrees probe failed") as r:
-            for i in range(9):
-                self._past(r.repo, "20261101-past-%04x" % i, 1000 + i, 3, 1.0)
-            self._serial_run(r)
-            res = tr.end_run(r.repo, r.run, "pr-opened")
-            self.assertEqual(res["lanes_used"], 1)
-            self.assertIsNone(res["lanes_ruling"])
-            self.assertEqual(events(r.repo, r.run, "plan")[-1]["lanes"], 1)
 
     def test_this_run_using_one_lane_is_ignored(self):
         with Run([simple(1), simple(2, depends=[1])]) as r:
@@ -564,14 +403,6 @@ class SpeedupTests(unittest.TestCase):
             res = tr.end_run(r.repo, r.run, "pr-opened")
             self.assertEqual(res["lanes_used"], 1)
             self.assertIsNone(res["lanes_ruling"])
-
-    def test_fewer_than_ten_runs_never_trigger(self):
-        with Run([simple(1), simple(2)]) as r:
-            for i in range(5):
-                self._past(r.repo, "20261101-past-%04x" % i, 1000 + i, 3, 1.0)
-            self._two_lane_run(r)
-            self.assertIsNone(tr.end_run(r.repo, r.run, "pr-opened")["lanes_ruling"])
-
 
 class InitTests(unittest.TestCase):
     def test_init_refuses_a_dirty_tree_and_a_missing_ignore_rule(self):
@@ -595,7 +426,7 @@ class InitTests(unittest.TestCase):
             out = subprocess.run([sys.executable, script, "--repo", r.repo, "next", r.run],
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
             self.assertEqual(out.returncode, 0, out.stderr)
-            self.assertEqual(json.loads(out.stdout)["start"], [1, 2])
+            self.assertEqual(json.loads(out.stdout)["start"], [1])
             bad = subprocess.run([sys.executable, script, "--repo", r.repo, "start", r.run, "9"],
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
             self.assertEqual(bad.returncode, 2)
@@ -618,9 +449,9 @@ class GearOneInitTests(unittest.TestCase):
             path = ".temper/plan-%s.md" % run
             write(os.path.join(repo, path), plan)
             with self.assertRaises(tr.RunError) as cm:
-                tr.init_run(repo, run, path, lanes=1, gear=3)
+                tr.init_run(repo, run, path, gear=3)
             self.assertIn("Spec has no", str(cm.exception))
-            res = tr.init_run(repo, run, path, lanes=1, gear=1)
+            res = tr.init_run(repo, run, path, gear=1)
             self.assertEqual(res["base"], base)
             st = tr.status(repo, run)
             self.assertEqual((st["base"], st["plan"], st["gear"]), (base, path, 1))
@@ -652,7 +483,7 @@ class CheckoutTests(unittest.TestCase):
                 self.assertEqual((init["checkout"], init["branch"]), (wt, "temper/x"))
                 self.assertTrue(os.path.isfile(os.path.join(repo, ".temper", "runs", run, "state.json")))
                 lane = tr.start_task(wt, run, 1)
-                self.assertTrue(lane["path"].startswith(os.path.join(repo, ".temper", "lanes")))
+                self.assertEqual(lane["path"], wt)  # the run checkout, no lane worktree
                 write(os.path.join(lane["path"], "f1.txt"), "one\n")
                 tr.commit_task(wt, run, 1, "feat", "do task 1", ["f1.txt"])
                 tr.finish_task(wt, run, 1)
@@ -679,26 +510,6 @@ class CheckoutTests(unittest.TestCase):
                 tr.init_run(repo, run, "docs/plan.md")
             g(repo, "switch", "-q", "-c", "main")
             self.assertEqual(tr.init_run(repo, run, "docs/plan.md")["branch"], "main")
-
-    def test_init_refuses_a_run_branch_that_collides_with_its_lane_branches(self):
-        with temp_git_repo() as repo:
-            self._repo(repo)
-            run = temper_record.new_run("x", cwd=repo)
-            for bad in ("temper/%s" % run, "temper", "temper/%s/task-1" % run):
-                g(repo, "switch", "-q", "-c", bad)
-                with self.assertRaises(tr.RunError) as cm:
-                    tr.init_run(repo, run, "docs/plan.md")
-                self.assertIn("collides", str(cm.exception))
-                self.assertIn("temper/pr-%s" % run, str(cm.exception))
-                self.assertIn("git branch -m", str(cm.exception))
-                g(repo, "switch", "-q", "--detach")
-                g(repo, "branch", "-q", "-D", bad)
-            # the prompt's name (SKILL.md 1.5): temper/pr-<run id>; its lanes start in worktrees
-            g(repo, "switch", "-q", "-c", "temper/pr-%s" % run)
-            self.assertEqual(tr.init_run(repo, run, "docs/plan.md")["branch"], "temper/pr-%s" % run)
-            lane = tr.start_task(repo, run, 1)
-            self.assertFalse(lane["serial"])
-            self.assertEqual(lane["branch"], "temper/%s/task-1" % run)
 
     def test_nothing_runs_on_a_branch_that_is_not_the_run_branch(self):
         with Run([simple(1)]) as r:
@@ -779,100 +590,15 @@ class FixRoundTests(unittest.TestCase):
                 while not os.path.exists(started) and time.time() < end:
                     time.sleep(0.05)
                 t0 = time.time()
-                tr.start_task(r.repo, r.run, 2)  # needs the lock while task 1's acceptance runs
+                tr.next_tasks(r.repo, r.run)  # needs the lock while task 1's acceptance runs
                 self.assertLess(time.time() - t0, 5)
             finally:
                 write(go, "")
                 th.join(30)
             self.assertTrue(out["ok"])
 
-    def test_land_re_run_after_a_mid_loop_error(self):
-        with Run([simple(1), simple(2)]) as r:
-            tr.start_task(r.repo, r.run, 1)
-            tr.start_task(r.repo, r.run, 2)
-            r.do(1, {"f1.txt": "one\n"})
-            r.do(2, {"f2.txt": "two\n"})
-            tr.finish_task(r.repo, r.run, 1)
-            tr.finish_task(r.repo, r.run, 2)
-            real, calls = tr._patch_id, []
-
-            def flaky(*a):
-                calls.append(a)
-                if len(calls) == 1:
-                    raise tr.RunError("simulated failure after the first lane merged")
-                return real(*a)
-
-            with mock.patch.object(tr, "_patch_id", flaky):
-                with self.assertRaises(tr.RunError):
-                    tr.land(r.repo, r.run)
-            res = tr.land(r.repo, r.run)["landed"]
-            self.assertEqual([(x["task"], x["landed"], x["patch_id_match"]) for x in res],
-                             [(1, True, True), (2, True, True)])
-            self.assertEqual(r.subjects(), ["feat: do task 1 (task 1)", "feat: do task 2 (task 2)"])
-
-    def test_resume_undoes_a_partial_landing(self):
-        with Run([simple(1)], files={"shared.txt": "x\n"}) as r:
-            tr.start_task(r.repo, r.run, 1)
-            c1 = r.do(1, {"f1.txt": "one\n"})["sha"]
-            c2 = r.do(1, {"shared.txt": "lane\n"}, "second part")["sha"]
-            tr.finish_task(r.repo, r.run, 1)
-            write(os.path.join(r.repo, "shared.txt"), "main\n")
-            g(r.repo, "commit", "-q", "-am", "unrelated change on the run branch")
-            subprocess.run(["git", "cherry-pick", c1, c2], cwd=r.repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            os.remove(os.path.join(r.repo, ".git", "CHERRY_PICK_HEAD"))  # crash: sequencer left behind
-            g(r.repo, "reset", "-q", "--hard")
-            self.assertTrue(os.path.isdir(os.path.join(r.repo, ".git", "sequencer")))
-            self.assertIn("(task 1)", " ".join(r.subjects()))
-            tr.resume(r.repo, r.run)
-            self.assertFalse(os.path.isdir(os.path.join(r.repo, ".git", "sequencer")))
-            self.assertNotIn("(task 1)", " ".join(r.subjects()))  # partial landing undone
-            self.assertNotEqual(lane_of(r, 1)["status"], "landed")  # never landed on a trailer match
-
-    def test_reopened_task_holds_dependents_until_accepted_again(self):
-        shared = "1\n2\n3\n4\n5\n6\n7\n8\n"
-        with Run([simple(1), simple(2), simple(3, depends=[2])], files={"shared.txt": shared}) as r:
-            tr.start_task(r.repo, r.run, 1)
-            tr.start_task(r.repo, r.run, 2)
-            r.do(1, {"shared.txt": shared.replace("2\n", "2a\n")})
-            r.do(2, {"shared.txt": shared.replace("5\n", "5b\n")})
-            tr.finish_task(r.repo, r.run, 1)
-            tr.finish_task(r.repo, r.run, 2)
-            res = tr.land(r.repo, r.run)["landed"]
-            self.assertTrue(res[1]["reopened"])
-            self.assertTrue(res[1]["acceptance"]["ok"])
-            self.assertEqual(lane_of(r, 2)["status"], "reopened")
-            nxt = tr.next_tasks(r.repo, r.run)
-            self.assertEqual((nxt["start"], nxt["reopened"], nxt["stop"]), ([], [2], None))
-            write(os.path.join(r.repo, "f2.txt"), "fix\n")  # the fix happens on the run branch
-            tr.commit_task(r.repo, r.run, 2, "fix", "re-review fix", ["f2.txt"], round_=1)
-            self.assertEqual(r.subjects()[-1], "fix: re-review fix (task 2, round 1)")
-            self.assertEqual(tr.reviewed(r.repo, r.run, 2, 1, 0)["status"], "reopened")  # acceptance first
-            self.assertTrue(tr.run_acceptance(r.repo, r.run, 2)["ok"])
-            self.assertEqual(tr.reviewed(r.repo, r.run, 2, 1, 0)["status"], "landed")
-            self.assertEqual(tr.next_tasks(r.repo, r.run)["start"], [3])
-
-    def test_rebase_conflict_rerun_keeps_limits_and_overlap_returns_rebase(self):
-        with Run([simple(1), simple(2), simple(3)], files={"shared.txt": "x\n"}) as r:
-            tr.start_task(r.repo, r.run, 1)
-            tr.start_task(r.repo, r.run, 2)
-            l3 = tr.start_task(r.repo, r.run, 3)
-            r.do(1, {"shared.txt": "from one\n"})
-            r.do(2, {"shared.txt": "from two\n"})
-            write(os.path.join(l3["path"], "shared.txt"), "three, in progress\n")
-            tr.reviewed(r.repo, r.run, 2, 1, 1)
-            tr.dispatch_failed(r.repo, r.run, 2)
-            tr.finish_task(r.repo, r.run, 1)
-            tr.finish_task(r.repo, r.run, 2)
-            res = tr.land(r.repo, r.run)["landed"]
-            self.assertEqual([x["task"] for x in res[0]["rebase"]], [3])
-            self.assertEqual(res[0]["rebase"][0]["action"], "rebase")
-            self.assertEqual((res[1]["task"], res[1]["action"]), (2, "rerun"))
-            st = lane_of(r, 2)
-            self.assertEqual((st["status"], st["attempt"], st["rounds"], st["dispatch_failures"]),
-                             ("pending", 2, 1, 1))
-
     def test_serial_blocker_names_its_commits_and_holds_dependents(self):
-        with Run([simple(1), simple(2, depends=[1]), simple(3)], no_worktrees="no worktrees") as r:
+        with Run([simple(1), simple(2, depends=[1]), simple(3)]) as r:
             tr.start_task(r.repo, r.run, 1)
             sha = r.do(1, {"f1.txt": "one\n"})["sha"]
             res = tr.reviewed(r.repo, r.run, 1, 2, 1)
@@ -925,48 +651,25 @@ class FixRoundTests(unittest.TestCase):
             res = tr.restart_task(r.repo, r.run, 1)
             with open(os.path.join(r.repo, res["saved"])) as fh:
                 self.assertIn("half done", fh.read())
-            self.assertFalse(os.path.isdir(lane["path"]))
-            self.assertEqual(tr.start_task(r.repo, r.run, 1)["branch"], "temper/%s/task-1.2" % r.run)
-
-    def test_resume_removes_orphan_lanes(self):
-        with Run([simple(1)]) as r:
-            path = os.path.join(r.repo, ".temper", "lanes", r.run, "task-1")
-            branch = "temper/%s/task-1" % r.run
-            g(r.repo, "worktree", "add", "-q", "-b", branch, path, "HEAD")  # crash before state was saved
-            res = tr.resume(r.repo, r.run)
-            self.assertIn(os.path.realpath(path), res["orphans_removed"])
-            self.assertIn(branch, res["orphans_removed"])
-            self.assertFalse(os.path.isdir(path))
-            self.assertEqual(tr.start_task(r.repo, r.run, 1)["branch"], branch)
+            self.assertEqual(g(r.repo, "status", "--porcelain"), "")  # cleared in the run checkout
+            self.assertEqual(tr.start_task(r.repo, r.run, 1)["branch"], "run-branch")
 
     def test_hold_stops_starts_and_landing(self):
         with Run([simple(1), simple(2), simple(3)]) as r:
             tr.start_task(r.repo, r.run, 1)
-            tr.start_task(r.repo, r.run, 2)
             r.do(1, {"f1.txt": "one\n"})
-            r.do(2, {"f2.txt": "two\n"})
-            tr.finish_task(r.repo, r.run, 1)
             tr.hold(r.repo, r.run)
             self.assertEqual(events(r.repo, r.run, "redirect")[-1]["classification"], "spec change")
             nxt = tr.next_tasks(r.repo, r.run)
             self.assertEqual((nxt["start"], nxt["hold"], nxt["stop"]), ([], True, None))
-            tr.finish_task(r.repo, r.run, 2)  # running lanes may finish
+            tr.finish_task(r.repo, r.run, 1)  # the running task may finish
             self.assertEqual(tr.land(r.repo, r.run)["landed"], [])
             tr.release(r.repo, r.run)
             tr.hold(r.repo, r.run, tasks=[1])
-            res = tr.land(r.repo, r.run)["landed"]
-            self.assertEqual([x["task"] for x in res], [2])  # held lane 1 skipped
+            self.assertEqual(tr.land(r.repo, r.run)["landed"], [])  # held task 1 skipped
             self.assertEqual(lane_of(r, 1)["status"], "finished")
-
-    def test_missing_lane_dir_names_the_path(self):
-        with Run([simple(1)]) as r:
-            lane = tr.start_task(r.repo, r.run, 1)
-            shutil.rmtree(lane["path"])
-            with self.assertRaises(tr.RunError) as cm:
-                tr.run_acceptance(r.repo, r.run, 1)
-            self.assertIn(lane["path"], str(cm.exception))
-            self.assertNotIn("not installed", str(cm.exception))
-
+            tr.release(r.repo, r.run, tasks=[1])
+            self.assertEqual([x["task"] for x in tr.land(r.repo, r.run)["landed"]], [1])
 
 class FixRound2Tests(unittest.TestCase):
     def test_commit_during_acceptance_discards_the_stale_result(self):
@@ -1021,7 +724,7 @@ class FixRound2Tests(unittest.TestCase):
             tr.hold(r.repo, r.run)
             tr.release(r.repo, r.run, tasks=[1])  # lane flag cleared, run still held
             self.assertEqual(tr.land(r.repo, r.run)["landed"], [])
-            self.assertEqual(r.subjects(), [])
+            self.assertEqual(lane_of(r, 1)["status"], "finished")  # held: not landed
 
     def test_finish_refuses_a_dirty_lane(self):
         with Run([simple(1)]) as r:
@@ -1033,26 +736,6 @@ class FixRound2Tests(unittest.TestCase):
             self.assertIn("uncommitted", str(cm.exception))
             self.assertEqual(lane_of(r, 1)["status"], "running")
 
-    def test_non_conflict_rebase_failure_stops_and_keeps_the_work(self):
-        with Run([simple(1), simple(2)], files={"other.txt": "o\n"}) as r:
-            tr.start_task(r.repo, r.run, 1)
-            l2 = tr.start_task(r.repo, r.run, 2)
-            r.do(1, {"f1.txt": "one\n"})
-            c2 = r.do(2, {"f2.txt": "two\n"})["sha"]
-            tr.finish_task(r.repo, r.run, 1)
-            tr.finish_task(r.repo, r.run, 2)
-            write(os.path.join(l2["path"], "other.txt"), "stray edit after finish\n")  # dirty: rebase refuses
-            with self.assertRaises(tr.RunError) as cm:
-                tr.land(r.repo, r.run)
-            self.assertIn("not because of a conflict", str(cm.exception))
-            self.assertIn("saved", str(cm.exception))
-            st = lane_of(r, 2)
-            self.assertEqual((st["status"], st["attempt"]), ("finished", 1))  # not treated as a conflict
-            self.assertEqual(g(r.repo, "rev-parse", st["branch"]).strip(), c2)
-            self.assertEqual(g(l2["path"], "status", "--porcelain"), "")
-            res = tr.land(r.repo, r.run)["landed"]  # once fixed, it lands
-            self.assertEqual([(x["task"], x["landed"]) for x in res], [(2, True)])
-
     def test_restart_of_a_blocked_lane_keeps_its_commits_and_limits(self):
         with Run([simple(1)]) as r:
             lane = tr.start_task(r.repo, r.run, 1)
@@ -1062,14 +745,11 @@ class FixRound2Tests(unittest.TestCase):
             tr.block_task(r.repo, r.run, 1, "stuck")
             res = tr.restart_task(r.repo, r.run, 1)
             self.assertTrue(res["saved"])
-            self.assertEqual(res["kept_branch"], "temper/%s/task-1-attempt-1" % r.run)
-            self.assertEqual(g(r.repo, "rev-parse", res["kept_branch"]).strip(), sha)
+            self.assertIsNone(res["kept_branch"])  # no lane branch: the commits stay on the run branch
+            self.assertEqual(res["commits_on_branch"], [sha[:7]])
             self.assertIn(sha[:7], events(r.repo, r.run, "ruling")[-1]["summary"])
             st = lane_of(r, 1)
             self.assertEqual((st["status"], st["attempt"], st["rounds"]), ("pending", 2, 1))
-            # a fresh orphan sweep leaves the kept attempt alone
-            tr.resume(r.repo, r.run)
-            self.assertEqual(g(r.repo, "rev-parse", res["kept_branch"]).strip(), sha)
 
     def test_restart_resets_limits_only_with_a_ruling(self):
         with Run([simple(1)]) as r:
@@ -1082,46 +762,6 @@ class FixRound2Tests(unittest.TestCase):
             self.assertTrue(res["limits_reset"])
             self.assertEqual(lane_of(r, 1)["dispatch_failures"], 0)
             self.assertEqual(events(r.repo, r.run, "ruling")[-1]["summary"], "user: try again from scratch")
-
-    def test_land_waits_while_a_clean_task_is_reopened(self):
-        shared = "1\n2\n3\n4\n5\n6\n7\n8\n"
-        with Run([simple(1), simple(2), simple(3)], files={"shared.txt": shared}) as r:
-            for n in (1, 2, 3):
-                tr.start_task(r.repo, r.run, n)
-            r.do(1, {"shared.txt": shared.replace("2\n", "2a\n")})
-            r.do(2, {"shared.txt": shared.replace("5\n", "5b\n")})
-            r.do(3, {"f3.txt": "three\n"})
-            for n in (1, 2, 3):
-                tr.finish_task(r.repo, r.run, n)
-            res = tr.land(r.repo, r.run)["landed"]
-            self.assertEqual([(x["task"], x["landed"]) for x in res], [(1, True), (2, True)])  # 3 not in this pass
-            self.assertTrue(res[1]["reopened"])
-            self.assertEqual(g(r.repo, "status", "--porcelain"), "")
-            again = tr.land(r.repo, r.run)["landed"]
-            self.assertEqual(again, [{"task": 3, "landed": False, "waiting": "task 2 reopened"}])
-            tr.reviewed(r.repo, r.run, 2, 1, 0)  # acceptance passed after landing; re-review clean
-            self.assertEqual([x["task"] for x in tr.land(r.repo, r.run)["landed"]], [3])
-
-    def test_conflict_rerun_keeps_the_old_attempt_reachable(self):
-        with Run([simple(1), simple(2)], files={"shared.txt": "x\n"}) as r:
-            tr.start_task(r.repo, r.run, 1)
-            tr.start_task(r.repo, r.run, 2)
-            r.do(1, {"shared.txt": "from one\n"})
-            c2 = r.do(2, {"shared.txt": "from two\n"})["sha"]
-            tr.finish_task(r.repo, r.run, 1)
-            tr.finish_task(r.repo, r.run, 2)
-            res = tr.land(r.repo, r.run)["landed"]
-            self.assertEqual(res[1]["kept_branch"], "temper/%s/task-2-attempt-1" % r.run)
-            self.assertEqual(g(r.repo, "rev-parse", res[1]["kept_branch"]).strip(), c2)
-
-    def test_orphan_sweep_skips_blocked_lanes(self):
-        with Run([simple(1)]) as r:
-            lane = tr.start_task(r.repo, r.run, 1)
-            r.do(1, {"f1.txt": "one\n"})
-            tr.block_task(r.repo, r.run, 1, "stuck")
-            res = tr.resume(r.repo, r.run)
-            self.assertEqual(res["orphans_removed"], [])
-            self.assertTrue(os.path.isdir(lane["path"]))
 
     def test_init_refuses_init_default_branch_and_the_upstream_default(self):
         with temp_git_repo() as repo:
@@ -1143,38 +783,6 @@ class FixRound2Tests(unittest.TestCase):
             self.assertIn("default branch", str(cm.exception))
             g(repo, "switch", "-q", "-c", "temper/x")
             self.assertEqual(tr.init_run(repo, run, "docs/plan.md")["branch"], "temper/x")
-
-
-class FinalCheckTests(unittest.TestCase):
-    def _conflicting(self, r):
-        tr.start_task(r.repo, r.run, 1)
-        l2 = tr.start_task(r.repo, r.run, 2)
-        r.do(1, {"shared.txt": "from one\n"})
-        c2 = r.do(2, {"shared.txt": "from two\n"})["sha"]
-        tr.finish_task(r.repo, r.run, 1)
-        tr.finish_task(r.repo, r.run, 2)
-        return l2, c2
-
-    def test_conflict_rerun_saves_untracked_lane_files(self):
-        with Run([simple(1), simple(2)], files={"shared.txt": "x\n"}) as r:
-            l2, _ = self._conflicting(r)
-            write(os.path.join(l2["path"], "notes.txt"), "worker scratch\n")  # untracked, survives the abort
-            res = tr.land(r.repo, r.run)["landed"]
-            self.assertEqual(res[1]["action"], "rerun")
-            self.assertTrue(res[1]["saved"])
-            with open(os.path.join(r.repo, res[1]["saved"])) as fh:
-                self.assertIn("worker scratch", fh.read())
-
-    def test_attempt_branch_name_clash_fails_loudly(self):
-        with Run([simple(1), simple(2)], files={"shared.txt": "x\n"}) as r:
-            _, c2 = self._conflicting(r)
-            clash = "temper/%s/task-2-attempt-1" % r.run
-            g(r.repo, "branch", clash, r.base)
-            with self.assertRaises(tr.RunError) as cm:
-                tr.land(r.repo, r.run)
-            self.assertIn("git branch -m %s" % clash, str(cm.exception))
-            self.assertEqual(g(r.repo, "rev-parse", clash).strip(), r.base)  # not overwritten
-            self.assertEqual(g(r.repo, "rev-parse", "temper/%s/task-2" % r.run).strip(), c2)
 
 
 def _style(loc, quote, summary):
@@ -1472,22 +1080,14 @@ class FinalReviewRound1Tests(unittest.TestCase):
 
     def test_amend_plan_cli_refuses_dropping_a_started_task(self):
         with Run([simple(1), simple(2)]) as r:
-            tr.start_task(r.repo, r.run, 2)
-            write(os.path.join(r.repo, "docs/plan.md"), plan_text([simple(1)]))
-            g(r.repo, "commit", "-q", "-am", "docs: drop task 2")
+            tr.start_task(r.repo, r.run, 1)
+            write(os.path.join(r.repo, "docs/plan.md"), plan_text([simple(2)]))
+            g(r.repo, "commit", "-q", "-am", "docs: drop task 1")
             proc = subprocess.run([sys.executable, tr.__file__, "--repo", r.repo, "amend-plan", r.run,
-                                   "--plan", "docs/plan.md", "--ruling", "drop 2"],
+                                   "--plan", "docs/plan.md", "--ruling", "drop 1"],
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
             self.assertEqual(proc.returncode, 2)
-            self.assertIn("drops task(s) 2", proc.stderr)
-
-    def test_hotspots_come_from_the_config_at_the_base_too(self):
-        with Run([simple(1), simple(2)], files={"temper.toml": 'hotspots = ["f1.txt"]\n'},
-                 hotspots=["extra/**"]) as r:
-            with open(os.path.join(temper_record.run_dir(r.run, r.repo), "state.json"), encoding="utf-8") as fh:
-                st = json.load(fh)
-            self.assertEqual(st["hotspots"], ["f1.txt", "extra/**"])
-            self.assertEqual(tr.next_tasks(r.repo, r.run)["start"], [1])  # the hotspot task runs alone
+            self.assertIn("drops task(s) 1", proc.stderr)
 
     def test_status_reads_test_command_ci_and_explain_from_the_approved_base(self):
         cfg = 'test_command = "make test"\nci = ["make lint"]\nexplain = "never"\n'
@@ -1513,7 +1113,7 @@ class FinalReviewRound1Tests(unittest.TestCase):
             run = temper_record.new_run("follow", cwd=repo)
             temper_record.append_event(run, {"ev": "run.start", "gear": 2, "class": "follow-up",
                                              "harness": "claude"}, cwd=repo)
-            tr.init_run(repo, run, "docs/plan.md", lanes=1, gear=2)
+            tr.init_run(repo, run, "docs/plan.md", gear=2)
             self.assertEqual(tr.status(repo, run)["merge_base"], mb)
             self.assertNotEqual(tr.status(repo, run)["base"], mb)
             verdict = {"findings": [{"location": "earlier.py:2", "evidence": {"quote": "return None  # bug",
@@ -1615,7 +1215,7 @@ class FinalReviewRound1Tests(unittest.TestCase):
             g(repo, "commit", "-q", "-m", "plan")
             g(repo, "switch", "-q", "-c", "run-branch")
             run = temper_record.new_run("adopt", cwd=repo)
-            tr.init_run(repo, run, plan, lanes=1)
+            tr.init_run(repo, run, plan)
             write(os.path.join(repo, plan), plan_text([simple(1, acceptance=["true"])]))
             g(repo, "commit", "-q", "-am", "loosen acceptance")
             tr.resume(repo, run)

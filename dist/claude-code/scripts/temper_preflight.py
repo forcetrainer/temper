@@ -183,11 +183,11 @@ def probe_worktrees(repo, git):
         if rc != 0:
             return _result("worktrees", False, _first_line(err) or "worktree add failed",
                            "allow `git worktree add` and `git worktree remove` for this "
-                           "session (under a sandbox they must run outside it); lanes run serially until then")
+                           "session (under a sandbox they must run outside it); side-by-side workers are unavailable until then")
         rc, _, err = git(repo, ["worktree", "remove", "--force", path], timeout=LOCAL_TIMEOUT)
         if rc != 0:
             return _result("worktrees", False, _first_line(err) or "worktree remove failed",
-                           "allow `git worktree remove` for this session; lanes run serially until then")
+                           "allow `git worktree remove` for this session; side-by-side workers are unavailable until then")
         return _result("worktrees", True, "scratch worktree added and removed")
     finally:
         git(repo, ["worktree", "remove", "--force", path], timeout=LOCAL_TIMEOUT)
@@ -291,7 +291,7 @@ def run_preflight(repo, branch=None, remote="origin", reviewer_cmd=None,
     """Run every probe; return a dict:
       probes: list of {name, status, detail, fix}
       stop: True if the run must stop before any work (with `stop_fixes`)
-      serial: True if worktrees are unavailable (lanes run serially)
+      serial: True if worktrees are unavailable (side-by-side workers are unavailable)
       alerts: list of probe names (gh, push) to alert on; work continues locally
       stale_base: True if fetching from the remote failed
       reviewer_run: False when the second-family reviewer is "not run"

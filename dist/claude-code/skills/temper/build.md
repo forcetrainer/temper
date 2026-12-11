@@ -11,7 +11,7 @@ From approval (gate 1, gear 2's amendment, or "go" for gear 1) to the PR. You ar
 1. The working tree must be clean: the approved spec or amendment is committed (the **approval commit**).
 2. Write the source (the issue or PR number, or the request) to `<root>/.temper/runs/<run>/source.txt`, then `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_run.py" --repo <checkout> run-start <run> --gear <1|2|3> --class <feature|bug|follow-up|spike> --harness claude-code --source-file <root>/.temper/runs/<run>/source.txt --spec <spec path>` (one `--spec` per spec). Always start a run with `run-start`: it runs preflight, pins a model and effort for each tier, records `run.start`, and turns on the tamper gate for landing.
    - If it returns a `stop`, the environment is broken: tell the user the condition and the exact fix it names (stop list item 4), and wait.
-   - `serial: true` means worktrees are unavailable: pass `--no-worktrees "<reason>"` to `init` below.
+   - `serial: true` means worktrees are unavailable: side-by-side workers cannot be used (BU5.5); tasks run one at a time anyway.
    - `alerts` (gh or push failing): tell the user; work continues locally; issues stay staged; at the end they get the exact push and PR commands. The script has already recorded these alerts.
    - Keep the `models` it returns: each dispatch uses the model and effort pinned for its tier.
    - When a probe needs a permission, request it through the harness for that one command, never by bypassing it.
@@ -29,7 +29,7 @@ Before gate 1 (or at go, for gear 1), run `python3 "${CLAUDE_PLUGIN_ROOT}/script
 
 **Gears 1 and 2 (no plan file).** Write a one-task plan in the same format at `<checkout>/.temper/plan-<run>.md`. It is ignored by git and never committed; it only feeds the scripts. Its **Spec** names the amended sections (gear 2), or reads `none (gear 1)` for gear 1; **Tests** carry the spec review's test cases (gear 2) or the bug's reproduction; **Acceptance** is the touched tests plus the full suite (gear 1), or the amendment's checks plus the full suite (gear 2).
 
-Then: `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_run.py" --repo <checkout> init <run> --plan <plan> --gear <1|2|3>`, adding `--lanes 1` for gears 1 and 2, `--no-worktrees "<reason>"` when preflight said serial, and `--hotspot <glob>` for any extra hotspot (`hotspots` in `temper.toml` at the approved base are read too). Never pass `--no-accept-gate`: with the gate on, a task commit needs a passing acceptance run on exactly the tree being committed.
+Then: `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_run.py" --repo <checkout> init <run> --plan <plan> --gear <1|2|3>`. Never pass `--no-accept-gate`: with the gate on, a task commit needs a passing acceptance run on exactly the tree being committed.
 
 **The plan is pinned.** `init` copies the plan into the run record and records its sha256; `accept`, `next`, `start` and the scheduler read only that copy. Editing the plan file changes nothing until you re-pin it with `amend-plan` (section 4, step 5).
 
@@ -37,8 +37,8 @@ Then: `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_run.py" --repo <checkout> i
 
 Repeat until `next` says `done`, or a stop:
 
-1. `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_run.py" --repo <checkout> next <run>`. It lists tasks that may `start` now, `reopened` tasks, and a `stop` when only tasks behind an open blocker remain (stop list item 3).
-2. For each task to start: `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_run.py" --repo <checkout> start <run> <n>`. It returns the lane `path` and its start commit (`base`). Lanes run in parallel up to the run's limit; the scheduler handles overlaps and hotspots.
+1. `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_run.py" --repo <checkout> next <run>`. It names the next task to `start` (the first in plan order whose Depends are finished), lists `reopened` tasks, and a `stop` when only tasks behind an open blocker remain (stop list item 3).
+2. For each task to start: `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_run.py" --repo <checkout> start <run> <n>`. It returns the run checkout as `path` and its start commit (`base`); no worktree is created.
 3. **Brief** (create the folder first):
    - gears 2 and 3: `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_brief.py" task <plan> <n> --run <run> --repo <checkout> --out <root>/.temper/briefs/<run>/task-<n>.md`;
    - gear 1: write the goal and the user's request to `<root>/.temper/runs/<run>/goal.txt` and `<root>/.temper/runs/<run>/request.txt`, then `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_brief.py" adhoc --gear 1 --goal-file <root>/.temper/runs/<run>/goal.txt --request-file <root>/.temper/runs/<run>/request.txt --file <path> --acceptance "<command>" --run <run> --repo <checkout> --out <root>/.temper/briefs/<run>/task-1.md`. It needs no spec section; it quotes the request, files, constraints and standing rules.

@@ -458,7 +458,7 @@ class TaskLoopTests(unittest.TestCase):
     def start(self, f, files=None, gate=None):
         g(f.repo, "switch", "-q", "-c", "run-branch")
         run = temper_record.new_run("loop", cwd=f.repo)
-        tr.init_run(f.repo, run, "docs/temper/plans/plan.md", lanes=1, tamper_gate=gate)
+        tr.init_run(f.repo, run, "docs/temper/plans/plan.md", tamper_gate=gate)
         lane = tr.start_task(f.repo, run, 1)
         for name, text in (files or {}).items():
             write(os.path.join(lane["path"], name), text)
@@ -595,7 +595,7 @@ class TaskLoopTests(unittest.TestCase):
             g(f.repo, "switch", "-q", "-c", "run-branch")
             run = temper_record.new_run("loop", cwd=f.repo)
             tr.start_run(f.repo, run, 3, "feature", "claude-code", preflight=RunStartTests().fake_preflight())
-            tr.init_run(f.repo, run, "docs/temper/plans/plan.md", lanes=1)
+            tr.init_run(f.repo, run, "docs/temper/plans/plan.md")
             tr.start_task(f.repo, run, 1)
             lane = tr.status(f.repo, run)["tasks"]["1"]
             write(os.path.join(lane["path"], "src/alpha/two.py"), "x = 2\n")
@@ -714,7 +714,7 @@ class PinnedPlanBriefTests(unittest.TestCase):
         with Fixture() as f:
             g(f.repo, "switch", "-q", "-c", "run-branch")
             run = temper_record.new_run("pin", cwd=f.repo)
-            tr.init_run(f.repo, run, "docs/temper/plans/plan.md", lanes=1)
+            tr.init_run(f.repo, run, "docs/temper/plans/plan.md")
             plan = os.path.join(f.repo, "docs/temper/plans/plan.md")
             with open(plan, encoding="utf-8") as fh:
                 text = fh.read()
