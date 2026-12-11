@@ -1,6 +1,6 @@
 # harness
 
-**Owns:** packaging, model routing, setup, preflight, per-harness differences. **Paths:** `src/**`, `!src/skills/**`, `!src/agents/**`, `src/skills/setup/**`, `build/`, `scripts/temper_models.py`, `scripts/temper_preflight.py`, `scripts/temper_setup.py`, `dist/**`.
+**Owns:** packaging, model routing, setup, preflight, per-harness differences. **Paths:** `src/**`, `!src/skills/**`, `!src/agents/**`, `src/skills/setup/**`, `build/`, `scripts/temper_models.py`, `scripts/temper_preflight.py`, `scripts/temper_setup.py`, `dist/**`, `.claude-plugin/**`, `.agents/plugins/**`.
 **Links:** [build](build.md), [docs-model](docs-model.md) (adoption, security file), [records](records.md), [index](index.md) (X1–X5).
 
 ## HA1. Packaging
@@ -9,6 +9,7 @@
 2. Shared scripts (`scripts/`) are identical for both harnesses. Both plugins ship temper's `scripts/*.py`, `schemas/*.json` and `models.toml`; skills reach them through per-harness command paths (Claude Code `${CLAUDE_PLUGIN_ROOT}/scripts`; Codex `"$SKILL_DIR/../../scripts"`). Codex agents install as `temper-<name>`.
 3. Both harnesses are first-class: every flow step works on each, or the difference is listed in HA6.
 4. **Codex agents and rules are not plugin components** (HA6): `build/generate.py` emits them as TOML agent files and `.rules` files under `dist/codex/`, and `setup` installs them into the project's `.codex/agents/` and rules location, after showing the user what it will add.
+5. **Distribution.** The repo is its own marketplace for both harnesses: `.claude-plugin/marketplace.json` (Claude Code) and `.agents/plugins/marketplace.json` (Codex), each with one `temper` entry whose source is the plugin's `dist/` folder (`git-subdir`) at the latest release's tag. Adding the marketplace installs the latest release, never `main`. A release is a tag `v<version>`, where `<version>` is `[plugin] version` in `src/harness.toml` (the generator copies it into both plugin manifests), with a GitHub release; both entries name that tag. A test fails when an entry's tag, folder or plugin name disagrees with `src/harness.toml`.
 
 ## HA2. Commands
 

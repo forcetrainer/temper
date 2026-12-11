@@ -1,0 +1,21 @@
+{
+  "name": "temper",
+  "owner": {
+    "name": "forcetrainer"
+  },
+  "metadata": {
+    "description": "temper: from request to reviewed PR, with two human gates."
+  },
+  "plugins": [
+    {
+      "name": "temper",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/forcetrainer/temper.git",
+        "path": "dist/claude-code",
+        "ref": "v0.1.0"
+      },
+      "description": "A lighter agent workflow for Claude Code and Codex: from request to reviewed PR, with two human gates."
+    }
+  ]
+}

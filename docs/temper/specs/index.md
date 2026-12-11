@@ -11,7 +11,7 @@ temper is a Claude Code and Codex CLI plugin. It takes a request to a reviewed p
 | [review](review.md) | Reviewer contracts, evidence gate, disposition, caps, spec review, plan review, final review, security pass, second-family reviewer, tamper scan | `scripts/temper_dispose.py`, `scripts/temper_tamper.py`, `src/agents/**`, `!src/agents/worker*`, `!src/agents/gap-finder*`, `schemas/verdict.json` |
 | [docs-model](docs-model.md) | Living specs, ownership headers, the index, glossary, spec lint, doc-sync, constraints, security file, approval classes, adoption | `scripts/temper_lint.py`, `scripts/temper_memory.py` |
 | [records](records.md) | Live log, compact run record, event schema, export | `scripts/temper_record.py`, `scripts/temper_audit.py`, `schemas/event.json`, `src/skills/export/**` |
-| [harness](harness.md) | Packaging, model routing, setup, preflight, per-harness differences | `src/**`, `!src/skills/**`, `!src/agents/**`, `src/skills/setup/**`, `build/`, `scripts/temper_models.py`, `scripts/temper_preflight.py`, `scripts/temper_setup.py`, `dist/**` |
+| [harness](harness.md) | Packaging, model routing, setup, preflight, per-harness differences | `src/**`, `!src/skills/**`, `!src/agents/**`, `src/skills/setup/**`, `build/`, `scripts/temper_models.py`, `scripts/temper_preflight.py`, `scripts/temper_setup.py`, `dist/**`, `.claude-plugin/**`, `.agents/plugins/**` |
 
 Terms: [GLOSSARY](GLOSSARY.md).
 
