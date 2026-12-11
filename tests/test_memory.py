@@ -211,13 +211,17 @@ class CheckTest(MemoryTestCase):
         self.assertEqual(tm.render_constraints(tm.parse_constraints(text)), text)
 
 
-class TitledFileTest(MemoryTestCase):
-    """Setup scaffolds a file holding only a title: it is empty, not an error."""
+class FileWritingTestCase(MemoryTestCase):
+    """Shared helper. Holds no tests, so subclasses don't run the tests twice."""
 
     def write(self, text):
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
         with open(self.path, "w", encoding="utf-8") as fh:
             fh.write(text)
+
+
+class TitledFileTest(FileWritingTestCase):
+    """Setup scaffolds a file holding only a title: it is empty, not an error."""
 
     def test_title_and_no_entries_is_empty_and_checks_clean(self):
         self.write("# Constraints\n")
@@ -292,7 +296,7 @@ class CliTest(MemoryTestCase):
 
 
 
-class MissingOrEmptiedFileTest(TitledFileTest):
+class MissingOrEmptiedFileTest(FileWritingTestCase):
     """Final review round 1: a missing or emptied file is checked against the markers too."""
 
     def test_deleted_file_with_marked_entries_is_a_direct_edit(self):

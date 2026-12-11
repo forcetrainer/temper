@@ -12,6 +12,29 @@ import subprocess
 import tempfile
 
 
+def _use_direct_git():
+    """Put git's own binary first on PATH for the tests and the scripts they start.
+
+    On macOS, /usr/bin/git is a shim that looks up the developer tools on every
+    call, which nearly doubles the cost of each of the suite's many thousands
+    of git calls. The same git, called directly, skips that. Elsewhere this
+    changes nothing.
+    """
+    try:
+        exec_path = subprocess.run(["git", "--exec-path"], stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True).stdout.strip()
+    except OSError:
+        return
+    found = shutil.which("git")
+    direct = os.path.join(exec_path, "git")
+    if exec_path and found and os.path.isfile(direct) and \
+            os.path.realpath(found) != os.path.realpath(direct):
+        os.environ["PATH"] = exec_path + os.pathsep + os.environ.get("PATH", "")
+
+
+_use_direct_git()
+
+
 def _git(repo, *args):
     subprocess.run(
         ["git", *args],

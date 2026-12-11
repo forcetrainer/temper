@@ -136,7 +136,9 @@ class TamperTests(unittest.TestCase):
         self.assertIn("git rev-parse", proc.stderr)
 
 
-class TamperFixRoundTests(unittest.TestCase):
+class TamperFixRoundBase(unittest.TestCase):
+    """Shared fixture. Holds no tests, so subclasses don't run the tests twice."""
+
     def setUp(self):
         self.cm = temp_git_repo()
         self.repo = self.cm.__enter__()
@@ -161,6 +163,8 @@ class TamperFixRoundTests(unittest.TestCase):
     def scan(self, **kw):
         return temper_tamper.scan(self.repo, self.base, "HEAD", **kw)
 
+
+class TamperFixRoundTests(TamperFixRoundBase):
     def test_more_skip_markers(self):
         cases = [("tests/test_x.py", "def test_a(self):", "@pytest.mark.skipif(True, reason='x')\n    def test_a(self):"),
                  ("tests/test_x.py", "def test_a(self):", "@unittest.expectedFailure\n    def test_a(self):"),
@@ -284,7 +288,7 @@ PARAM_OLD = (
 JS_OLD = "describe('m', () => {\nit('adds', () => {\n  expect(add(1, 2)).toBe(3);\n});\n});\n"
 
 
-class TamperFixRound2Tests(TamperFixRoundTests):
+class TamperFixRound2Tests(TamperFixRoundBase):
     """Reuses the round-1 fixture and helpers (its inherited tests run again, harmlessly)."""
 
     def test_r2_one_line_jest_edit(self):
@@ -334,7 +338,7 @@ class TamperFixRound2Tests(TamperFixRoundTests):
         self.assertEqual([(f["kind"], f["path"]) for f in self.scan()["flags"]], [("deleted-test", name)])
 
 
-class TamperFollowOnTests(TamperFixRoundTests):
+class TamperFollowOnTests(TamperFixRoundBase):
     def test_f_gitattributes_cannot_hide_test_edits(self):
         write(self.repo, ".gitattributes", "tests/* -diff\n")
         self.base = commit(self.repo)

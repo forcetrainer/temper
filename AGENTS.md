@@ -27,6 +27,8 @@ python3 -m unittest discover -s tests
 ```
 
 Run this from the repo root. It must exit 0 before any change is considered done.
+`python3 tests/parallel.py` runs the same tests with one process per file,
+several at once, in about a quarter of the time.
 
 ## Conventions
 

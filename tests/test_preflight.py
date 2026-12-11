@@ -362,10 +362,10 @@ class HardeningTests(unittest.TestCase):
         for x in (d, d2, empty):
             self.addCleanup(shutil.rmtree, x, True)
         with mock.patch.dict(os.environ, {"PATH": d + os.pathsep + d2}):
-            rc, _, err = pf.run_git(tempfile.gettempdir(), ["status"], 1)
+            rc, _, err = pf.run_git(tempfile.gettempdir(), ["status"], 0.2)
             self.assertEqual(rc, 124)
             self.assertIn("timed out", err)
-            rc, _, err = pf.run_gh(tempfile.gettempdir(), ["api", "user"], 1)
+            rc, _, err = pf.run_gh(tempfile.gettempdir(), ["api", "user"], 0.2)
             self.assertEqual(rc, 124)
         with mock.patch.dict(os.environ, {"PATH": empty}):
             rc, _, err = pf.run_git(tempfile.gettempdir(), ["status"])
