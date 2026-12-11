@@ -26,18 +26,19 @@ Removal only: no task adds machinery beyond the `finish` gate and its event, whi
 
 ## Task 2: Finishing replaces landing
 
-- **Goal:** `finish` is a task's last step: it refuses unless the run checkout is clean, the task has commits, and (with the tamper gate on) the latest commit has a clean tamper scan or a `tamper-ack`; it records a `finish` event. Remove `land` and its helpers, patch-ids, the reopened and replan states, `hold` and `release`, attempt-branch retiring and orphan-lane sweeping. Resume keeps saving and clearing uncommitted edits in the run checkout and aborting a half-done merge or cherry-pick; finished tasks stay finished; an unfinished task resumes from its last commit. The event schema gains `finish` (task) and loses `land`; the compact record's task line says whether it finished.
+- **Goal:** `finish` is a task's last step: it refuses unless the run checkout is clean, the task has commits, and (with the tamper gate on) the latest commit has a clean tamper scan or a `tamper-ack`; it records a `finish` event. Remove `land` and its helpers, patch-ids, the reopened and replan states, `hold` and `release`, attempt-branch retiring and orphan-lane sweeping. Resume keeps saving and clearing uncommitted edits in the run checkout and aborting a half-done merge or cherry-pick; finished tasks stay finished; an unfinished task resumes from its last commit. The event schema gains `finish` (task) and loses `land`; the compact record's task line says whether it finished; the shared fixture `tests/fixtures/live-8task.jsonl` swaps its `land` events for `finish`. The skill prompts stop naming `land`, `hold` and `release` (the redirect becomes prose; the orchestrator records `redirect` itself), because `test_prompts` checks every named subcommand exists; task 4 does the rest of the prose.
 - **Spec:** [build#BU6], [build#BU8], [flow#FL9], [review#RV2], [review#RV7], [review#RV8], [records#RC4], [records#RC5]
-- **Files:** `scripts/temper_run.py`, `scripts/temper_record.py`, `schemas/event.json`, `scripts/temper_pr.py`, `tests/test_run.py`, `tests/test_record_append.py`, `tests/test_record_compact.py`, `tests/test_pr.py`, `tests/test_e2e.py`, `tests/test_brief.py`, `tests/fixtures/**`, `dist/**`
+- **Files:** `scripts/temper_run.py`, `scripts/temper_record.py`, `schemas/event.json`, `scripts/temper_pr.py`, `src/skills/temper/SKILL.md`, `src/skills/temper/build.md`, `tests/test_run.py`, `tests/test_record.py`, `tests/test_record_append.py`, `tests/test_record_compact.py`, `tests/test_pr.py`, `tests/test_e2e.py`, `tests/test_brief.py`, `tests/test_prompts.py`, `tests/test_audit.py`, `tests/fixtures/**`, `dist/**`
 - **Tests:**
   - `finish` on a task whose last commit has an open tamper flag refuses, naming `tamper` and `tamper-ack`; after `tamper-ack` it succeeds.
   - `finish` on a task with commits after its last scan refuses and names the scan command.
   - `finish` records `{"ev": "finish", "task": n}`; a `land` event is rejected by `append`.
   - resume after a crash with uncommitted edits saves them as a patch, clears the tree, keeps finished tasks finished, and resumes the running task.
-  - deleted: tests of landing, patch-id reopen, rebase conflicts, hold/release, orphan lanes, attempt branches, relanding on resume.
+  - deleted: tests of landing, patch-id reopen, rebase conflicts, hold/release (including the redirect event `hold` emitted), orphan lanes, attempt branches, relanding on resume.
+  - the generated prompts name no `land`, `hold <run>` or `release <run>` command.
 - **Acceptance:**
   ```
-  python3 -m unittest tests.test_run tests.test_record_append tests.test_record_compact tests.test_pr tests.test_e2e tests.test_brief
+  python3 -m unittest tests.test_run tests.test_record tests.test_record_append tests.test_record_compact tests.test_pr tests.test_e2e tests.test_brief tests.test_prompts tests.test_audit
   python3 build/generate.py --check
   python3 scripts/temper_run.py land x 2>&1 | grep -q "invalid choice"
   ```
