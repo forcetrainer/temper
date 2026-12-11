@@ -888,24 +888,26 @@ class DeclaredTestChangesTests(unittest.TestCase):
         self.assertEqual(flag["id"], self.scan()["flags"][0]["id"])
 
     def test_a_moved_line_keeps_its_id_and_changed_text_changes_it(self):
-        line = "LIMITS = compute(1)\n"
+        # RV8.3: the identity hashes the flag's unit (here test_b, whole) as it is at head,
+        # byte for byte: moving the unit within its file keeps it; any change to it doesn't.
+        test_b = "    def test_b(self):\n        self.assertEqual(sub(3, 1), 2)\n\n"
+        edited = test_b.replace("2)", "5)")
 
-        def removed_id(text_with_line):
-            write(self.repo, X, text_with_line)
-            self.base = commit(self.repo)
-            write(self.repo, X, DECL_OLD)
+        def flag_id_at(text):
+            write(self.repo, X, text)
             commit(self.repo)
             flags = self.scan()["flags"]
-            self.assertEqual(kinds({"flags": flags}), ["shared-test-code"])
+            self.reset()
+            self.assertEqual([(f["kind"], f["test"]) for f in flags], [("edited-assertion", "test_b")])
             return flags[0]["id"]
 
-        top = removed_id(DECL_OLD.replace("import unittest\n", "import unittest\n" + line))
-        bottom = removed_id(DECL_OLD + "\n" + line)
-        indented = removed_id(DECL_OLD + "\n" + line.replace(" = ", "  =   "))
-        other = removed_id(DECL_OLD + "\n" + line.replace("1", "2"))
-        self.assertEqual(top, bottom)
-        self.assertEqual(top, indented)  # whitespace is normalised
-        self.assertNotEqual(top, other)
+        in_place = flag_id_at(DECL_OLD.replace(test_b, edited))
+        moved = flag_id_at(DECL_OLD.replace(test_b, "").replace(TEST_A, edited + TEST_A))
+        spaced = flag_id_at(DECL_OLD.replace(test_b, edited.replace(", 5)", ",  5)")))
+        other = flag_id_at(DECL_OLD.replace(test_b, test_b.replace("2)", "6)")))
+        self.assertEqual(in_place, moved)
+        self.assertNotEqual(in_place, spaced)  # whitespace is part of the unit
+        self.assertNotEqual(in_place, other)
 
     # --- no --allow ----------------------------------------------------------
 
@@ -1144,6 +1146,192 @@ class FinalReviewFixTests(unittest.TestCase):
         flags = self.scan(test_changes=tc(rewrite=[rel + "::test_many"]))["flags"]
         self.assertEqual(flags, [])
         self.assertLess(time.time() - began, 5)
+
+
+UNIT_PY = (
+    "import unittest\n\n\n"
+    "def helper():\n    return 1\n\n\n"
+    "class T(unittest.TestCase):\n"
+    "    def test_a(self):\n"
+    "        self.assertEqual(1, 1)\n"
+    "        self.assertEqual(2, 2)\n\n"
+    "    def test_b(self):\n"
+    "        self.assertEqual(3, 3)\n"
+)
+
+
+class UnitIdentityTests(unittest.TestCase):
+    """RV8.3: a flag's identity hashes its whole unit as it is at head, byte for byte;
+    the loosened-threshold check judges a changed assertion against every candidate."""
+
+    def setUp(self):
+        self.cm = temp_git_repo()
+        self.repo = self.cm.__enter__()
+        self.addCleanup(self.cm.__exit__, None, None, None)
+        write(self.repo, "README.md", "x\n")
+        self.start = commit(self.repo, "start")
+
+    def flags(self, rel, base, head, **kw):
+        """Flags of base..head for one file, then back to the start."""
+        write(self.repo, rel, base)
+        base_sha = commit(self.repo)
+        write(self.repo, rel, head)
+        commit(self.repo)
+        flags = temper_tamper.scan(self.repo, base_sha, "HEAD", **kw)["flags"]
+        _git(self.repo, "reset", "-q", "--hard", self.start)
+        return flags
+
+    def ids(self, rel, base, head, **kw):
+        return [(f["kind"], f["test"], f["id"]) for f in self.flags(rel, base, head, **kw)]
+
+    def test_issue_16_an_unchanged_test_keeps_its_ids_and_any_change_to_it_changes_them(self):
+        rel = "tests/test_u.py"
+        acked = UNIT_PY.replace("(1, 1)", "(1, 10)").replace("(2, 2)", "(2, 20)")
+        first = self.ids(rel, UNIT_PY, acked)
+        self.assertEqual([k[:2] for k in first], [("edited-assertion", "test_a")] * 2)
+        self.assertEqual(first[0], first[1])  # flags of one kind in one unit share an identity
+        # a later commit edits a different test in the same file: test_a's flags keep their ids
+        other = self.ids(rel, UNIT_PY, acked.replace("(3, 3)", "(3, 30)"))
+        self.assertEqual([k for k in other if k[1] == "test_a"], first)
+        # adding an assertion inside test_a changes its unit: both flags get a new identity
+        grown = self.ids(rel, UNIT_PY, acked.replace("(2, 20)\n", "(2, 20)\n        self.assertEqual(5, 5)\n"))
+        self.assertEqual(len(grown), 2)
+        self.assertFalse({k[2] for k in grown} & {k[2] for k in first})
+
+    def test_re_indenting_an_acked_line_changes_its_identity(self):
+        rel = "tests/test_u.py"
+        acked = UNIT_PY.replace("(1, 1)", "(1, 10)")
+        first = self.ids(rel, UNIT_PY, acked)
+        nested = acked.replace("        self.assertEqual(1, 10)\n",
+                               "        if True:\n            self.assertEqual(1, 10)\n")
+        again = self.ids(rel, UNIT_PY, nested)
+        self.assertEqual([k[:2] for k in again], [("edited-assertion", "test_a")])
+        self.assertNotEqual(first[0][2], again[0][2])
+
+    def test_moving_an_acked_edit_to_an_identical_line_changes_its_identity(self):
+        rel = "tests/test_u.py"
+        dup = UNIT_PY.replace("(1, 1)", "(2, 2)")
+        first = self.ids(rel, dup, dup.replace("(2, 2)", "(2, 20)", 1))
+        second = dup.replace("        self.assertEqual(2, 2)\n        self.assertEqual(2, 2)\n",
+                             "        self.assertEqual(2, 2)\n        self.assertEqual(2, 20)\n")
+        again = self.ids(rel, dup, second)
+        self.assertEqual([k[:2] for k in again], [("edited-assertion", "test_a")])
+        self.assertNotEqual(first[0][2], again[0][2])
+
+    def test_a_decoy_assertion_does_not_hide_a_loosened_threshold(self):
+        rel = "tests/test_d.py"
+        declared = tc(rewrite=[rel + "::test_a"])
+        base = "import unittest\n\n\nclass D(unittest.TestCase):\n    def test_a(self):\n" \
+               "        t = run()\n        self.assertLess(t, 5)\n"
+        head = base.replace("        self.assertLess(t, 5)\n",
+                            "        self.assertLess(t, 1)\n        self.assertLess(t, 50)\n")
+        self.assertEqual([f["kind"] for f in self.flags(rel, base, head, test_changes=declared)],
+                         ["loosened-threshold"])
+        multi = base.replace("self.assertLess(t, 5)\n", "self.assertLess(\n            t,\n            5)\n")
+        decoy = multi.replace("        self.assertLess(\n", "        self.assertLess(\n            t,\n"
+                                                           "            1)\n        self.assertLess(\n", 1)
+        for head in (multi.replace("    5)", "    50)"), decoy.replace("    5)", "    50)")):
+            with self.subTest(head=head):
+                self.assertEqual([f["kind"] for f in self.flags(rel, multi, head, test_changes=declared)],
+                                 ["loosened-threshold"])
+        # a tightened bound with a tighter decoy is still an ordinary declared rewrite
+        tight = base.replace("        self.assertLess(t, 5)\n",
+                             "        self.assertLess(t, 1)\n        self.assertLess(t, 4)\n")
+        self.assertEqual(self.flags(rel, base, tight, test_changes=declared), [])
+
+    def test_a_coverage_threshold_flag_is_identified_by_the_whole_config_file(self):
+        rel = "jest.config.js"
+        base = "module.exports = {\n  coverageThreshold: {\n    global: {\n      branches: 80,\n" \
+               "      lines: 90,\n    },\n  },\n};\n"
+        lowered = base.replace("      branches: 80,\n", "      branches: Math.min(80, 70),\n")
+        first = self.ids(rel, base, lowered)
+        self.assertEqual([k[0] for k in first], ["loosened-threshold"])
+        further = self.ids(rel, base, lowered.replace("70)", "60)"))
+        other_key = self.ids(rel, base, lowered.replace("lines: 90", "lines: 95"))
+        for later in (further, other_key):
+            self.assertEqual([k[0] for k in later], ["loosened-threshold"])
+            self.assertNotEqual(later[0][2], first[0][2])
+
+    def test_a_package_json_test_script_moved_to_another_hunk_keeps_a_whole_file_identity(self):
+        rel = "package.json"
+        filler = "".join('    "dep%d": "1",\n' % i for i in range(12))
+        base = '{\n  "scripts": {\n    "test": "jest"\n  },\n  "x": {\n' + filler + '    "y": "1"\n  }\n}\n'
+        moved = base.replace('    "test": "jest"\n', '    "build": "tsc"\n').replace(
+            '    "y": "1"\n', '    "y": "1"\n  },\n  "scripts2": {\n    "test": "jest --ci"\n')
+        first = self.ids(rel, base, moved)
+        self.assertEqual([k[0] for k in first], ["skipped-test"])
+        later = self.ids(rel, base, moved.replace("jest --ci", "jest --ci --bail"))
+        self.assertEqual([k[0] for k in later], ["skipped-test"])
+        self.assertNotEqual(first[0][2], later[0][2])
+
+    def test_a_decorator_change_above_a_test_or_a_marked_class_changes_the_identity(self):
+        rel = "tests/test_s.py"
+        base = "import pytest\n\n\n@pytest.mark.skipif(OLD, reason='x')\ndef test_a():\n    assert f() == 1\n"
+        edited = base.replace("== 1", "== 2")
+        first = self.ids(rel, base, edited)
+        self.assertEqual([k[:2] for k in first], [("edited-assertion", "test_a")])
+        skipped = self.ids(rel, base, edited.replace("@pytest.mark.skipif(OLD, reason='x')", "@pytest.mark.skip"))
+        self.assertEqual(sorted(k[:2] for k in skipped),
+                         [("edited-assertion", "test_a"), ("skipped-test", "test_a")])
+        self.assertNotIn(first[0][2], [k[2] for k in skipped])
+        # a class-level skip: its unit is the class it marks, whole
+        cls = "import unittest\n\n\nclass C(unittest.TestCase):\n    def test_c(self):\n        self.assertTrue(f())\n"
+        marked = cls.replace("class C", "@unittest.skip('later')\nclass C")
+        one = self.ids(rel, cls, marked)
+        self.assertEqual([k[0] for k in one], ["skipped-test"])
+        self.assertEqual(one, self.ids(rel, cls, marked + "\n\ndef helper():\n    return 1\n"))
+        self.assertNotEqual(one, self.ids(rel, cls, marked.replace("f())", "g())")))
+        js = "describe('d', () => {\n  it('x', () => {\n    expect(f()).toBe(1);\n  });\n});\n"
+        dskip = js.replace("describe(", "describe.skip(")
+        skips = lambda head: [k for k in self.ids("web/d.test.js", js, head) if k[0] == "skipped-test"]
+        one = skips(dskip)  # the describe line itself is shared code, flagged on its own
+        self.assertEqual(len(one), 1)
+        self.assertNotEqual(one, skips(dskip.replace("toBe(1)", "toBe(1); g()")))
+
+    def test_two_tests_with_the_same_name_use_the_whole_file(self):
+        rel = "tests/test_two.py"
+        base = "def test_dup():\n    assert f() == 1\n\n\ndef test_dup():\n    assert g() == 1\n\n\n" \
+               "def test_one():\n    assert h() == 1\n"
+        unrelated = "\n\ndef test_new():\n    assert True\n"
+        for old, new in (("f() == 1", "f() == 2"), ("g() == 1", "g() == 2"), ("h() == 1", "h() == 2")):
+            with self.subTest(old):
+                first = self.ids(rel, base, base.replace(old, new))
+                later = self.ids(rel, base, base.replace(old, new) + unrelated)
+                if old.startswith("h"):  # a single test: its own unit
+                    self.assertEqual(first, later)
+                else:  # either of two same-named tests: the whole file, so any change counts
+                    self.assertNotEqual(first, later)
+
+    def test_a_renamed_test_uses_the_whole_file(self):
+        rel = "tests/test_u.py"
+        renamed = UNIT_PY.replace("def test_a(", "def test_a2(")
+        first = self.ids(rel, UNIT_PY, renamed)
+        self.assertEqual([k[:2] for k in first], [("deleted-test", "test_a")])
+        later = self.ids(rel, UNIT_PY, renamed.replace("(1, 1)", "(1, 10)"))
+        self.assertEqual([k[:2] for k in later], [("deleted-test", "test_a")])
+        self.assertNotEqual(first, later)
+
+    def test_a_unit_moved_unchanged_within_its_file_keeps_its_identity(self):
+        rel = "tests/test_m.py"
+        big = "    def test_b(self):\n" + "".join("        self.assertTrue(b%d())\n" % i for i in range(8)) + "\n"
+        small = "    def test_a(self):\n        self.assertEqual(1, 1)\n\n"
+        head = "import unittest\n\n\nclass M(unittest.TestCase):\n"
+        base = head + small + big
+        edited = small.replace("(1, 1)", "(1, 10)")
+        first = self.ids(rel, base, head + edited + big)
+        moved = self.ids(rel, base, head + big + edited)
+        self.assertEqual([k[:2] for k in first], [("edited-assertion", "test_a")])
+        self.assertEqual(first, moved)
+
+    def test_identities_differ_from_the_earlier_line_based_ones(self):
+        import hashlib
+        rel = "tests/test_u.py"
+        flag = self.flags(rel, UNIT_PY, UNIT_PY.replace("(1, 1)", "(1, 10)"))[0]
+        old_text = "        self.assertEqual(1, 1)\n        self.assertEqual(1, 10)"
+        parts = ("edited-assertion", rel, "test_a", " ".join(old_text.split()), "T")
+        line_based = hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()[:16]
+        self.assertNotEqual(flag["id"], line_based)
+        self.assertRegex(flag["id"], r"^[0-9a-f]{16}$")
 
 
 if __name__ == "__main__":

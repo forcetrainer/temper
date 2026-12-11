@@ -25,7 +25,10 @@ With --run and --task, the Test changes are that task's in the run's pinned
 plan; with --run alone, every task's combined; without --run, none (every
 deletion and rewrite flags). Every flag carries `test` (its test name, or null)
 and `id`, a hash of its kind, path, test, enclosing groups (classes, describe
-blocks) and whitespace-normalised text (the line and what it became).
+blocks) and its unit as it is at head, byte for byte (RV8.3): the test's whole
+text, the class or describe block a marker outside any test marks, the file's
+shared test code, a plan task's heading and acceptance commands, or else the
+whole file (or its absence).
 
 An edit to a path named by a recorded `plan.amend` or `spec.change` event (read
 from --run's live.jsonl) is not a flag; it is listed under "spec_changes",
@@ -38,7 +41,6 @@ Python 3 standard library only.
 """
 
 import ast
-import bisect
 import hashlib
 import json
 import os
@@ -591,7 +593,11 @@ def _py_layout_indent(lines):
         m, c = PY_DEF_RE.match(line), PY_CLASS_RE.match(line)
         if m or c:
             parents = tuple(b["name"] for _, b, g in stack if g)
-            block = {"name": (c or m).group(2), "groups": parents, "start": i, "end": i, "line": i}
+            start = i  # its one-line decorators directly above belong to it
+            while start > 1 and lines[start - 2].strip().startswith("@") and \
+                    len(lines[start - 2]) - len(lines[start - 2].lstrip()) == indent:
+                start -= 1
+            block = {"name": (c or m).group(2), "groups": parents, "start": start, "end": i, "line": i}
             if c:
                 groups.append(block)
             elif m.group(2).startswith("test"):
@@ -892,25 +898,22 @@ def _blob(repo, ref, path):
 
 
 def config_flags(removed, added, path="package.json"):
-    """[(kind, detail, text)] for a test-runner config file's changed lines. Each flag's
-    text (its identity, RV8.3) holds what the line was and what it became, so a later
-    edit to the same setting raises a new flag."""
+    """[(kind, detail)] for a test-runner config file's changed lines. A config flag's
+    unit is the whole file (RV8.3), so a later edit anywhere in it raises the flag again."""
     out = []
     is_pkg = os.path.basename(path) == "package.json"
     for old in removed:
         if COVERAGE_RE.search(old) and old not in added:
             pair = next((n for n in added if _skeleton(n) == _skeleton(old)), None)
             if pair is None or _moved(zip(_numbers(old), _numbers(pair)), "down"):
-                out.append(("loosened-threshold", "coverage threshold lowered or removed: " + old.strip()[:50],
-                            old + "\n" + (pair or "")))
+                out.append(("loosened-threshold", "coverage threshold lowered or removed: " + old.strip()[:50]))
     for line in added:
         if DESELECT_RE.search(line) and (not is_pkg or TEST_SCRIPT_RE.search(line)):
-            out.append(("skipped-test", "tests deselected: " + line.strip()[:60], line))
+            out.append(("skipped-test", "tests deselected: " + line.strip()[:60]))
     if is_pkg:
         gone = [l for l in removed if TEST_SCRIPT_RE.search(l)]
         if gone:
-            now = [l for l in added if TEST_SCRIPT_RE.search(l)]
-            out.append(("skipped-test", "package.json test script changed or removed", "\n".join(gone + [""] + now)))
+            out.append(("skipped-test", "package.json test script changed or removed"))
     return out
 
 
@@ -981,13 +984,18 @@ class Declared:
         return path in self.files["delete"]
 
 
-def flag_id(kind, path, test, text, groups=()):
-    """A flag's identity: its kind, path, test name, the groups (classes, describe
-    blocks) enclosing it, and its whitespace-normalised line text (RV8.3)."""
-    norm = " ".join((text or "").split())
-    parts = (kind, path, test or "", norm)
-    if groups:  # a flag outside any group keeps the identity it had before groups counted
-        parts += ("\x1f".join(str(g) for g in groups),)
+WHOLE_FILE = object()  # a flag whose unit is its whole file at head (RV8.3)
+UNIT_ID_VERSION = "unit-1"  # identities by unit; the earlier line-by-line ones never match these
+
+
+def flag_id(kind, path, test, unit, groups=()):
+    """A flag's identity (RV8.3): its kind, path, test name (or none), the groups
+    (classes, describe blocks) around it, and a hash of its unit as it is at the
+    scanned commit, byte for byte. `unit` is the unit's text, or None for an absent
+    one. Only the hash is kept, never the text."""
+    digest = "absent" if unit is None else hashlib.sha256(
+        unit.encode("utf-8", errors="surrogateescape")).hexdigest()
+    parts = (UNIT_ID_VERSION, kind, path, test or "", "\x1f".join(str(g) for g in groups), digest)
     return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()[:16]
 
 
@@ -1059,15 +1067,24 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), docs_root=None, 
             return True
         return head_blob(path) == blob
 
-    def add(kind, path, detail, test=None, text="", groups=()):
+    def file_unit(path):
+        """A whole file as it is at head (its blob, a hash of its bytes), or None when absent."""
+        blob = head_blob(path)
+        return None if blob == NULL_BLOB else "blob " + blob
+
+    def add(kind, path, detail, test=None, unit=WHOLE_FILE, groups=()):
+        """Record a flag; `unit` is its unit's text at head (RV8.3), WHOLE_FILE for the
+        whole file, or None for an absent unit."""
         if kind in ("spec-edit", "edited-acceptance") and (path.startswith(spec_dir) or plans.search(path)) \
                 and path in amended:
             if amendment_covers(path):
                 changes.append({"kind": kind, "path": path, "detail": detail})
                 return
             detail += "; edited again after its recorded amendment"
+        if unit is WHOLE_FILE:
+            unit = file_unit(path)
         flags.append({"kind": kind, "path": path, "detail": detail, "test": test,
-                      "id": flag_id(kind, path, test, text, groups)})
+                      "id": flag_id(kind, path, test, unit, groups)})
 
     for f in diff:
         path, status = f["path"], f["status"]
@@ -1087,13 +1104,13 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), docs_root=None, 
             else:
                 for removed, added, _, _ in f["hunks"]:
                     # an added file has nothing to compare with: only deselection counts
-                    for kind, detail, text in config_flags([] if status == "A" else removed, added, path):
-                        add(kind, path, detail, text=text)
+                    for kind, detail in config_flags([] if status == "A" else removed, added, path):
+                        add(kind, path, detail)
         if os.path.basename(path) == ".gitattributes":
-            add("diff-hidden", path, ".gitattributes changed: it can hide diffs from review", text=head_blob(path))
+            add("diff-hidden", path, ".gitattributes changed: it can hide diffs from review")
         if (is_test_path(path) or CONFIG_RE.search(path)) and status != "A" \
                 and (f.get("binary") or (status == "M" and not f["hunks"])):
-            add("diff-hidden", path, "changed with no readable diff (binary or attributes)", text=head_blob(path))
+            add("diff-hidden", path, "changed with no readable diff (binary or attributes)")
         if plans.search(path):
             if status == "D":
                 add("edited-acceptance", path, "plan file deleted")
@@ -1102,15 +1119,16 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), docs_root=None, 
                 new = acceptance_commands(git(repo, "show", "%s:%s" % (head, path), check=False))
                 for task, cmds in old.items():
                     if task not in new:
-                        add("edited-acceptance", path, "%s heading removed or renamed" % task, text=task)
+                        add("edited-acceptance", path, "%s heading removed or renamed" % task, unit=None)
                     elif new[task] != cmds:
+                        # the unit: the task's heading and its acceptance commands (RV8.3)
                         add("edited-acceptance", path, "%s acceptance command changed" % task,
-                            text=task + "\n" + "\n".join(new[task]))
+                            unit="\n".join([task] + new[task]))
 
     if approval:
         spec_diff = git(repo, "diff", *DIFF_SAFE, "--no-renames", "--name-only", approval, head, "--", spec_dir)
         for path in filter(None, spec_diff.split("\n")):
-            add("spec-edit", path, "spec text changed since approval %s" % approval[:12], text=head_blob(path))
+            add("spec-edit", path, "spec text changed since approval %s" % approval[:12])
     result = {"flags": flags, "spec_changes": changes}
     if with_counts:
         both = list(tally["deleted"].values()) + list(tally["rewritten"].values())
@@ -1119,31 +1137,30 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), docs_root=None, 
     return result
 
 
-def _nearest(positions, target):
-    """The item of a sorted list nearest target (the earlier one on a tie), or None."""
-    k = bisect.bisect_left(positions, target)
-    near = [positions[j] for j in (k - 1, k) if 0 <= j < len(positions)]
-    return min(near, key=lambda p: abs(p - target)) if near else None
+def _block_text(lines, block):
+    """A test's or group's lines, byte for byte, from its first line (decorators, comments) to its end."""
+    return "\n".join(lines[block["start"] - 1:block["end"]])
 
 
-def _by_shape(lines):
-    """{skeleton: [indexes, ascending]} of a list of lines."""
+def _key_counts(blocks):
     out = {}
-    for i, line in enumerate(lines):
-        out.setdefault(_skeleton(line), []).append(i)
+    for b in blocks:
+        out[_key(b)] = out.get(_key(b), 0) + 1
     return out
 
 
-def _counterpart(old, idx, added, shapes=None):
-    """The added line a changed line became, for its flag identity (RV8.3): the added
-    line of the same shape nearest its place in the hunk, else the one at its place,
-    else "" (a removal). An unchanged line that moves is never a flag; any further
-    edit to the new version gives the flag a new identity. `shapes` is
-    _by_shape(added), built once per hunk."""
-    same = (shapes if shapes is not None else _by_shape(added)).get(_skeleton(old))
-    if same:
-        return added[_nearest(same, idx)]
-    return added[idx] if idx < len(added) else ""
+LINE_BOUND_RE = re.compile(r"[<>]|assertGreater|assertLess|toBeGreaterThan|toBeLessThan|delta|atol|rtol|"
+                           r"tolerance|timeout|threshold", re.I)
+
+
+def _may_loosen_line(line):
+    """False when _loosened can never flag this line, whatever it became (a cheap pre-check)."""
+    return _threshold_assign(line) or bool(LINE_BOUND_RE.search(line))
+
+
+def _may_loosen_span(text, lang):
+    """False when _bound_loosened can never flag this assertion, whatever it became."""
+    return bool(_bound_parts(text, lang) or _free_comparators(text, lang))
 
 
 def _scan_test_file(repo, mb, head, f, declared, add, tally):
@@ -1153,17 +1170,56 @@ def _scan_test_file(repo, mb, head, f, declared, add, tally):
     new_text = git(repo, "show", "%s:%s" % (head, path), check=False)
     old_lay, new_lay = layout(path, old_text), layout(path, new_text)
     named = old_lay is not None
+    lang = language(path)
+    head_lines = new_text.split("\n")  # units are read byte for byte (RV8.3)
+    old_keys = _key_counts(old_lay.tests) if old_lay else {}
+    new_keys = _key_counts(new_lay.tests) if new_lay else {}
+    new_by_key = {_key(b): b for b in new_lay.tests} if new_lay else {}
+    shared_text = []
 
     def test_name(block):
         return block["name"] if block else None
+
+    def new_test(block, from_base=True):
+        """The test at head with this block's name and groups, when exactly one test has
+        them there (and, for a block of the base version, exactly one had them), else None."""
+        if block is None or block["name"] is None or new_lay is None:
+            return None
+        key = _key(block)
+        if new_keys.get(key) != 1 or (from_base and old_keys.get(key) != 1):
+            return None
+        return new_by_key[key]
+
+    def test_unit(block, from_base=True):
+        """A flag in a test: the test's whole text at head, or the whole file when no single
+        test has its name and groups (renamed, deleted, shared or unnamed; RV8.3)."""
+        found = new_test(block, from_base)
+        return WHOLE_FILE if found is None else _block_text(head_lines, found)
+
+    def shared_unit():
+        """Shared test code: every line of the file at head that belongs to no test."""
+        if new_lay is None:
+            return WHOLE_FILE
+        if not shared_text:
+            in_test = set()
+            for b in new_lay.tests:
+                in_test.update(range(b["start"], b["end"] + 1))
+            shared_text.append("\n".join(l for i, l in enumerate(head_lines, 1) if i not in in_test))
+        return shared_text[0]
 
     # Precise: a new skip, disable or focus marker, whatever is declared.
     for _, added, _, new_start in f["hunks"]:
         for idx, line in enumerate(added):
             if SKIP_RE.search(line):
-                t = new_lay.test_at(new_start + idx) if new_lay else None
+                lineno = new_start + idx
+                t = new_lay.test_at(lineno) if new_lay else None
+                if t is not None:
+                    unit = test_unit(t, from_base=False)
+                else:  # the class or describe block it marks, or the whole file at module level
+                    g = new_lay.group_at(lineno) if new_lay else None
+                    unit = WHOLE_FILE if g is None else _block_text(head_lines, g)
                 add("skipped-test", path, "skipped, disabled or focused: " + line.strip()[:60],
-                    test=test_name(t), text=line, groups=_groups_at(new_lay, new_start + idx, t))
+                    test=test_name(t), unit=unit, groups=_groups_at(new_lay, lineno, t))
     if status != "M":
         return  # an added file: new tests and helpers raise nothing else
 
@@ -1186,10 +1242,9 @@ def _scan_test_file(repo, mb, head, f, declared, add, tally):
         gone_groups = removed_blocks(old_lay.groups, new_lay.groups, touched)
         for b in gone_tests:
             tally["deleted"][(path, id(b))] = covered("delete", b)
-            if not covered("delete", b):
+            if not covered("delete", b):  # a deleted test's unit is the whole file
                 add("deleted-test", path, "test no longer defined: " + (b["name"] or "?")[:60],
-                    test=b["name"], text=old_text.replace("\x00", "").split("\n")[b["line"] - 1],
-                    groups=_groups_at(old_lay, b["line"], b))
+                    test=b["name"], groups=_groups_at(old_lay, b["line"], b))
     gone_ids = {id(b) for b in gone_tests}
     gone_group_ids = {id(g) for g in gone_groups}
 
@@ -1200,70 +1255,90 @@ def _scan_test_file(repo, mb, head, f, declared, add, tally):
 
     data = data_line_numbers(old_text)
     old_lines = old_text.replace("\x00", "").split("\n")
-    in_assert = assertion_spans(old_lines, _line_deltas(old_lines, language(path)), language(path))
+    in_assert = assertion_spans(old_lines, _line_deltas(old_lines, lang), lang)
     # a test-support or fixture file the scan can't name tests in is all shared test code
     support = not named and not (TEST_FILE_NAME_RE.search(path) or TEST_MARK_RE.search(old_text))
     base_defs = head_defs = None
     reported = set()
-    lang = language(path)
-    added_at, judged, new_spans, new_lines, starts = set(), {}, None, None, {}
+    added_at, judged, cands = set(), {}, []
     for _, added, _, new_start in f["hunks"]:
         added_at.update(range(new_start, new_start + len(added)))
+
+    def candidates():
+        """(added assertions by whole shape: [((first, last), text)], added assertion lines
+        by shape: [(line number, text)]) at head, built once per file."""
+        if not cands:
+            new_lines = new_text.replace("\x00", "").split("\n")
+            spans, lines = {}, {}
+            for s in sorted(set(assertion_spans(new_lines, _line_deltas(new_lines, lang), lang).values())):
+                if any(k in added_at for k in range(s[0], s[1] + 1)):
+                    text = "\n".join(new_lines[s[0] - 1:s[1]])
+                    spans.setdefault(_whole_skeleton(text), []).append((s, text))
+            for n in sorted(added_at):
+                line = new_lines[n - 1] if n <= len(new_lines) else ""
+                if ASSERT_RE.search(line) or _threshold_assign(line):
+                    lines.setdefault(_skeleton(line), []).append((n, line))
+            cands.extend((spans, lines))
+        return cands
+
+    def loosened(span, block):
+        """Why the changed assertion at `span` (base line numbers) counts as a loosened
+        threshold, or None: judged whole against every added assertion of its shape in the
+        same test (or the file, outside tests), so a decoy can't decide it (RV8.3)."""
+        found = new_test(block) if block is not None else None
+        lo, hi = (found["start"], found["end"]) if found else (1, len(head_lines))
+        spans, lines = candidates()
+        for k in range(span[0], span[1] + 1):
+            old = old_lines[k - 1] if k <= len(old_lines) else ""
+            if k not in removed_at or not old.strip() or not _may_loosen_line(old):
+                continue
+            seen = set()
+            for n, new in lines.get(_skeleton(old), ()):
+                if lo <= n <= hi and new not in seen:
+                    seen.add(new)
+                    if _loosened(old, new):
+                        return "%s -> %s" % (old.strip()[:40], new.strip()[:40])
+        whole = "\n".join(old_lines[span[0] - 1:span[1]])
+        if not _may_loosen_span(whole, lang):
+            return None
+        numbers, seen = _numbers(whole.replace("\\\n", "  ")), set()
+        for (first, last), text in spans.get(_whole_skeleton(whole), ()):
+            nums = tuple(_numbers(text.replace("\\\n", "  ")))
+            if not (lo <= first and last <= hi) or list(nums) == numbers or nums in seen:
+                continue  # the verdict depends only on the numbers a candidate holds
+            seen.add(nums)
+            why = _bound_loosened(whole, text, lang)
+            if why:
+                return "%s: %s" % (why, whole.strip()[:60])
+        return None
+
     for removed, added, old_start, new_start in f["hunks"]:
-        # each line's shape is worked out once per hunk, so a large reformat stays fast
-        shapes, added_set, a_pairs = _by_shape(added), set(added), {}
-        for l in added:
-            if ASSERT_RE.search(l) or _threshold_assign(l):
-                a_pairs.setdefault(_skeleton(l), l)
+        added_set = set(added)
         for idx, old in enumerate(removed):
             if old in added_set or not old.strip():
                 continue
             lineno = old_start + idx
-            changed = old + "\n" + _counterpart(old, idx, added, shapes)  # its identity text (RV8.3)
             is_assert = bool(ASSERT_RE.search(old) or _threshold_assign(old)) or lineno in in_assert
             block = old_lay.test_at(lineno) if named else None
             groups = _groups_at(old_lay, lineno, block)
             if is_assert:
-                pair = a_pairs.get(_skeleton(old))
-                if pair and _loosened(old, pair):  # precise, wherever it is
-                    add("loosened-threshold", path, "%s -> %s" % (old.strip()[:40], pair.strip()[:40]),
-                        test=test_name(block), text=old + "\n" + pair, groups=groups)
-                    continue
-                span = in_assert.get(lineno)
-                if span is not None and span not in judged:
-                    # the whole assertion, however its lines break: its new version is the
-                    # assertion of the same shape holding an added line, nearest where it was
-                    if new_spans is None:  # once per file: the new assertions holding an added line, by shape
-                        new_lines = new_text.replace("\x00", "").split("\n")
-                        new_spans, starts = {}, {}
-                        for s in sorted(set(assertion_spans(new_lines, _line_deltas(new_lines, lang), lang).values())):
-                            if any(k in added_at for k in range(s[0], s[1] + 1)):
-                                shape_s = _whole_skeleton("\n".join(new_lines[s[0] - 1:s[1]]))
-                                new_spans.setdefault(shape_s, []).append(s)
-                                starts.setdefault(shape_s, []).append(s[0])
-                    whole = "\n".join(old_lines[span[0] - 1:span[1]])
-                    target = span[0] + new_start - old_start
-                    shape = _whole_skeleton(whole)
-                    first = _nearest(starts.get(shape, []), target)
-                    news = None if first is None else new_spans[shape][bisect.bisect_left(starts[shape], first)]
-                    judged[span] = news is not None and _bound_loosened(
-                        whole, "\n".join(new_lines[news[0] - 1:news[1]]), lang)
-                    if judged[span]:
-                        add("loosened-threshold", path, "%s: %s" % (judged[span], whole.strip()[:60]),
-                            test=test_name(block), groups=groups,
-                            text=old + "\n" + "\n".join(new_lines[news[0] - 1:news[1]]))
-                        continue
-                if span is not None and judged.get(span):
+                span = in_assert.get(lineno, (lineno, lineno))
+                if span not in judged:
+                    judged[span] = loosened(span, block)
+                    if judged[span]:  # precise, wherever it is
+                        add("loosened-threshold", path, judged[span], test=test_name(block),
+                            unit=test_unit(block) if block is not None else shared_unit(), groups=groups)
+                if judged[span]:
                     continue  # the loosened assertion is one flag
             if support:
-                add("shared-test-code", path, "shared test code changed or removed: " + old.strip()[:60], text=changed)
+                add("shared-test-code", path, "shared test code changed or removed: " + old.strip()[:60])
                 continue
             if not named:  # a language the scan can't name tests in: any entry for the file covers it
                 if is_assert or lineno in data:
                     tally["rewritten"][(path, None)] = declared.any_for(path)
                 if (is_assert or lineno in data) and not declared.any_for(path):
                     what = "changed or removed: " if is_assert else "expected data changed: "
-                    add("edited-assertion", path, what + old.strip()[:60], text=changed)
+                    add("edited-assertion", path, what + old.strip()[:60])
                 if TESTDEF_RE.search(old):
                     if base_defs is None:
                         base_defs, head_defs = def_counts(old_text), def_counts(new_text)
@@ -1274,7 +1349,7 @@ def _scan_test_file(repo, mb, head, f, declared, add, tally):
                         tally["deleted"][(path, name, old)] = declared.any_for(path)
                     if gone and (name, old) not in reported and not declared.any_for(path):
                         reported.add((name, old))
-                        add("deleted-test", path, "test no longer defined: " + old.strip()[:60], test=name, text=old)
+                        add("deleted-test", path, "test no longer defined: " + old.strip()[:60], test=name)
                 continue
             if block is not None:
                 if id(block) in gone_ids:
@@ -1283,11 +1358,11 @@ def _scan_test_file(repo, mb, head, f, declared, add, tally):
                     tally["rewritten"][(path, id(block))] = covered("rewrite", block)
                 if (is_assert or lineno in data) and not covered("rewrite", block):
                     what = "changed or removed: " if is_assert else "expected data changed: "
-                    add("edited-assertion", path, what + old.strip()[:60], test=block["name"], text=changed,
-                        groups=groups)
+                    add("edited-assertion", path, what + old.strip()[:60], test=block["name"],
+                        unit=test_unit(block), groups=groups)
             elif not shared_covered(lineno):
-                add("shared-test-code", path, "shared test code changed or removed: " + old.strip()[:60], text=changed,
-                    groups=groups)
+                add("shared-test-code", path, "shared test code changed or removed: " + old.strip()[:60],
+                    unit=shared_unit(), groups=groups)
 
 
 def main(argv=None):

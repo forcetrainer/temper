@@ -2003,5 +2003,126 @@ class DeclaredTestsTests(unittest.TestCase):
             self.assertIn("git show %s:docs/plan.md" % r.base, str(cm.exception))
 
 
+UNIT_TESTS = (
+    "import unittest\n\n\n"
+    "class T(unittest.TestCase):\n"
+    "    def test_a(self):\n"
+    "        self.assertEqual(1, 1)\n"
+    "        self.assertEqual(2, 2)\n\n"
+    "    def test_b(self):\n"
+    "        self.assertEqual(3, 3)\n"
+)
+UNIT_FILE = "tests/test_u.py"
+OTHER_PLAN = "docs/temper/plans/other.md"
+OTHER_PLAN_TEXT = ("# Plan: other\n\n## Task 1: one\n\n- **Acceptance:**\n  ```\n  make one\n  ```\n\n"
+                   "## Task 2: two\n\n- **Acceptance:**\n  ```\n  make two\n  ```\n")
+
+
+class UnitAckTests(unittest.TestCase):
+    """RV8.3 in the run: acknowledgements carry forward by unit, counted; the first scan
+    with open flags after a tamper-ack is always recorded."""
+
+    def run_with(self, tasks):
+        return Run(tasks, files={UNIT_FILE: UNIT_TESTS, OTHER_PLAN: OTHER_PLAN_TEXT})
+
+    def scan(self, r, task):
+        return tr.tamper_check(r.repo, r.run, task)
+
+    def test_issue_16_an_ack_holds_until_its_test_changes(self):
+        with self.run_with([simple(1, files=[UNIT_FILE])]) as r:
+            tr.start_task(r.repo, r.run, 1)
+            acked = UNIT_TESTS.replace("(1, 1)", "(1, 10)").replace("(2, 2)", "(2, 20)")
+            r.do(1, {UNIT_FILE: acked})
+            first = self.scan(r, 1)
+            self.assertEqual([f["test"] for f in first["flags"]], ["test_a", "test_a"])
+            tr.tamper_ack(r.repo, r.run, 1, "the spec changed both values")
+            # a later commit edits a different test in the same file: neither flag comes back
+            r.do(1, {UNIT_FILE: acked.replace("(3, 3)", "(3, 30)")})
+            res = self.scan(r, 1)
+            self.assertEqual([f["test"] for f in res["flags"]], ["test_b"])
+            self.assertEqual(res["acknowledged"], 2)
+            tr.tamper_ack(r.repo, r.run, 1, "and test_b's")
+            # an assertion added inside test_a changes its unit: both flags are raised again
+            r.do(1, {UNIT_FILE: acked.replace("(3, 3)", "(3, 30)").replace(
+                "(2, 20)\n", "(2, 20)\n        self.assertEqual(5, 5)\n")})
+            res = self.scan(r, 1)
+            self.assertEqual([f["test"] for f in res["flags"]], ["test_a", "test_a"])
+            self.assertEqual(res["acknowledged"], 1)
+
+    def test_the_first_flagged_scan_after_an_ack_is_always_recorded(self):
+        with self.run_with([simple(1, files=[OTHER_PLAN])]) as r:
+            tr.start_task(r.repo, r.run, 1)
+            # a removed task heading's unit is absent, so two removals share an identity
+            r.do(1, {OTHER_PLAN: OTHER_PLAN_TEXT.replace("## Task 1: one", "## One")})
+            first = self.scan(r, 1)
+            self.assertEqual([f["kind"] for f in first["flags"]], ["edited-acceptance"])
+            self.assertEqual(len(events(r.repo, r.run, "tamper")), 1)
+            self.scan(r, 1)  # the same open flags and counts: not recorded again
+            self.assertEqual(len(events(r.repo, r.run, "tamper")), 1)
+            tr.tamper_ack(r.repo, r.run, 1, "the task was renamed")
+            r.do(1, {OTHER_PLAN: OTHER_PLAN_TEXT.replace("## Task 1: one", "## One").replace("## Task 2: two",
+                                                                                              "## Two")})
+            res = self.scan(r, 1)
+            self.assertEqual([f["id"] for f in res["flags"]], [first["flags"][0]["id"]])
+            t = events(r.repo, r.run, "tamper")
+            self.assertEqual(len(t), 2)  # the same open set {A} as the last recorded scan, recorded
+            self.assertEqual([f["id"] for f in t[-1]["flags"]], [first["flags"][0]["id"]])
+            self.scan(r, 1)
+            self.assertEqual(len(events(r.repo, r.run, "tamper")), 2)
+            tr.tamper_ack(r.repo, r.run, 1, "renamed too")
+            self.assertFalse(self.scan(r, 1)["open"])
+            self.assertFalse(self.scan(r, 1)["open"])
+            self.assertEqual([e["kind"] for e in events(r.repo, r.run, "tamper")][2:], ["clean", "clean"])
+
+    def test_the_final_scan_counts_each_tasks_acks_against_the_unit_as_it_now_stands(self):
+        with self.run_with([simple(1, files=[UNIT_FILE]), simple(2, files=[UNIT_FILE], depends=[1])]) as r:
+            tr.start_task(r.repo, r.run, 1)
+            one = UNIT_TESTS.replace("(1, 1)", "(1, 10)")
+            r.do(1, {UNIT_FILE: one})
+            self.assertEqual(len(self.scan(r, 1)["flags"]), 1)
+            tr.tamper_ack(r.repo, r.run, 1, "task 1's value")
+            tr.finish_task(r.repo, r.run, 1)
+            tr.start_task(r.repo, r.run, 2)
+            two = one.replace("(2, 2)", "(2, 20)")
+            r.do(2, {UNIT_FILE: two})
+            res = self.scan(r, 2)
+            self.assertEqual([f["test"] for f in res["flags"]], ["test_a"])
+            tr.tamper_ack(r.repo, r.run, 2, "task 2's value")
+            tr.finish_task(r.repo, r.run, 2)
+            # test_a changed after task 1's ack: of its 2 flags, task 2's ack covers 1
+            final = self.scan(r, "final")
+            self.assertEqual([f["test"] for f in final["flags"]], ["test_a"])
+            self.assertEqual(final["acknowledged"], 1)
+            tr.tamper_ack(r.repo, r.run, "final", "both values changed with the spec")
+            self.assertFalse(self.scan(r, "final")["open"])
+            # a change from a commit outside any task scan is raised
+            write(os.path.join(r.repo, UNIT_FILE), two.replace("(3, 3)", "(3, 30)").replace("(2, 20)", "(2, 21)"))
+            tr.commit_task(r.repo, r.run, "final", "fix", "final fix", [UNIT_FILE])
+            final = self.scan(r, "final")
+            self.assertEqual(sorted(f["test"] for f in final["flags"]), ["test_a", "test_a", "test_b"])
+
+    def test_acks_with_line_based_identities_are_raised_again_once(self):
+        import hashlib
+        with self.run_with([simple(1, files=[UNIT_FILE])]) as r:
+            tr.start_task(r.repo, r.run, 1)
+            r.do(1, {UNIT_FILE: UNIT_TESTS.replace("(1, 1)", "(1, 10)")})
+            self.assertTrue(self.scan(r, 1)["open"])
+            tr.tamper_ack(r.repo, r.run, 1, "the spec changed it")
+            # the state an older temper left: the ack holds the earlier line-by-line identity
+            text = "        self.assertEqual(1, 1)\n        self.assertEqual(1, 10)"
+            parts = ("edited-assertion", UNIT_FILE, "test_a", " ".join(text.split()), "T")
+            line_id = hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()[:16]
+            path = os.path.join(temper_record.run_dir(r.run, r.repo), "state.json")
+            with open(path, encoding="utf-8") as fh:
+                st = json.load(fh)
+            st["tasks"]["1"]["tamper_acked"] = [line_id]
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(st, fh)
+            res = self.scan(r, 1)
+            self.assertEqual([f["test"] for f in res["flags"]], ["test_a"])
+            tr.tamper_ack(r.repo, r.run, 1, "accepted again")
+            self.assertFalse(self.scan(r, 1)["open"])
+
+
 if __name__ == "__main__":
     unittest.main()

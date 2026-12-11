@@ -1732,7 +1732,8 @@ def tamper_check(cwd, run_id, task, approval=None, now=None):
     clean (the worker reverted or fixed it) or the orchestrator accepts it with
     `tamper-ack` (a ruling). A clean scan (a task's or the final one) is always
     recorded as a `tamper` event (kind `clean`); a flagged scan is recorded unless
-    its open flags and its counts are the same as the last recorded scan's."""
+    its open flags and its counts are the same as the last recorded scan's. After
+    a `tamper-ack`, the next scan with any flag open is always recorded (RV8.3)."""
     import temper_tamper
     with _locked(cwd, run_id) as st:
         tag, where, start, _base = _review_target(st, task)
@@ -1781,8 +1782,9 @@ def tamper_check(cwd, run_id, task, approval=None, now=None):
 
 def tamper_ack(cwd, run_id, task, ruling, now=None):
     """Accept a task's open tamper flags (e.g. a legitimate test rename), recorded as a
-    ruling. The accepted flags' identities are kept: later scans of the task, and the
-    final scan, don't raise them again (RV8.3)."""
+    ruling. The accepted flags' identities are kept, each counted: later scans of the
+    task, and the final scan, don't raise them again while their unit is unchanged
+    (RV8.3)."""
     if not (ruling or "").strip():
         raise RunError("tamper-ack needs --ruling <why the flagged edit is legitimate>")
     with _locked(cwd, run_id) as st:
@@ -1799,6 +1801,8 @@ def tamper_ack(cwd, run_id, task, ruling, now=None):
         ids = [f["id"] for f in tam.get("flags", []) if isinstance(f.get("id"), str)]
         # the open flags weren't covered by earlier acks, so the counts add up
         holder["tamper_acked"] = sorted([i for i in holder.get("tamper_acked") or [] if isinstance(i, str)] + ids)
+        # the next scan with any flag open is always recorded, so a flag still open reaches the PR
+        holder["tamper_logged"] = None
         event = {"ev": "ruling", "ruling": _clip("tamper ack: %s" % ruling),
                  "summary": _clip("accepted tamper flags: %s"
                                   % ", ".join(sorted({f["kind"] for f in tam.get("flags", [])})))}

@@ -882,14 +882,39 @@ class DeclaredTamperTests(unittest.TestCase):
             first = tr.tamper_check(f.repo, run, 1)
             self.assertEqual([x["test"] for x in first["flags"]], ["test_a"])
             tr.tamper_ack(f.repo, run, 1, "the first one changed with the spec")
-            # the identical second line changes too: the same identity, not covered by the ack
+            # the identical second line changes too: test_a's unit changed, so both flags
+            # are raised under its new identity and the ack covers neither (RV8.3)
             self.commit(f, run, lane, dup.replace("(2, 2)", "(2, 20)"), kind="fix", round_=1)
             res = tr.tamper_check(f.repo, run, 1)
             self.assertTrue(res["open"])
-            self.assertEqual([x["id"] for x in res["flags"]], [first["flags"][0]["id"]])
-            self.assertEqual(res["acknowledged"], 1)
-            tr.tamper_ack(f.repo, run, 1, "the second one too")
-            self.assertFalse(tr.tamper_check(f.repo, run, 1)["open"])
+            ids = [x["id"] for x in res["flags"]]
+            self.assertEqual(len(ids), 2)
+            self.assertEqual(ids[0], ids[1])
+            self.assertNotEqual(ids[0], first["flags"][0]["id"])
+            self.assertEqual(res["acknowledged"], 0)
+        # counted: task 2 accepts one flag of test_a as it now stands; the final scan sees
+        # two flags of that same, unchanged unit and drops only one
+        task2 = ("## Task 2: Alpha again\n\n- **Goal:** change the second value\n- **Spec:** [alpha#AL2]\n"
+                 "- **Files:** `tests/test_two.py`\n- **Tests:** it works\n- **Acceptance:**\n  ```\n"
+                 "  python3 -c \"pass\"\n  ```\n- **Tier:** standard (fixture)\n- **Depends:** 1\n\n")
+        plan = plan_with().replace("## Decisions made while planning", task2 + "## Decisions made while planning")
+        with Fixture(plan=plan, extra={"tests/test_two.py": dup}) as f:
+            run, lane = self.start(f)
+            self.commit(f, run, lane, dup.replace("(2, 2)", "(2, 20)", 1))
+            self.assertEqual(len(tr.tamper_check(f.repo, run, 1)["flags"]), 1)
+            tr.tamper_ack(f.repo, run, 1, "the first one changed with the spec")
+            tr.finish_task(f.repo, run, 1)
+            lane2 = tr.start_task(f.repo, run, 2)
+            write(os.path.join(lane2["path"], "tests/test_two.py"), dup.replace("(2, 2)", "(2, 20)"))
+            tr.commit_task(f.repo, run, 2, "feat", "tests", ["tests/test_two.py"])
+            second = tr.tamper_check(f.repo, run, 2)
+            self.assertEqual([x["test"] for x in second["flags"]], ["test_a"])
+            tr.tamper_ack(f.repo, run, 2, "the second one too")
+            tr.finish_task(f.repo, run, 2)
+            final = tr.tamper_check(f.repo, run, "final")
+            self.assertEqual([x["id"] for x in final["flags"]], [second["flags"][0]["id"]])
+            self.assertEqual(final["acknowledged"], 1)
+            tr.tamper_ack(f.repo, run, "final", "both changed with the spec")
             self.assertFalse(tr.tamper_check(f.repo, run, "final")["open"])
 
     def test_a_rescan_with_the_same_flags_but_new_counts_is_recorded(self):
