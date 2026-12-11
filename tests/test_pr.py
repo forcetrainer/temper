@@ -282,6 +282,16 @@ class PRBodyTests(unittest.TestCase):
                           "`tests/test_g.py::test_g`", att[1])
             self.assertIn("accepted: helper went with it):** skipped-test in `tests/test_s.py`", att[2])
 
+    def test_two_accepted_flags_with_one_identity_are_both_listed(self):
+        with RunRepo() as r:
+            same = {"kind": "edited-assertion", "path": "tests/test_s.py", "test": "test_s", "id": "9a1b2c3d4e5f6070"}
+            r.ev({"ev": "tamper", "task": 1, "kind": "edited-assertion", "paths": ["tests/test_s.py"],
+                  "flags": [same, dict(same)]})
+            r.ev({"ev": "ruling", "task": 1, "ruling": "tamper ack: both lines changed", "summary": "x"})
+            att = section(r.body(), 2)
+            self.assertEqual(att.count("accepted: both lines changed):** edited-assertion in `tests/test_s.py::test_s`"),
+                             2, att)
+
     def test_entries_added_after_the_first_pin_are_listed_by_name(self):
         def amend(r, entries, why):
             text = PLAN.replace("- **Tier:**", "- **Test changes:**\n%s\n- **Subset:** the suite is slow\n- **Tier:**"
@@ -316,6 +326,13 @@ class PRBodyTests(unittest.TestCase):
             att = section(r.body(), 2)
             self.assertIn("could not be listed", att)
             self.assertIn("amend-plan", att)
+
+    def test_a_missing_first_pin_is_reported_not_dropped(self):
+        with RunRepo() as r:
+            os.remove(os.path.join(temper_record.run_dir(r.run, r.repo), tr.PLAN_FIRST))
+            att = section(r.body(), 2)
+            self.assertIn("could not be listed", att)
+            self.assertIn("cannot be read", att)
 
     def test_non_numeric_issues_name_the_fix(self):
         with RunRepo() as r:

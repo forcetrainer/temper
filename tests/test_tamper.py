@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 import sys
 import unittest
@@ -1005,6 +1006,144 @@ class CliTestChangesTests(unittest.TestCase):
         task = self.cli("--run", run, "--task", "1")
         self.assertEqual(task.returncode, 2)
         self.assertIn("temper_run.py init", task.stderr)
+
+
+
+class FinalReviewFixTests(unittest.TestCase):
+    """Final-review findings: full numeric literals, unclear threshold names, flag identity
+    with groups and config text, module-level skips, JS titles, and scan time (RV8)."""
+
+    def setUp(self):
+        self.cm = temp_git_repo()
+        self.repo = self.cm.__enter__()
+        self.addCleanup(self.cm.__exit__, None, None, None)
+        write(self.repo, "package.json", '{\n  "scripts": {\n    "test": "jest"\n  }\n}\n')
+        self.base = commit(self.repo, "base")
+        self.start = self.base
+
+    def base_with(self, rel, text):
+        write(self.repo, rel, text)
+        self.base = commit(self.repo)
+
+    def edit(self, rel, old, new):
+        with open(os.path.join(self.repo, rel), encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn(old, text)
+        write(self.repo, rel, text.replace(old, new))
+        commit(self.repo)
+
+    def reset(self):
+        _git(self.repo, "reset", "-q", "--hard", self.start)
+        self.base = self.start
+
+    def scan(self, **kw):
+        return temper_tamper.scan(self.repo, self.base, "HEAD", **kw)
+
+    def rewritten(self, body, old, new):
+        """Flags for a rewrite-declared edit of test_a's body."""
+        rel = "tests/test_n.py"
+        self.base_with(rel, "import pytest\n\n\ndef test_a():\n" + body)
+        self.edit(rel, old, new)
+        flags = self.scan(test_changes=tc(rewrite=[rel + "::test_a"]))["flags"]
+        self.reset()
+        return [f["kind"] for f in flags]
+
+    def test_exponent_and_leading_dot_numbers_are_read_whole(self):
+        for body, old, new in (
+                ("    assert x == pytest.approx(1.0, rel=1e-6)\n", "rel=1e-6", "rel=1e-2"),
+                ("    assertAlmostEqual(a, b, delta=1e-6)\n", "delta=1e-6", "delta=1e-2"),
+                ("    assert abs(x - 1) < 1e-6\n", "< 1e-6", "< 1e-2"),
+                ("    assert score() >= 0.9\n", ">= 0.9", ">= .5"),
+                ("    assert n < 1_000\n", "1_000", "2_000"),
+                ("    assert n < 0x10\n", "0x10", "0x20")):  # can't be read as a value: unclear
+            with self.subTest(new=new):
+                self.assertEqual(self.rewritten(body, old, new), ["loosened-threshold"])
+        for body, old, new in (
+                ("    assert x == pytest.approx(1.0, rel=1e-6)\n", "rel=1e-6", "rel=1e-8"),  # tighter
+                ("    assert abs(x - 1) < 1e-6\n", "< 1e-6", "< 0.000001"),  # the same value
+                ("    assert score() >= .5\n", ">= .5", ">= 0.9")):
+            with self.subTest(new=new):
+                self.assertEqual(self.rewritten(body, old, new), [])
+
+    def test_a_threshold_name_with_no_direction_hint_flags_any_change(self):
+        for name, old, new, want in (("threshold", "0.9", "0.5", ["loosened-threshold"]),
+                                     ("threshold", "0.5", "0.9", ["loosened-threshold"]),
+                                     ("limit", "5", "3", ["loosened-threshold"]),
+                                     ("budget", "5", "7", ["loosened-threshold"]),
+                                     ("min_score", "0.9", "0.95", []),
+                                     ("min_score", "0.9", "0.5", ["loosened-threshold"]),
+                                     ("timeout", "5", "3", []),
+                                     ("max_threshold", "5", "3", [])):
+            with self.subTest(name=name, new=new):
+                body = "    %s = %s\n    assert score() >= %s\n" % (name, old, name)
+                self.assertEqual(self.rewritten(body, "%s = %s" % (name, old), "%s = %s" % (name, new)), want)
+
+    def ids(self, rel, base, old, new, **kw):
+        self.base_with(rel, base)
+        self.edit(rel, old, new)
+        flags = self.scan(**kw)["flags"]
+        self.reset()
+        return flags
+
+    def test_the_enclosing_class_or_describe_is_part_of_a_flag_identity(self):
+        py = ("import unittest\n\n\nclass A(unittest.TestCase):\n    def setUp(self):\n        self.v = 1\n\n"
+              "    def test_basic(self):\n        self.assertEqual(f(), 1)\n\n\n"
+              "class B(unittest.TestCase):\n    def setUp(self):\n        self.v = 1\n\n"
+              "    def test_basic(self):\n        self.assertEqual(f(), 1)\n")
+        js = ("describe('a', () => {\n  it('x', () => {\n    expect(f()).toBe(1);\n  });\n});\n"
+              "describe('b', () => {\n  it('x', () => {\n    expect(f()).toBe(1);\n  });\n});\n")
+        rel = "tests/test_g.py"
+        for what, flags in (
+                ("edited", self.ids(rel, py, "f(), 1)", "f(), 2)")),
+                ("deleted", self.ids(rel, py, "    def test_basic(self):\n        self.assertEqual(f(), 1)\n", "")),
+                ("shared", self.ids(rel, py, "self.v = 1", "self.v = 2")),
+                ("skipped", self.ids(rel, py, "    def test_basic", "    @unittest.skip('x')\n    def test_basic")),
+                ("js", self.ids("web/g.test.js", js, "toBe(1)", "toBe(2)"))):
+            with self.subTest(what=what):
+                self.assertEqual(len(flags), 2, flags)
+                self.assertNotEqual(flags[0]["id"], flags[1]["id"])
+
+    def test_a_package_json_test_script_identity_holds_what_it_became(self):
+        self.edit("package.json", '"jest"', '"jest --ci"')
+        first = self.scan()["flags"]
+        self.reset()
+        self.edit("package.json", '"jest"', '"echo ok"')
+        second = self.scan()["flags"]
+        self.assertEqual([f["kind"] for f in first + second], ["skipped-test", "skipped-test"])
+        self.assertNotEqual(first[0]["id"], second[0]["id"])
+
+    def test_module_level_skip_markers_are_flagged(self):
+        for line in ('pytestmark = pytest.mark.skip(reason="x")', "pytestmark = [pytest.mark.skipif(True, reason='x')]",
+                     "pytestmark = pytest.mark.xfail", "test_a = unittest.skip('x')(test_a)",
+                     "test_a = unittest.expectedFailure(test_a)"):
+            with self.subTest(line=line):
+                flags = self.ids("tests/test_m.py", "import pytest\n\n\ndef test_a():\n    assert f()\n",
+                                 "import pytest\n", "import pytest\n" + line + "\n")
+                self.assertEqual([f["kind"] for f in flags], ["skipped-test"])
+
+    def test_a_js_title_holding_class_or_def_is_named_by_its_title(self):
+        title = "adds the active class to the tab"
+        for line in ('it("%s", () => {' % title, "test('def x then func y', () => {"):
+            with self.subTest(line=line):
+                self.assertEqual(temper_tamper.def_name(line), re.search(r"[\"'](.*?)[\"']", line).group(1))
+        self.assertEqual(temper_tamper.def_name("    def test_a(self):"), "test_a")
+        self.assertEqual(temper_tamper.def_name("func (s *S) TestX(t *testing.T) {"), "TestX")
+        self.assertIn(title, temper_tamper.def_counts('it("%s", () => {\n  expect(1).toBe(1);\n});\n' % title))
+        flags = self.ids("web/t.test.js", 'it("%s", () => {\n  expect(tab()).toBe(1);\n});\n' % title,
+                         "toBe(1)", "toBe(2)")
+        self.assertEqual([(f["kind"], f["test"]) for f in flags], [("edited-assertion", title)])
+
+    def test_reformatting_2000_assertions_scans_in_seconds(self):
+        import time
+        rel = "tests/test_p.py"
+        old = "def test_many():\n" + "".join("    assert f(%d) == %d\n" % (i, i) for i in range(2000))
+        self.base_with(rel, old)
+        write(self.repo, rel, old.replace(" == ", "  ==  "))
+        commit(self.repo)
+        began = time.time()
+        flags = self.scan(test_changes=tc(rewrite=[rel + "::test_many"]))["flags"]
+        self.assertEqual(flags, [])
+        self.assertLess(time.time() - began, 5)
 
 
 if __name__ == "__main__":

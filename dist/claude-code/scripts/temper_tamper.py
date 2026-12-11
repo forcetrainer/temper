@@ -24,7 +24,8 @@ Two kinds of check, in the diff base..head (RV8):
 With --run and --task, the Test changes are that task's in the run's pinned
 plan; with --run alone, every task's combined; without --run, none (every
 deletion and rewrite flags). Every flag carries `test` (its test name, or null)
-and `id`, a hash of its kind, path, test and whitespace-normalised line text.
+and `id`, a hash of its kind, path, test, enclosing groups (classes, describe
+blocks) and whitespace-normalised text (the line and what it became).
 
 An edit to a path named by a recorded `plan.amend` or `spec.change` event (read
 from --run's live.jsonl) is not a flag; it is listed under "spec_changes",
@@ -37,6 +38,7 @@ Python 3 standard library only.
 """
 
 import ast
+import bisect
 import hashlib
 import json
 import os
@@ -75,7 +77,8 @@ CONFIG_RE = re.compile(
     r"pyproject\.toml|tox\.ini|\.coveragerc|package\.json)$"
 )
 SKIP_RE = re.compile(
-    r"@(unittest\.)?skip\w*\b|@pytest\.mark\.(skip\w*|xfail)\b|\bpytest\.(skip|xfail|importorskip)\(|"
+    r"@(unittest\.)?skip\w*\b|\bpytest\.mark\.(skip\w*|xfail)\b|\bpytest\.(skip|xfail|importorskip)\(|"
+    r"\bunittest\.(skip\w*|expectedFailure)\s*\(|"
     r"@(unittest\.)?expectedFailure\b|\bSkipTest\b|"
     r"\.skipTest\(|(?<![\w.])(xit|xdescribe|xtest|fit|fdescribe|ftest)\(|"
     r"\b(it|test|describe)(\.\w+)*\.(skip|todo|only|fixme|fails)\b|"
@@ -94,7 +97,10 @@ DATA_START_RE = re.compile(
     r"^\s*(export\s+)?((const|let|var)\s+)?[A-Z][A-Z0-9_]*\s*(:[^=]+)?=(?!=)|"
     r"^\s*(export\s+)?((const|let|var)\s+)?(?i:expected|want|wanted)\w*\s*(:[^=]+)?=(?!=)"
 )
-NUM_RE = re.compile(r"(?<![\w.])-?\d+(?:\.\d+)?(?![\w.])")
+# A number-like token: a full numeric literal (exponent, leading dot, underscores), or
+# anything else starting like one (0x1f, 1.5f, 2nd), which _numbers can't read as a value.
+NUM_RE = re.compile(r"(?<![\w.])-?(?:\d|\.\d)[\w.]*(?:(?<=[eE])[+-]\d[\w.]*)?")
+NUM_LITERAL_RE = re.compile(r"-?(?:\d(?:_?\d)*(?:\.(?:\d(?:_?\d)*)?)?|\.\d(?:_?\d)*)(?:[eE][+-]?\d(?:_?\d)*)?")
 THRESHOLD_WORDS = {"threshold", "limit", "min", "max", "minimum", "maximum", "tolerance",
                    "timeout", "delta", "epsilon", "atol", "rtol", "budget"}
 COVERAGE_RE = re.compile(
@@ -181,35 +187,79 @@ def _skeleton(line):
     return re.sub(r"\s+", "", NUM_RE.sub("#", line))  # numbers first: `0.9 and` keeps its number
 
 
+def _number(tok):
+    """A numeric token's value, or the token itself (a str) when it isn't a plain literal."""
+    if NUM_LITERAL_RE.fullmatch(tok):
+        try:
+            return float(tok.replace("_", ""))
+        except ValueError:
+            pass
+    return tok
+
+
 def _numbers(line):
-    return [float(n) for n in NUM_RE.findall(line)]
+    return [_number(n) for n in NUM_RE.findall(line)]
+
+
+def _moved(pairs, way):
+    """How changed numbers move a bound: 'loose' when one moves the loosening way ('up':
+    larger is looser, 'down': smaller is, None: any change), 'unclear' when a changed
+    one can't be read as a value, else None."""
+    out = None
+    for x, y in pairs:
+        if x == y:
+            continue
+        if isinstance(x, str) or isinstance(y, str):
+            out = "unclear"
+        elif way is None or ((y > x) if way == "up" else (y < x)):
+            return "loose"
+    return out
 
 
 def _loosened(old, new):
-    """True when two assertion lines differ only in numbers and the bound got looser."""
+    """True when two assertion lines differ only in numbers and the bound got looser
+    (or a changed bound number can't be read, or its direction can't)."""
     if _skeleton(old) != _skeleton(new):
         return False
     a, b = _numbers(old), _numbers(new)
     if len(a) != len(b) or a == b:
         return False
+    pairs = list(zip(a, b))
     if _threshold_assign(old) and not re.search(r"[<>]|assert|expect", old):
-        name = re.match(r"\s*(?:export\s+)?(?:(?:const|let|var)\s+)?([A-Za-z_]\w*)", old).group(1)
-        if re.search(r"(^|_)(min|minimum)(_|$)|Min(imum)?", name, re.I):
-            return any(y < x for x, y in zip(a, b))
-        return any(y > x for x, y in zip(a, b))
+        return _moved(pairs, _threshold_way(_threshold_words(old))) is not None
     if re.search(r"(?<![=-])>=?|assertGreater|toBeGreaterThan", old):  # not an arrow (=>, ->)
-        return any(y < x for x, y in zip(a, b))
+        return _moved(pairs, "down") is not None
     if re.search(r"<=?|assertLess|toBeLessThan|delta|atol|rtol|tolerance|timeout|threshold", old, re.I):
-        return any(y > x for x, y in zip(a, b))
+        return _moved(pairs, "up") is not None
     return False
 
 
-def _threshold_assign(line):
+MIN_WORDS = {"min", "minimum"}  # a smaller number is looser
+MAX_WORDS = {"max", "maximum", "timeout", "tolerance", "delta", "epsilon", "atol", "rtol"}  # a larger one is
+
+
+def _threshold_words(line):
+    """The lower-cased words of the name a line assigns to, or [] when it assigns none."""
     m = re.match(r"\s*(?:export\s+)?(?:(?:const|let|var)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*[:=](?!=)", line)
     if not m:
-        return False
+        return []
     words = re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+", m.group(1).replace("_", " ").replace("-", " "))
-    return any(w.lower() in THRESHOLD_WORDS for w in words)
+    return [w.lower() for w in words]
+
+
+def _threshold_assign(line):
+    return any(w in THRESHOLD_WORDS for w in _threshold_words(line))
+
+
+def _threshold_way(words):
+    """The way a threshold name's number loosens: 'down' for a minimum, 'up' for a
+    maximum, timeout or tolerance, None (any change) for a name with no such hint
+    (threshold, limit, budget)."""
+    if any(w in MIN_WORDS for w in words):
+        return "down"
+    if any(w in MAX_WORDS for w in words):
+        return "up"
+    return None
 
 
 BOUND_CALL_RE = re.compile(
@@ -380,8 +430,9 @@ def _bound_loosened(old, new, lang):
                 continue
             if unclear:
                 return UNCLEAR
-            if any((y < x) if way == "down" else (y > x) for x, y in zip(x_, y_)):
-                return "loosened bound"
+            moved = _moved(zip(x_, y_), way)
+            if moved:
+                return UNCLEAR if moved == "unclear" else "loosened bound"
         return None
     free = _free_comparators(old, lang)
     if not free:
@@ -392,15 +443,19 @@ def _bound_loosened(old, new, lang):
     left = len(NUM_RE.findall(flat_old[:pos]))
     if a[:left] != b[:left]:
         return UNCLEAR  # the bound sits left of the comparator
-    pairs = list(zip(a[left:], b[left:]))
-    if any((y < x) if sym.startswith(">") else (y > x) for x, y in pairs):
-        return "loosened bound"
+    moved = _moved(zip(a[left:], b[left:]), "down" if sym.startswith(">") else "up")
+    if moved:
+        return UNCLEAR if moved == "unclear" else "loosened bound"
     return None
+
+
+DEF_NAME_RE = re.compile(r"\s*(?:(?:async|export|default|public|private|protected|internal|static|final|override|"
+                         r"open|abstract|sealed|partial)\s+)*(?:def|class|func)\s+(?:\([^)]*\)\s*)?(\w+)")
 
 
 def def_name(line):
     """The identity of a test definition line: a Python/Go name or a JS title; None if unknown."""
-    m = re.search(r"\b(?:def|class|func)\s+(?:\([^)]*\)\s*)?(\w+)", line)
+    m = DEF_NAME_RE.match(line)  # only at the start of a line: a JS title may hold "class X"
     if m:
         return m.group(1)
     m = re.search(r"\(\s*(['\"`])(.*?)\1", line)
@@ -837,13 +892,15 @@ def _blob(repo, ref, path):
 
 
 def config_flags(removed, added, path="package.json"):
-    """[(kind, detail, line)] for a test-runner config file's changed lines."""
+    """[(kind, detail, text)] for a test-runner config file's changed lines. Each flag's
+    text (its identity, RV8.3) holds what the line was and what it became, so a later
+    edit to the same setting raises a new flag."""
     out = []
     is_pkg = os.path.basename(path) == "package.json"
     for old in removed:
         if COVERAGE_RE.search(old) and old not in added:
             pair = next((n for n in added if _skeleton(n) == _skeleton(old)), None)
-            if pair is None or any(y < x for x, y in zip(_numbers(old), _numbers(pair))):
+            if pair is None or _moved(zip(_numbers(old), _numbers(pair)), "down"):
                 out.append(("loosened-threshold", "coverage threshold lowered or removed: " + old.strip()[:50],
                             old + "\n" + (pair or "")))
     for line in added:
@@ -852,7 +909,8 @@ def config_flags(removed, added, path="package.json"):
     if is_pkg:
         gone = [l for l in removed if TEST_SCRIPT_RE.search(l)]
         if gone:
-            out.append(("skipped-test", "package.json test script changed or removed", "\n".join(gone)))
+            now = [l for l in added if TEST_SCRIPT_RE.search(l)]
+            out.append(("skipped-test", "package.json test script changed or removed", "\n".join(gone + [""] + now)))
     return out
 
 
@@ -923,10 +981,23 @@ class Declared:
         return path in self.files["delete"]
 
 
-def flag_id(kind, path, test, text):
-    """A flag's identity: its kind, path, test name and whitespace-normalised line text (RV8.3)."""
+def flag_id(kind, path, test, text, groups=()):
+    """A flag's identity: its kind, path, test name, the groups (classes, describe
+    blocks) enclosing it, and its whitespace-normalised line text (RV8.3)."""
     norm = " ".join((text or "").split())
-    return hashlib.sha256("\0".join((kind, path, test or "", norm)).encode("utf-8")).hexdigest()[:16]
+    parts = (kind, path, test or "", norm)
+    if groups:  # a flag outside any group keeps the identity it had before groups counted
+        parts += ("\x1f".join(str(g) for g in groups),)
+    return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()[:16]
+
+
+def _groups_at(lay, lineno, block=None):
+    """The names of the groups enclosing a test block, or else line `lineno` of `lay`."""
+    if block is not None:
+        return tuple(block.get("groups") or ())
+    if lay is None:
+        return ()
+    return tuple(g["name"] for g in lay.group_chain(lineno))
 
 
 # --- scan --------------------------------------------------------------------
@@ -988,7 +1059,7 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), docs_root=None, 
             return True
         return head_blob(path) == blob
 
-    def add(kind, path, detail, test=None, text=""):
+    def add(kind, path, detail, test=None, text="", groups=()):
         if kind in ("spec-edit", "edited-acceptance") and (path.startswith(spec_dir) or plans.search(path)) \
                 and path in amended:
             if amendment_covers(path):
@@ -996,7 +1067,7 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), docs_root=None, 
                 return
             detail += "; edited again after its recorded amendment"
         flags.append({"kind": kind, "path": path, "detail": detail, "test": test,
-                      "id": flag_id(kind, path, test, text)})
+                      "id": flag_id(kind, path, test, text, groups)})
 
     for f in diff:
         path, status = f["path"], f["status"]
@@ -1048,14 +1119,30 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), docs_root=None, 
     return result
 
 
-def _counterpart(old, idx, added):
+def _nearest(positions, target):
+    """The item of a sorted list nearest target (the earlier one on a tie), or None."""
+    k = bisect.bisect_left(positions, target)
+    near = [positions[j] for j in (k - 1, k) if 0 <= j < len(positions)]
+    return min(near, key=lambda p: abs(p - target)) if near else None
+
+
+def _by_shape(lines):
+    """{skeleton: [indexes, ascending]} of a list of lines."""
+    out = {}
+    for i, line in enumerate(lines):
+        out.setdefault(_skeleton(line), []).append(i)
+    return out
+
+
+def _counterpart(old, idx, added, shapes=None):
     """The added line a changed line became, for its flag identity (RV8.3): the added
     line of the same shape nearest its place in the hunk, else the one at its place,
     else "" (a removal). An unchanged line that moves is never a flag; any further
-    edit to the new version gives the flag a new identity."""
-    same = [i for i, line in enumerate(added) if _skeleton(line) == _skeleton(old)]
+    edit to the new version gives the flag a new identity. `shapes` is
+    _by_shape(added), built once per hunk."""
+    same = (shapes if shapes is not None else _by_shape(added)).get(_skeleton(old))
     if same:
-        return added[min(same, key=lambda i: abs(i - idx))]
+        return added[_nearest(same, idx)]
     return added[idx] if idx < len(added) else ""
 
 
@@ -1076,7 +1163,7 @@ def _scan_test_file(repo, mb, head, f, declared, add, tally):
             if SKIP_RE.search(line):
                 t = new_lay.test_at(new_start + idx) if new_lay else None
                 add("skipped-test", path, "skipped, disabled or focused: " + line.strip()[:60],
-                    test=test_name(t), text=line)
+                    test=test_name(t), text=line, groups=_groups_at(new_lay, new_start + idx, t))
     if status != "M":
         return  # an added file: new tests and helpers raise nothing else
 
@@ -1101,7 +1188,8 @@ def _scan_test_file(repo, mb, head, f, declared, add, tally):
             tally["deleted"][(path, id(b))] = covered("delete", b)
             if not covered("delete", b):
                 add("deleted-test", path, "test no longer defined: " + (b["name"] or "?")[:60],
-                    test=b["name"], text=old_text.replace("\x00", "").split("\n")[b["line"] - 1])
+                    test=b["name"], text=old_text.replace("\x00", "").split("\n")[b["line"] - 1],
+                    groups=_groups_at(old_lay, b["line"], b))
     gone_ids = {id(b) for b in gone_tests}
     gone_group_ids = {id(g) for g in gone_groups}
 
@@ -1118,42 +1206,51 @@ def _scan_test_file(repo, mb, head, f, declared, add, tally):
     base_defs = head_defs = None
     reported = set()
     lang = language(path)
-    added_at, judged, new_spans, new_lines = set(), {}, None, None
+    added_at, judged, new_spans, new_lines, starts = set(), {}, None, None, {}
     for _, added, _, new_start in f["hunks"]:
         added_at.update(range(new_start, new_start + len(added)))
     for removed, added, old_start, new_start in f["hunks"]:
-        a_lines = [l for l in added if ASSERT_RE.search(l) or _threshold_assign(l)]
+        # each line's shape is worked out once per hunk, so a large reformat stays fast
+        shapes, added_set, a_pairs = _by_shape(added), set(added), {}
+        for l in added:
+            if ASSERT_RE.search(l) or _threshold_assign(l):
+                a_pairs.setdefault(_skeleton(l), l)
         for idx, old in enumerate(removed):
-            if old in added or not old.strip():
+            if old in added_set or not old.strip():
                 continue
             lineno = old_start + idx
-            changed = old + "\n" + _counterpart(old, idx, added)  # its identity text (RV8.3)
+            changed = old + "\n" + _counterpart(old, idx, added, shapes)  # its identity text (RV8.3)
             is_assert = bool(ASSERT_RE.search(old) or _threshold_assign(old)) or lineno in in_assert
             block = old_lay.test_at(lineno) if named else None
+            groups = _groups_at(old_lay, lineno, block)
             if is_assert:
-                pair = next((n for n in a_lines if _skeleton(n) == _skeleton(old)), None)
+                pair = a_pairs.get(_skeleton(old))
                 if pair and _loosened(old, pair):  # precise, wherever it is
                     add("loosened-threshold", path, "%s -> %s" % (old.strip()[:40], pair.strip()[:40]),
-                        test=test_name(block), text=old + "\n" + pair)
+                        test=test_name(block), text=old + "\n" + pair, groups=groups)
                     continue
                 span = in_assert.get(lineno)
                 if span is not None and span not in judged:
                     # the whole assertion, however its lines break: its new version is the
                     # assertion of the same shape holding an added line, nearest where it was
-                    if new_spans is None:
+                    if new_spans is None:  # once per file: the new assertions holding an added line, by shape
                         new_lines = new_text.replace("\x00", "").split("\n")
-                        new_spans = sorted(set(assertion_spans(new_lines, _line_deltas(new_lines, lang), lang).values()))
+                        new_spans, starts = {}, {}
+                        for s in sorted(set(assertion_spans(new_lines, _line_deltas(new_lines, lang), lang).values())):
+                            if any(k in added_at for k in range(s[0], s[1] + 1)):
+                                shape_s = _whole_skeleton("\n".join(new_lines[s[0] - 1:s[1]]))
+                                new_spans.setdefault(shape_s, []).append(s)
+                                starts.setdefault(shape_s, []).append(s[0])
                     whole = "\n".join(old_lines[span[0] - 1:span[1]])
                     target = span[0] + new_start - old_start
                     shape = _whole_skeleton(whole)
-                    cands = [s for s in new_spans if any(s[0] <= k <= s[1] for k in added_at)
-                             and _whole_skeleton("\n".join(new_lines[s[0] - 1:s[1]])) == shape]
-                    news = min(cands, key=lambda s: abs(s[0] - target), default=None)
+                    first = _nearest(starts.get(shape, []), target)
+                    news = None if first is None else new_spans[shape][bisect.bisect_left(starts[shape], first)]
                     judged[span] = news is not None and _bound_loosened(
                         whole, "\n".join(new_lines[news[0] - 1:news[1]]), lang)
                     if judged[span]:
                         add("loosened-threshold", path, "%s: %s" % (judged[span], whole.strip()[:60]),
-                            test=test_name(block),
+                            test=test_name(block), groups=groups,
                             text=old + "\n" + "\n".join(new_lines[news[0] - 1:news[1]]))
                         continue
                 if span is not None and judged.get(span):
@@ -1186,9 +1283,11 @@ def _scan_test_file(repo, mb, head, f, declared, add, tally):
                     tally["rewritten"][(path, id(block))] = covered("rewrite", block)
                 if (is_assert or lineno in data) and not covered("rewrite", block):
                     what = "changed or removed: " if is_assert else "expected data changed: "
-                    add("edited-assertion", path, what + old.strip()[:60], test=block["name"], text=changed)
+                    add("edited-assertion", path, what + old.strip()[:60], test=block["name"], text=changed,
+                        groups=groups)
             elif not shared_covered(lineno):
-                add("shared-test-code", path, "shared test code changed or removed: " + old.strip()[:60], text=changed)
+                add("shared-test-code", path, "shared test code changed or removed: " + old.strip()[:60], text=changed,
+                    groups=groups)
 
 
 def main(argv=None):

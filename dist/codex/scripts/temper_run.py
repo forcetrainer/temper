@@ -525,6 +525,7 @@ def init_run(cwd, run_id, plan, gear=3, timeout=DEFAULT_TIMEOUT, now=None, tampe
         "klass": _run_class(root, run_id),
     }
     _pin_plan(st, plan_data)
+    st["plan_first_sha256"] = _sha256(plan_data)  # declared_since_first_pin checks the copy against it
     first = _first_pin_path(st)
     with open(first + ".tmp", "wb") as fh:
         fh.write(plan_data)
@@ -604,14 +605,28 @@ def amend_plan(cwd, run_id, plan, ruling, summary=None, now=None):
 def declared_since_first_pin(cwd, run_id):
     """Test changes entries and **Subset:** tasks in the run's current plan pin that the
     plan as first pinned at init did not have (BU1.6): {"tests": [...], "subset": [...]}.
-    Empty for a run with no first-pin copy."""
+    Empty for a run whose state records no first pin (started by an older temper). The current pin is read through its sha256
+    check (_plan); a first-pin copy whose sha256 init recorded must still match it."""
     st = _load(_root(cwd), run_id)
     empty = {"tests": [], "subset": []}
     first = _first_pin_path(st)
-    if not os.path.exists(first):
-        return empty
+    want = st.get("plan_first_sha256")
+    if not want and not os.path.exists(first):
+        return empty  # a run started by an older temper, which kept no first pin
+    if want:
+        base = st.get("config_base") or st.get("base")
+        try:
+            with open(first, "rb") as fh:
+                data = fh.read()
+        except OSError as exc:
+            raise RunError("the run's first plan pin %s cannot be read (%s); restore it from the plan as it was "
+                           "approved (git show %s:%s)" % (first, exc.strerror or exc, base, st["plan"]))
+        if _sha256(data) != want:
+            raise RunError("the run's first plan pin %s was changed outside temper (its sha256 no longer matches "
+                           "the one recorded at init); restore it from the plan as it was approved "
+                           "(git show %s:%s)" % (first, base, st["plan"]))
     try:
-        return temper_plan.diff_declared(temper_plan.parse(first), temper_plan.parse(_pin_path(st)))
+        return temper_plan.diff_declared(temper_plan.parse(first), _plan(st))
     except temper_plan.PlanError as exc:
         raise RunError(str(exc))
 
@@ -1667,14 +1682,32 @@ def _review_target(st, task):
 
 
 def _acked_ids(st, tag):
-    """Flag identities accepted by `tamper-ack` (RV8.3): the task's own for a task
-    scan; every task's and the final scan's for 'final'. Acknowledgements recorded
-    before flags had identities hold none, so they carry nothing forward."""
+    """Flag identities accepted by `tamper-ack` (RV8.3), each with how many flags of
+    that identity were accepted: the task's own for a task scan; every task's and the
+    final scan's for 'final'. Acknowledgements recorded before flags had identities
+    hold none, so they carry nothing forward."""
     if tag == "final":
         holders = list(st["tasks"].values()) + [st.get("tamper_final") or {}]
     else:
         holders = [_task(st, tag)]
-    return {i for h in holders for i in h.get("tamper_acked") or [] if isinstance(i, str)}
+    counts = {}
+    for h in holders:
+        for i in h.get("tamper_acked") or []:
+            if isinstance(i, str):
+                counts[i] = counts.get(i, 0) + 1
+    return counts
+
+
+def _drop_acked(flags, acked):
+    """The flags an acknowledgement doesn't cover: an identity accepted n times drops
+    at most n flags of that identity, so a second identical flag is raised (RV8.3)."""
+    left, out = dict(acked), []
+    for f in flags:
+        if left.get(f.get("id"), 0) > 0:
+            left[f["id"]] -= 1
+        else:
+            out.append(f)
+    return out
 
 
 def _flag_record(f):
@@ -1693,13 +1726,13 @@ def tamper_check(cwd, run_id, task, approval=None, now=None):
     The scan reads the Test changes that apply from the pinned plan: the task's
     for a task scan, every task's combined for 'final' (RV8). Flags whose
     identity a `tamper-ack` accepted are dropped (the task's own acks for a task
-    scan, every ack for 'final'). Tamper flags don't go through disposition. An
+    scan, every ack for 'final'; an identity accepted n times drops at most n
+    flags). Tamper flags don't go through disposition. An
     open flag on a task blocks finishing it until a re-scan of the task's diff is
     clean (the worker reverted or fixed it) or the orchestrator accepts it with
-    `tamper-ack` (a ruling). A clean task scan is always recorded as a `tamper`
-    event (kind `clean`); a flagged scan is recorded unless its open flags are
-    the same as the last recorded scan's; a clean final scan is recorded only
-    after a flagged one."""
+    `tamper-ack` (a ruling). A clean scan (a task's or the final one) is always
+    recorded as a `tamper` event (kind `clean`); a flagged scan is recorded unless
+    its open flags and its counts are the same as the last recorded scan's."""
     import temper_tamper
     with _locked(cwd, run_id) as st:
         tag, where, start, _base = _review_target(st, task)
@@ -1723,17 +1756,17 @@ def tamper_check(cwd, run_id, task, approval=None, now=None):
         raise RunError(str(exc))
     counts = res.get("counts") or {}
     with _locked(cwd, run_id) as st:
-        acked = _acked_ids(st, tag)
-        flags = [f for f in res["flags"] if f.get("id") not in acked]
+        flags = _drop_acked(res["flags"], _acked_ids(st, tag))
         holder = st.setdefault("tamper_final", {}) if tag == "final" else _task(st, tag)
-        prior = holder.get("tamper") or {}
         records = [_flag_record(f) for f in flags]
         ids = sorted(f["id"] for f in records)
         holder["tamper"] = {"open": bool(flags), "head": head, "acked": False, "flags": records,
                             "counts": counts}
-        # the open flags of the last recorded scan; absent (an older state) always records
-        same = flags and holder.get("tamper_logged") == ids
-        if (flags and not same) or (not flags and (tag != "final" or prior.get("open"))):
+        # the open flags and counts of the last recorded scan; absent (an older state) always
+        # records. A clean scan, of a task or the final one, is always recorded, so the PR's
+        # counts are the latest scan's.
+        same = holder.get("tamper_logged") == ids and holder.get("tamper_logged_counts") == counts
+        if not flags or not same:
             event = {"ev": "tamper", "kind": _clip(",".join(sorted({f["kind"] for f in flags})) or "clean"),
                      "paths": sorted({f["path"][:300] for f in flags}), "flags": records}
             event.update(counts)
@@ -1741,6 +1774,7 @@ def tamper_check(cwd, run_id, task, approval=None, now=None):
                 event["task"] = tag
             _ev(st, event, now)
             holder["tamper_logged"] = ids
+            holder["tamper_logged_counts"] = counts
     return {"task": tag, "open": bool(flags), "flags": flags, "spec_changes": res["spec_changes"],
             "counts": counts, "acknowledged": len(res["flags"]) - len(flags)}
 
@@ -1763,7 +1797,8 @@ def tamper_ack(cwd, run_id, task, ruling, now=None):
                            % (tag, run_id, tag))
         tam.update(open=False, acked=True)
         ids = [f["id"] for f in tam.get("flags", []) if isinstance(f.get("id"), str)]
-        holder["tamper_acked"] = sorted(set(holder.get("tamper_acked") or []) | set(ids))
+        # the open flags weren't covered by earlier acks, so the counts add up
+        holder["tamper_acked"] = sorted([i for i in holder.get("tamper_acked") or [] if isinstance(i, str)] + ids)
         event = {"ev": "ruling", "ruling": _clip("tamper ack: %s" % ruling),
                  "summary": _clip("accepted tamper flags: %s"
                                   % ", ".join(sorted({f["kind"] for f in tam.get("flags", [])})))}

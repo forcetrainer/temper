@@ -341,11 +341,9 @@ def tamper_status(events):
         elif ev == "ruling" and str(e.get("ruling", "")).startswith("tamper ack"):
             key = e.get("task", "final")
             reason = e["ruling"][len("tamper ack"):].lstrip(": ").strip()
-            for f in open_by.get(key, []):
-                same = [a for a in acked if a[0] == key and not f.get("legacy") and a[1].get("id")
-                        and a[1].get("id") == f.get("id")]
-                if not same:
-                    acked.append((key, f, reason))
+            # every open flag is its own item: two flags with one identity (the same line
+            # twice) were both accepted, and a later scan never re-raises an accepted one
+            acked.extend((key, f, reason) for f in open_by.get(key, []))
             open_by[key] = []
     opened = [(k, f, None) for k in order for f in open_by.get(k, [])]
     if "final" in latest:

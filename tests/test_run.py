@@ -1970,10 +1970,37 @@ class DeclaredTestsTests(unittest.TestCase):
             self.assertEqual(read("plan-first.md"), first)
             self.assertEqual(tr.declared_since_first_pin(repo, run)["subset"], [2])
 
+    def test_a_first_pin_or_current_pin_changed_outside_temper_is_an_error(self):
+        with Run([simple(1)]) as r:
+            rd = temper_record.run_dir(r.run, r.repo)
+            with open(os.path.join(rd, "plan-first.md"), "a", encoding="utf-8") as fh:
+                fh.write("\n<!-- edited -->\n")
+            with self.assertRaises(tr.RunError) as cm:
+                tr.declared_since_first_pin(r.repo, r.run)
+            self.assertIn("sha256", str(cm.exception))
+            self.assertIn("git show %s:docs/plan.md" % r.base, str(cm.exception))
+        with Run([simple(1)]) as r:
+            rd = temper_record.run_dir(r.run, r.repo)
+            with open(os.path.join(rd, "plan.md"), "a", encoding="utf-8") as fh:
+                fh.write("\n<!-- edited -->\n")
+            with self.assertRaises(tr.RunError) as cm:
+                tr.declared_since_first_pin(r.repo, r.run)
+            self.assertIn("amend-plan", str(cm.exception))
+
     def test_declared_since_first_pin_is_empty_without_a_first_pin_copy(self):
+        with Run([simple(1)]) as r:  # a run an older temper started: no first pin, none recorded in state
+            os.remove(os.path.join(temper_record.run_dir(r.run, r.repo), "plan-first.md"))
+            with tr._locked(r.repo, r.run) as st:
+                st.pop("plan_first_sha256")
+            self.assertEqual(tr.declared_since_first_pin(r.repo, r.run), {"tests": [], "subset": []})
+
+    def test_a_missing_first_pin_the_state_recorded_is_an_error(self):
         with Run([simple(1)]) as r:
             os.remove(os.path.join(temper_record.run_dir(r.run, r.repo), "plan-first.md"))
-            self.assertEqual(tr.declared_since_first_pin(r.repo, r.run), {"tests": [], "subset": []})
+            with self.assertRaises(tr.RunError) as cm:
+                tr.declared_since_first_pin(r.repo, r.run)
+            self.assertIn("cannot be read", str(cm.exception))
+            self.assertIn("git show %s:docs/plan.md" % r.base, str(cm.exception))
 
 
 if __name__ == "__main__":
