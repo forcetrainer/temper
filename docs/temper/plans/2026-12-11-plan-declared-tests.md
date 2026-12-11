@@ -6,9 +6,9 @@ This run is driven by the installed temper 0.2.0, which doesn't read Test change
 
 ## Task 1: Plan format, lint and pinning for Test changes and Subset
 
-- **Goal:** The plan parser reads each task's optional Test changes (`delete:` and `rewrite:` lists of backticked entries) and its optional **Subset:** line. Lint checks their form and warns as BU1.4 says. `init` keeps the plan as first pinned. `init` and `amend-plan` refuse Test changes while the run is gear 1. `plan.amend` records the entries and Subset tasks that amendment added or changed.
+- **Goal:** The plan parser reads each task's optional Test changes (`delete:` and `rewrite:` lists of backticked entries) and its optional **Subset:** line. Lint checks their form and warns as BU1.4 says. `init` keeps the plan as first pinned. `init` and `amend-plan` refuse Test changes while the run is gear 1. `plan.amend` records the entries and Subset tasks that amendment added or changed. The brief's standing rules and the worker prompt carry BU3.1's rules as amended (moved here from task 5: the spec commit makes the standing-rules tests fail until they match).
 - **Spec:** [build#BU1], [records#RC4]
-- **Files:** `scripts/temper_plan.py`, `scripts/temper_run.py`, `scripts/temper_record.py`, `tests/test_plan.py`, `tests/test_run.py`, `tests/test_record.py`, `tests/test_record_append.py`, `dist/**`
+- **Files:** `scripts/temper_plan.py`, `scripts/temper_run.py`, `scripts/temper_record.py`, `scripts/temper_brief.py`, `src/agents/worker.md`, `schemas/event.json`, `tests/test_plan.py`, `tests/test_run.py`, `tests/test_record.py`, `tests/test_record_append.py`, `tests/test_brief.py`, `tests/test_prompts.py`, `dist/**`
 - **Tests:**
   - A task with `- **Test changes:**` and the lines `delete: `tests/a.py::test_x`, `tests/b.py`` and `rewrite: `tests/a.py::TestK`` parses to delete `["tests/a.py::test_x", "tests/b.py"]` and rewrite `["tests/a.py::TestK"]`. A task without the field parses to two empty lists, and lint passes it as today.
   - A JavaScript title holding a comma or `::` inside backticks (`` `t.test.js::returns a, b` ``) is one entry.
@@ -16,7 +16,9 @@ This run is driven by the installed temper 0.2.0, which doesn't read Test change
   - Lint warns, without failing, when a declared file or test doesn't exist at the given base, and when a task's Acceptance leaves out `test_command` from `temper.toml` and has no **Subset:** line. With no `test_command` configured there is no such warning.
   - `init --gear 1` with a plan that has Test changes refuses, naming the fix. `amend-plan` adding Test changes refuses on a gear 1 run, and is accepted once an `escalate` event to gear 2 is recorded.
   - `init` keeps a first-pin copy of the plan. `amend-plan`, and resume's re-pin of a committed plan edit, keep it unchanged. `plan.amend` lists the Test changes entries in the new pin that weren't in the previous pin, and the tasks whose **Subset:** line was added or changed against the previous pin (RC4). Separately, a function returns that comparison for any run (current pin against first pin), and it is empty for a run that has no first-pin copy. The record validator accepts these fields.
-- **Test changes:** none expected.
+  - The brief's standing rules match BU3.1's four bullets verbatim, in order; the worker prompt holds each of them.
+- **Test changes:**
+  - rewrite: `tests/test_brief.py::test_standing_rules_are_verbatim_from_the_build_spec`, `tests/test_prompts.py::test_standing_rules_verbatim_from_build_spec`
 - **Acceptance:**
   ```
   python3 build/generate.py
@@ -127,7 +129,7 @@ This run is driven by the installed temper 0.2.0, which doesn't read Test change
 ## Task 5: Briefs, agent prompts, skill and guide
 
 - **Goal:** Workers, reviewers and the orchestrator follow the new rules.
-  - **Task briefs** quote the task's Test changes and carry the new standing rule. A final-review fix brief built with `--run` carries every task's Test changes combined. Gear 1 briefs carry none.
+  - **Task briefs** quote the task's Test changes (task 1 already updated the standing rules). A final-review fix brief built with `--run` carries every task's Test changes combined. Gear 1 briefs carry none.
   - **Worker prompt:** same rule.
   - **Task reviewer:** checks declared deletions and rewrites, and Subset coverage (RV2.2).
   - **Plan reviewer:** counts a wrong declaration or a thin Subset as a contradiction (RV6).
@@ -146,8 +148,7 @@ This run is driven by the installed temper 0.2.0, which doesn't read Test change
   - A task brief for a task with `delete: `tests/a.py::test_x`` contains that entry inside a quoted data block and the rule "don't edit or delete existing tests other than those in the task's Test changes", and no longer contains "unless the task's spec sections change the behaviour they check".
   - `adhoc --run R` for a final-review fix includes every task's entries. `adhoc --gear 1` includes none, and says so.
   - `test_prompts` checks that the worker, task-reviewer, plan-reviewer and final-reviewer prompts and the skill name Test changes, and that the skill no longer mentions `--allow`.
-- **Test changes:**
-  - rewrite: `tests/test_brief.py::test_standing_rules_are_verbatim_from_the_build_spec`, `tests/test_prompts.py::test_standing_rules_verbatim_from_build_spec`
+- **Test changes:** none expected (task 1 took the standing-rules tests).
 - **Acceptance:**
   ```
   python3 build/generate.py
