@@ -722,6 +722,12 @@ def restart_task(cwd, run_id, task, reset_limits=False, ruling=None, now=None):
         lane = _task(st, n)
         if lane["status"] == FINISHED:
             raise RunError("task %d has finished; fix it with a new task instead (FL9.2)" % n)
+        other = sorted(int(k) for k, v in st["tasks"].items() if v["status"] == RUNNING and int(k) != n)
+        if other:
+            # the checkout's uncommitted edits are the running task's work, never this task's
+            raise RunError("task %d is running in the run checkout; finish it (`temper_run.py finish %s %d`) or "
+                           "block it (`temper_run.py block %s %d --summary <why>`) before restarting task %d"
+                           % (other[0], run_id, other[0], run_id, other[0], n))
         saved = None
         if lane.get("start"):
             _check_checkout(st)
@@ -991,6 +997,17 @@ def run_acceptance(cwd, run_id, task, now=None):
         return _acc_record(st, snap, total, failed, now)
 
 
+def _require_running(st, n, what):
+    """Guard for block and dispatch-failed: only a running task can become blocked."""
+    lane = _task(st, n)
+    if lane["status"] != RUNNING:
+        if lane["status"] == FINISHED:
+            raise RunError("task %d is finished; nothing to %s (fix it with a new task instead, FL9.2)" % (n, what))
+        raise RunError("task %d is %s, not running; nothing to %s (start it with `temper_run.py start %s %d`)"
+                       % (n, lane["status"], what, st["run"], n))
+    return lane
+
+
 def _block(st, n, summary, now=None):
     lane = _task(st, n)
     note, shas = _commits_note(st, lane, n)
@@ -1005,6 +1022,7 @@ def _block(st, n, summary, now=None):
 
 def block_task(cwd, run_id, task, summary, now=None):
     with _locked(cwd, run_id) as st:
+        _require_running(st, int(task), "block")
         return {"task": int(task), "blocker": _block(st, int(task), summary, now)}
 
 
@@ -1032,7 +1050,7 @@ def dispatch_failed(cwd, run_id, task, kind="timeout", now=None):
     """A timed-out or stalled worker gets one fresh retry; a second failure is a blocker (BU4.4)."""
     with _locked(cwd, run_id) as st:
         n = int(task)
-        lane = _task(st, n)
+        lane = _require_running(st, n, "retry")
         lane["dispatch_failures"] += 1
         action = "retry" if lane["dispatch_failures"] < MAX_DISPATCH_FAILURES else "blocked"
         # role and outcome use the export allowlist's tokens (temper_record ROLES, OUTCOMES_ATTEMPT)

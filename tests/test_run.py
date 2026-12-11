@@ -693,6 +693,43 @@ class FixRound2Tests(unittest.TestCase):
         for name in ("land", "hold", "release", "LANDED", "REOPENED", "REPLAN"):
             self.assertFalse(hasattr(tr, name), name)
 
+    def test_block_and_dispatch_failed_refuse_a_task_that_is_not_running(self):
+        with Run([simple(1), simple(2)]) as r:
+            for call in (lambda: tr.block_task(r.repo, r.run, 2, "x"),
+                         lambda: tr.dispatch_failed(r.repo, r.run, 2, "stall")):
+                with self.assertRaises(tr.RunError) as cm:  # pending: never started
+                    call()
+                self.assertIn("temper_run.py start", str(cm.exception))
+            tr.start_task(r.repo, r.run, 1)
+            r.do(1, {"f1.txt": "one\n"})
+            tr.finish_task(r.repo, r.run, 1)
+            with self.assertRaises(tr.RunError) as cm:
+                tr.block_task(r.repo, r.run, 1, "late")
+            self.assertIn("task 1 is finished; nothing to block", str(cm.exception))
+            with self.assertRaises(tr.RunError) as cm:
+                tr.dispatch_failed(r.repo, r.run, 1, "stall")
+            self.assertIn("task 1 is finished", str(cm.exception))
+            self.assertEqual((lane_of(r, 1)["status"], lane_of(r, 1)["dispatch_failures"]), ("finished", 0))
+            self.assertEqual(events(r.repo, r.run, "blocker"), [])
+            self.assertEqual(events(r.repo, r.run, "dispatch"), [])
+
+    def test_restart_refuses_while_another_task_runs_and_keeps_its_edits(self):
+        with Run([simple(1), simple(2)]) as r:
+            tr.start_task(r.repo, r.run, 1)
+            tr.block_task(r.repo, r.run, 1, "stuck")
+            tr.start_task(r.repo, r.run, 2)
+            write(os.path.join(r.repo, "f2.txt"), "task 2 half done\n")
+            with self.assertRaises(tr.RunError) as cm:
+                tr.restart_task(r.repo, r.run, 1)
+            self.assertIn("task 2 is running", str(cm.exception))
+            self.assertIn("temper_run.py finish %s 2" % r.run, str(cm.exception))
+            with open(os.path.join(r.repo, "f2.txt")) as fh:
+                self.assertEqual(fh.read(), "task 2 half done\n")  # not salvaged or cleared
+            self.assertEqual(lane_of(r, 1)["status"], "blocked")
+            r.do(2, {"f2.txt": "two\n"})
+            tr.finish_task(r.repo, r.run, 2)
+            self.assertEqual(tr.restart_task(r.repo, r.run, 1)["saved"], None)  # nothing running: allowed
+
     def test_finish_refuses_a_dirty_lane(self):
         with Run([simple(1)]) as r:
             lane = tr.start_task(r.repo, r.run, 1)
