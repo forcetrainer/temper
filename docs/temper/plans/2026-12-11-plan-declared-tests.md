@@ -35,10 +35,11 @@ This run is driven by the installed temper 0.2.0, which doesn't read Test change
   - Changed or removed lines of shared test code are always flagged; added lines are not.
   - A class or file deleted whole under `delete:` covers its set-up and helpers.
   - Each flag carries an identity: kind, path, test name and a hash of the whitespace-normalised line text.
-  - `--allow` is removed.
+  - `--allow` is removed, from the scan and from `temper_run.py tamper` (its `allow` argument and option), so the suite passes after this task.
+  - `scan(..., with_counts=True)` also returns `counts`: tests deleted and rewritten, declared and undeclared. The default return is unchanged.
   - The standalone CLI reads Test changes from the pinned plan with `--run` and `--task`, uses the combined set with `--run` alone, and uses none without `--run`.
 - **Spec:** [review#RV8], [build#BU1]
-- **Files:** `scripts/temper_tamper.py`, `tests/test_tamper.py`, `dist/**`
+- **Files:** `scripts/temper_tamper.py`, `scripts/temper_run.py`, `tests/test_tamper.py`, `tests/test_brief.py`, `dist/**`
 - **Tests:**
   - **Declared deletions.** Deleting `test_a` (3 assertions) with `delete: `tests/test_x.py::test_a`` gives no flag. With nothing declared it gives exactly one `deleted-test` flag, with no `edited-assertion` flags from its body.
   - **Declared rewrites.**
@@ -53,11 +54,12 @@ This run is driven by the installed temper 0.2.0, which doesn't read Test change
     - A JavaScript `it("returns a, b")` is matched by its title.
     - In a file the scan can't name tests in (a `.rs` file under `tests/`), any entry for the file covers it.
   - **Flag identity.** Each flag has `test` (name or null) and `id` (a stable hash). Moving the same removed line within the file keeps its `id`, and changing the line's text changes it.
-  - **No `--allow`.** `--allow` no longer exists: `scan()` has no `allow` argument, and the CLI rejects the flag as unknown.
+  - **No `--allow`.** `--allow` no longer exists: `scan()` has no `allow` argument, and both CLIs (`temper_tamper.py scan`, `temper_run.py tamper`) reject the flag as unknown.
+  - **Counts.** With 2 declared deletions, 1 undeclared deletion and 1 declared rewrite, `with_counts=True` returns deleted 3, rewritten 1, declared 3, undeclared 1.
   - **CLI.** `scan --run R --task 2` uses task 2's entries, and `--run R` alone uses every task's entries combined.
   - **Precise checks keep working.** Spec edits since approval, edited acceptance commands, runner-config deselection and `.gitattributes` changes are still flagged whatever is declared. Amendment exemptions work as before.
 - **Test changes:**
-  - delete: `tests/test_tamper.py::test_allowed_test_path_is_not_flagged`, `tests/test_tamper.py::test_allow_exempts_assertion_edits_only`, `tests/test_tamper.py::test_bad_allow_paths_error`
+  - delete: `tests/test_tamper.py::test_allowed_test_path_is_not_flagged`, `tests/test_tamper.py::test_allow_exempts_assertion_edits_only`, `tests/test_tamper.py::test_bad_allow_paths_error`, `tests/test_brief.py::test_allow_needs_a_ruling_and_records_it`
   - rewrite: `tests/test_tamper.py::test_expected_data_edits`, `tests/test_tamper.py::test_identifier_tokens_not_substrings`
 - **Acceptance:**
   ```
@@ -71,8 +73,7 @@ This run is driven by the installed temper 0.2.0, which doesn't read Test change
 ## Task 3: Run integration: declared lists, acknowledgements carried forward, records, finish gate
 
 - **Goal:**
-  - `temper_run.py tamper` passes each task's Test changes to the scan, and every task's combined for `final`. `--allow` is removed.
-  - `tamper-ack` stores the identities it accepts. Later scans of the task, and the final scan, drop flags whose identity was accepted. Acknowledgements with no identities (older runs) don't carry forward.
+  - `temper_run.py tamper` passes each task's Test changes to the scan, and every task's combined for `final`.   - `tamper-ack` stores the identities it accepts. Later scans of the task, and the final scan, drop flags whose identity was accepted. Acknowledgements with no identities (older runs) don't carry forward.
   - A scan whose open flag set is unchanged from the last recorded one records no new event, and a clean task scan is always recorded.
   - `tamper` events record flags (kind, path, test clipped to 100 characters, id) and the deleted, rewritten, declared and undeclared counts. The record validator and the compact record accept them.
   - `finish` and `reviewed` treat a trivial-tier task with Test changes or a **Subset:** as needing review.
@@ -85,10 +86,8 @@ This run is driven by the installed temper 0.2.0, which doesn't read Test change
   - **No duplicate events.** Re-running `tamper` on an unchanged HEAD with the same open flags adds no second `tamper` event.
   - **Older acknowledgements.** A state file with an acknowledgement that has no identities raises its flags again on the next scan.
   - **Finish gate.** A trivial-tier task with Test changes is refused by `finish` until it is reviewed. The same task without Test changes or a Subset finishes unreviewed, as today.
-  - **No `--allow`.** `tamper --allow` is rejected as unknown.
   - **Record validation.** The validator rejects a `tamper` flag whose `test` is over 100 characters. Compact keeps the counts on the task line.
-- **Test changes:**
-  - delete: `tests/test_brief.py::test_allow_needs_a_ruling_and_records_it`
+- **Test changes:** none expected (task 2 removed `--allow` and its test).
 - **Acceptance:**
   ```
   python3 build/generate.py
