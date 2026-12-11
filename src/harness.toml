@@ -2,7 +2,7 @@
 
 [plugin]
 name = "temper"
-version = "0.1.0"
+version = "0.2.0"
 description = "A lighter agent workflow for Claude Code and Codex: from request to reviewed PR, with two human gates."
 
 [vars]
