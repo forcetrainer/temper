@@ -470,7 +470,7 @@ class SecondFamilyTests(unittest.TestCase):
         self.assert_not_run("exit", "exit 3")
 
     def test_a_timeout_is_not_run(self):
-        self.assert_not_run("sleep", "timed out", timeout=1)
+        self.assert_not_run("sleep", "timed out", timeout=0.3)
 
     def test_a_valid_verdict_runs_with_the_diff_and_specs(self):
         r, res = self.run_reviewer("valid")

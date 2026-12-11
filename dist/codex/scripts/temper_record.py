@@ -178,30 +178,53 @@ def validate_event(event, schema=None):
 
 # --- locations ---------------------------------------------------------------
 
+_MAIN_ROOTS = {}
+
+
 def main_root(cwd=None):
-    """The main checkout root, even when cwd is inside a linked worktree."""
+    """The main checkout root, even when cwd is inside a linked worktree.
+
+    Every record read and write needs it, so the answer is kept per directory
+    for the life of the process, and re-checked only if the root has gone.
+    """
     cwd = os.path.abspath(cwd or os.getcwd())
-    try:
-        proc = subprocess.run(
-            ["git", "rev-parse", "--git-common-dir"],
-            cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        )
-    except OSError:
-        raise RecordError("git is not installed or not on PATH; install git")
-    if proc.returncode != 0:
-        raise RecordError("%s is not inside a git repository; run from the project (git init if it has none)" % cwd)
+    key = os.path.realpath(cwd)
+    root = _MAIN_ROOTS.get(key)
+    if root is not None and os.path.isdir(key) and os.path.exists(os.path.join(root, ".git")):
+        return root
+    root = _find_main_root(cwd)
+    _MAIN_ROOTS[key] = root
+    return root
+
+
+def _find_main_root(cwd):
     def git(*args):
         return subprocess.run(["git", *args], cwd=cwd, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True)
 
-    common = os.path.realpath(os.path.join(cwd, proc.stdout.strip()))
-    gitdir = git("rev-parse", "--git-dir")
-    top = git("rev-parse", "--show-toplevel")
-    # In the main worktree (any layout: submodule, --separate-git-dir) the
-    # git dir is the common dir, and the toplevel is the root.
-    if gitdir.returncode == 0 and top.returncode == 0 and \
-            os.path.realpath(os.path.join(cwd, gitdir.stdout.strip())) == common:
-        return top.stdout.strip()
+    try:
+        # One call for the usual case; outside a work tree --show-toplevel
+        # fails, and the separate calls below sort that out.
+        both = git("rev-parse", "--git-common-dir", "--git-dir", "--show-toplevel")
+    except OSError:
+        raise RecordError("git is not installed or not on PATH; install git")
+    lines = both.stdout.splitlines()
+    if both.returncode == 0 and len(lines) == 3:
+        common = os.path.realpath(os.path.join(cwd, lines[0]))
+        # In the main worktree (any layout: submodule, --separate-git-dir) the
+        # git dir is the common dir, and the toplevel is the root.
+        if os.path.realpath(os.path.join(cwd, lines[1])) == common:
+            return lines[2]
+    else:
+        proc = git("rev-parse", "--git-common-dir")
+        if proc.returncode != 0:
+            raise RecordError("%s is not inside a git repository; run from the project (git init if it has none)" % cwd)
+        common = os.path.realpath(os.path.join(cwd, proc.stdout.strip()))
+        gitdir = git("rev-parse", "--git-dir")
+        top = git("rev-parse", "--show-toplevel")
+        if gitdir.returncode == 0 and top.returncode == 0 and \
+                os.path.realpath(os.path.join(cwd, gitdir.stdout.strip())) == common:
+            return top.stdout.strip()
     # In a linked worktree: the usual layout is <root>/.git ...
     if os.path.basename(common) == ".git":
         return os.path.dirname(common)
