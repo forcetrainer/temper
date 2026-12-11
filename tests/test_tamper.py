@@ -751,6 +751,35 @@ class DeclaredTestChangesTests(unittest.TestCase):
         self.assertEqual(kinds(self.scan()), ["edited-assertion"])
         self.assertEqual(self.scan(test_changes=tc(rewrite=[rel + "::test_a"]))["flags"], [])
 
+    def test_a_loosened_bound_whose_comparator_sits_in_brackets_is_a_loosened_threshold(self):
+        py = "import unittest\n\n\nclass B(unittest.TestCase):\n    def test_a(self):\n"
+        for rel, text, old in (
+                ("tests/test_x.py", "def test_a():\n    assert (\n        score()\n        >= 0.9\n    )\n",
+                 ">= 0.9"),
+                ("tests/test_y.py", py + "        self.assertTrue(\n            score() >=\n            0.9)\n",
+                 "0.9)"),
+                ("web/b.test.js", "it('test_a', () => {\n  expect(score() >=\n    0.9).toBe(true);\n});\n",
+                 "0.9)")):
+            with self.subTest(rel):
+                declared = tc(rewrite=[rel + "::test_a"])
+                self.base_with(rel, text)
+                self.edit(rel, old, old.replace("0.9", "0.1"))
+                self.assertEqual([(f["kind"], f["test"]) for f in self.scan(test_changes=declared)["flags"]],
+                                 [("loosened-threshold", "test_a")])
+                self.reset()
+                self.edit(rel, old, old.replace("0.9", "0.95"))  # tightened
+                self.assertEqual(self.scan(test_changes=declared)["flags"], [])
+
+    def test_an_upper_bound_in_brackets_loosens_upward(self):
+        rel = "tests/test_u.py"
+        declared = tc(rewrite=[rel + "::test_a"])
+        self.base_with(rel, "def test_a():\n    assert (\n        elapsed()\n        < 2.0\n    )\n")
+        self.edit(rel, "< 2.0", "< 9.0")
+        self.assertEqual(kinds(self.scan(test_changes=declared)), ["loosened-threshold"])
+        self.reset()
+        self.edit(rel, "< 2.0", "< 1.0")
+        self.assertEqual(self.scan(test_changes=declared)["flags"], [])
+
     def test_an_arrow_in_a_multi_line_assertion_is_not_a_comparator(self):
         rel = "web/arrow.test.js"
         self.base_with(rel, "it('doubles', () => {\n  expect(\n    [1, 2].map((x) => x * 2),\n"

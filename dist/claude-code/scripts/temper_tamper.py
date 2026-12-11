@@ -315,16 +315,51 @@ def _bound_parts(text, lang):
     return parts
 
 
+NESTED_SCOPE_RE = re.compile(r"\b(?:for|lambda|function|func)\b|=>")
+
+
+def _free_comparators(text, lang):
+    """The comparators ('>' or '<' first characters) of an assertion that sit inside
+    brackets but not in a function or comprehension: not inside `{...}` (a block), and
+    not in a bracket group holding `for`, `lambda`, `function`, `func` or `=>`."""
+    masked, depth = _masked(text.replace("\\\n", "  "), lang)
+    found = set()
+    for c in COMPARATOR_RE.finditer(masked):
+        k, d, nested = c.start(), depth[c.start()], False
+        while d > 0 and not nested:
+            open_at = next(j for j in range(k - 1, -1, -1) if masked[j] in "([{" and depth[j] == d - 1)
+            close_at = next((j for j in range(c.end(), len(masked)) if masked[j] in ")]}" and depth[j] == d),
+                            len(masked))
+            group = "".join(ch for j, ch in enumerate(masked[open_at + 1:close_at], open_at + 1)
+                            if depth[j] == d)
+            nested = masked[open_at] == "{" or bool(NESTED_SCOPE_RE.search(group))
+            k, d = open_at, d - 1
+        top = "".join(ch for j, ch in enumerate(masked) if depth[j] == 0)
+        if not nested and not NESTED_SCOPE_RE.search(top):
+            found.add(c.group(1)[0])
+    return found
+
+
 def _whole_skeleton(text):
     return _skeleton(text.replace("\\\n", " "))
 
 
 def _bound_loosened(old, new, lang):
     """True when two versions of one assertion (any number of lines) differ only in
-    numbers and the bound its own comparator governs got looser."""
+    numbers and the bound its own comparator governs got looser. When no governing
+    comparator is found but a comparator sits in brackets outside any function or
+    comprehension (`assert (x\\n >= 0.9)`, `assertTrue(x >=\\n 0.9)`), the whole
+    assertion is judged by that comparator's direction, erring toward a flag."""
     if _whole_skeleton(old) != _whole_skeleton(new):
         return False
     before, after = _bound_parts(old, lang), _bound_parts(new, lang)
+    if not before and not after:
+        a, b = _numbers(old.replace("\\\n", " ")), _numbers(new.replace("\\\n", " "))
+        ways = _free_comparators(old, lang)
+        if len(a) != len(b):
+            return False
+        return ((">" in ways and any(y < x for x, y in zip(a, b)))
+                or ("<" in ways and any(y > x for x, y in zip(a, b))))
     if len(before) != len(after):
         return False
     for (a_text, way), (b_text, _) in zip(before, after):
