@@ -63,7 +63,7 @@ For each task, in turn (BU5):
 ## BU6. Finishing a task
 
 1. A task finishes when its review has no open real defect (or its tier skips review) and the run checkout is clean.
-2. **Finish gate:** `temper_run.py finish` refuses a task unless its latest commit has a clean tamper scan, or its flags were accepted with a `tamper-ack` ruling ([review](review.md) RV8). Acceptance is checked earlier, at commit: with the accept gate (on by default from the CLI), a task commit needs a passing acceptance run on exactly the tree being committed (BU3.3).
+2. **Finish gate:** `temper_run.py finish` refuses a task unless its latest commit has a clean tamper scan, or its flags were accepted with a `tamper-ack` ruling ([review](review.md) RV8). Acceptance is checked earlier, at commit: with the accept gate (on by default from the CLI), a task commit needs a passing acceptance run on exactly the tree being committed (BU3.3). With the review gate (also on by default from the CLI), `finish` also refuses a task whose tier needs review unless its last recorded review covered the current HEAD with no open real defect; a commit after that review needs a new review first.
 3. There is no landing step: tasks commit straight onto the run branch, so the commits that were reviewed are the branch's commits.
 
 ## BU7. Commits
@@ -81,3 +81,4 @@ For each task, in turn (BU5):
 3. Uncommitted edits left by a crashed worker are saved as a patch under the run record, recorded, and discarded from the tree, so preflight's clean-tree check passes; the task restarts or resumes from its last commit.
 4. A task left unfinished resumes in the run checkout from its last commit; its commits stay on the run branch. Side-by-side worktrees (BU5) are not resumed: the orchestrator removes any left over, records a ruling naming the tasks whose work was discarded, and those tasks are built again in the run checkout.
 5. The resume type (warm or cold) and what it resumed from are recorded.
+6. Run state written by a temper that built tasks in separate lane worktrees is read as finished only where its work is already on the run branch (a landed task, or a lane whose branch is an ancestor of the run HEAD). Anything else is refused, with the fix: finish that run with the older temper, or end it and start a new run.
