@@ -29,7 +29,7 @@ Each: `t` (seconds since run start), `ev`, and `task` where relevant.
 
 Written by `temper_record.py compact`. Target 5–15 KB for an 8-task run.
 1. One header line: run facts and totals.
-2. One line per task: tier, model, and attempts as a list (role, duration, tokens, resumed, outcome); validation retries; its last tamper scans (at most 3); whether it finished.
+2. One line per task: tier, model, and attempts as a list (role, duration, tokens, resumed, outcome); validation retries; its last tamper scans (at most 3), the last one with its flags and whether they were accepted; whether it finished.
 3. One line per finding.
 4. One line per question, playback correction, gate, stop, alert, ruling, plan amendment, spec change, deferral, blocker, escalation and redirect.
 Times are seconds from run start; defaults omitted; enum values short-coded. `temper_record.py show` expands a record for reading.
