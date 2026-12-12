@@ -127,6 +127,20 @@ The orchestrator pushes and opens the PR; it never merges (X3). The "explain in 
 
 If the push or PR creation can't be done, the run ends with the branch committed locally and the exact commands to push and open the PR, with the body saved to a file.
 
+**A PR with a blocker can't be merged by accident.** The PR is *blocked* when the rendered body lists any blocker under Needs your attention; the render script decides this and prints the commands that fit.
+1. **New PR:** a blocked PR is opened as a draft, which GitHub won't merge, with `[Blocked]` at the start of its title. If GitHub refuses the draft, temper never opens a normal PR instead: the run ends as above (branch pushed, body saved), and the user is told why and given the normal (not draft) command, with the tag in the title, to open it themselves.
+2. **Follow-up:** when the follow-up's own run adds a blocker, a PR that isn't a draft becomes one, with the tag. One that is already a draft without the tag is the user's own: it stays as it is, with no tag. Every blocker an earlier run's body listed is listed again, including those the orchestrator wrote in its PR input, unless a later review resolved it. temper removes the tag and marks the PR ready only when the title has the tag, the body lists no blocker, and the record of every earlier run on the PR was read. Otherwise it leaves the draft state and title as they are: a PR with only older blockers may have been marked ready by the user. When a missing record is the reason, temper says so. The rest of the title is never changed. If GitHub refuses to make it a draft again, temper still adds the tag and tells the user.
+3. Only the user marks a PR ready while a blocker is listed. temper says in its handoff that the PR is a draft, why, and that "Ready for review" on GitHub overrides it.
+
+**Must do:**
+- a new PR with a blocker is never open for merging unless the user made it so;
+- temper never marks a PR ready while a blocker may be open, and never one it didn't make a draft;
+- a PR with no blockers is opened ready, with no tag, as before.
+
+**May miss:**
+- a blocker the user shipped stays listed after a later run fixes it, when no review links the two: the PR stays a draft until the user marks it ready;
+- a user who marks a blocked PR ready and then merges it.
+
 ## FL14. Visual checks (on request only)
 
 temper never runs visual UAT by default. When the user asks ("do a visual review"), it renders the pages or screens at real sizes, reports problems as findings, and, if the user authorises it, fixes them through the normal task loop. Browser tools are probed only when this is enabled.
