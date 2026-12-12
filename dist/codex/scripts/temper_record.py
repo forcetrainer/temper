@@ -531,6 +531,17 @@ def _dumps(obj):
     return json.dumps(obj, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 
+def _tamper_flag(flag):
+    """A tamper flag's names, clipped: kind, path, test and groups."""
+    out = {}
+    for key, limit in (("kind", STR_MAX), ("path", PATH_MAX), ("test", STR_MAX)):
+        if isinstance(flag.get(key), str):
+            out[key] = _clip(flag[key], limit)
+    if isinstance(flag.get("groups"), list) and flag["groups"]:
+        out["groups"] = [_clip(str(g)) for g in flag["groups"]]
+    return out
+
+
 def compact_events(events, run_id, skipped=0):
     """Turn live-log events into compact lines (a list of dicts), within budget."""
     events = [e for e in events if isinstance(e, dict) and isinstance(e.get("ev"), str)]
@@ -633,12 +644,19 @@ def compact_events(events, run_id, skipped=0):
             if isinstance(paths, list) and paths:
                 tm["paths"] = [_clip(p, PATH_MAX) for p in paths[:CAP_TAMPER_PATHS] if isinstance(p, str)]
                 tm["n"] = len(paths)
+            if isinstance(ev.get("flags"), list):  # with "ok", kept for the last scan only (RC5)
+                if t is not None:
+                    tm["t"] = t
+                tm["flags"] = [_tamper_flag(f) for f in ev["flags"] if isinstance(f, dict)]
             row["_tm"].append(tm)
             # the latest scan's test counts (RV8.5); an older event without them leaves the row as it was
             got = {k: ev[k] for k in TAMPER_COUNTS
                    if isinstance(ev.get(k), int) and not isinstance(ev.get(k), bool) and ev[k] >= 0}
             if len(got) == len(TAMPER_COUNTS):
                 row.update(got)
+        elif name == "ruling" and str(ev.get("ruling", "")).startswith("tamper ack"):
+            if get_task(task_of(ev))["_tm"]:
+                get_task(task_of(ev))["_tm"][-1]["ok"] = True
         elif name == "commit":
             row = get_task(task_of(ev))
             if isinstance(ev.get("sha"), str):
@@ -717,7 +735,8 @@ def compact_events(events, run_id, skipped=0):
             if len(commits) > CAP_COMMITS:
                 row["c_n"] = len(commits)
         if tamper:
-            row["tamper"] = tamper[-CAP_TAMPER:]  # every scan is recorded: the last ones count (RC5)
+            row["tamper"] = [{k: v for k, v in tm.items() if k not in ("t", "flags", "ok")}
+                             for tm in tamper[-CAP_TAMPER:-1]] + tamper[-1:]  # the last one with its flags (RC5)
         task_lines.append(row)
 
     return _fit_budget(header, task_lines, findings, others)
@@ -737,8 +756,8 @@ def _fit_budget(header, task_lines, findings, others):
     """Hold the record under MAX_COMPACT_BYTES. Task rows, rulings, alerts,
     deferrals and stops are kept as long as anything else can be shed; shed
     order: finding summaries, then low-severity findings, then other events;
-    only if that is not enough are protected events, then task rows, cut from
-    the end. Everything shed is counted in header["dropped"]."""
+    only if that is not enough are protected events, then tamper flags (a scan
+    says how many more it had), then task rows, cut from the end. Everything shed is counted in header["dropped"]."""
     def sz(l):
         return len(_dumps(l).encode("utf-8")) + 1
 
@@ -776,6 +795,11 @@ def _fit_budget(header, task_lines, findings, others):
                 shed[kind] = shed.get(kind, 0) + 1
             i -= 1
     task_lines = list(task_lines)
+    for tm in [row["tamper"][-1] for row in reversed(task_lines) if row.get("tamper")]:
+        while total[0] > limit and tm.get("flags"):
+            total[0] -= sz(tm["flags"].pop())
+            tm["more"] = tm.get("more", 0) + 1
+            shed["flags"] = shed.get("flags", 0) + 1
     while total[0] > limit and task_lines:
         total[0] -= sz(task_lines.pop())
         shed["tasks"] = shed.get("tasks", 0) + 1
@@ -940,6 +964,11 @@ def render_lines(lines):
                 out.append("  (%s attempts in all, first %s shown)" % (l["a_n"], len(l.get("a", []))))
             for tm in l.get("tamper", []):
                 out.append("  tamper: %s %s" % (tm.get("kind", "?"), " ".join(tm.get("paths", []))))
+                for f in tm.get("flags") or []:
+                    out.append("    %s: %s %s%s" % ("accepted" if tm.get("ok") else "open", f.get("kind", "?"), f.get("path", "?"),
+                                                    "::" + f["test"] if f.get("test") else ""))
+                if tm.get("more"):
+                    out.append("    (and %s more flags, not kept)" % tm["more"])
             if all(key in l for key in TAMPER_COUNTS):
                 out.append("  tests: deleted=%s rewritten=%s declared=%s undeclared=%s"
                            % tuple(l[key] for key in TAMPER_COUNTS))
@@ -1011,6 +1040,8 @@ GATE_WHICH = ("spec", "plan", "pr", "design")
 # (test_strip_summaries_scrubs_short_free_form_fields) requires "approved" to be scrubbed.
 GATE_OUTCOMES = ("approved", "redirected", "opened", "unfinished")
 FINDING_WHERE = ("branch", "plan-area", "outside")
+TAMPER_KINDS = ("deleted-test", "edited-assertion", "shared-test-code", "unplaced-tests", "skipped-test",
+                "loosened-threshold", "diff-hidden", "spec-edit", "edited-acceptance")
 EFFECTS = ("behaviour", "test-quality", "style", "rule")
 SEVERITIES = ("high", "medium", "low")
 ALERT_KINDS = ("issue", "staged", "human_action", "reviewer", "preflight")
@@ -1100,7 +1131,7 @@ def _models(v, h, paths):
 def _counts(v, h, paths):
     if not isinstance(v, dict):
         return "x"
-    return {(k if k in ("finding_summaries", "findings", "events", "protected_events", "tasks") else "x"):
+    return {(k if k in ("finding_summaries", "findings", "events", "protected_events", "flags", "tasks") else "x"):
             _count(x, h, paths) for k, x in v.items()}
 
 
@@ -1136,7 +1167,9 @@ KEEP_RULES = {
         "a": _list_of(_dict_of(r=_enum(*ROLES), d=_count, i=_count, o=_count, x=_count, y=_attempt_outcome,
                                n=_count, tr=_enum(*TIERS), m=_model, eff=_enum(*EFFORTS))),
         "a_n": _count, "retry": _count, "vretry": _count, "env": _count, "commits": _list_of(_sha), "c_n": _count,
-        "tamper": _list_of(_dict_of(kind=_enum(), paths=_list_of(_path), n=_count)),
+        "tamper": _list_of(_dict_of(kind=_enum(), paths=_list_of(_path), n=_count, t=_count, ok=_flag, more=_count,
+                                    flags=_list_of(_dict_of(kind=_enum(*TAMPER_KINDS), path=_path, test=_drop,
+                                                            groups=_drop)))),
         "deleted": _count, "rewritten": _count, "declared": _count, "undeclared": _count,
         "fin": _flag,
     },

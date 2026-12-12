@@ -304,6 +304,47 @@ class TamperCountsCompactTest(unittest.TestCase):
         self.assertEqual(rows[0]["tamper"][-1]["kind"], "skipped-test")
 
 
+class TamperFlagsCompactTest(unittest.TestCase):
+    """RC5: the last scan of each task, and the final one, keeps its flags and whether they were accepted."""
+
+    FLAGS = [{"kind": "edited-assertion", "path": "tests/test_a.py", "test": "test_x", "groups": ["T"]},
+             {"kind": "diff-hidden", "path": "tests/b.bin"}]
+
+    def scan(self, t, flags, **where):
+        return dict({"v": 1, "t": t, "ev": "tamper", "kind": "x" if flags else "clean",
+                     "paths": sorted({f["path"] for f in flags}), "flags": flags}, **where)
+
+    def ack(self, t, **where):
+        return dict({"v": 1, "t": t, "ev": "ruling", "ruling": "tamper ack: fine", "summary": "x"}, **where)
+
+    def rows(self, evs):
+        return {l["task"]: l["tamper"] for l in temper_record.compact_events(evs, "20260101-x-abcd") if l["k"] == "t"}
+
+    def test_the_last_scan_keeps_flags_and_acceptance(self):
+        rows = self.rows([self.scan(1, self.FLAGS, task=1), self.ack(2, task=1), self.scan(3, self.FLAGS, task=1),
+                          self.scan(4, [], task=2), self.scan(5, self.FLAGS[:1]), self.ack(6)])
+        self.assertNotIn("flags", rows[1][0])
+        self.assertEqual((rows[1][-1]["flags"], rows[1][-1].get("ok")), (self.FLAGS, None))  # scanned again, not accepted
+        self.assertEqual(rows[2][-1]["flags"], [])
+        self.assertEqual((rows[0][-1]["flags"], rows[0][-1]["ok"]), (self.FLAGS[:1], True))
+
+    def test_flags_that_do_not_fit_are_counted(self):
+        flags = [{"kind": "deleted-test", "path": "tests/test_%d.py" % i, "test": "test_" + "x" * 80} for i in range(400)]
+        lines = temper_record.compact_events([self.scan(1, flags, task=1)], "20260101-x-abcd")
+        tm = next(l for l in lines if l["k"] == "t")["tamper"][-1]
+        self.assertTrue(tm["flags"])
+        self.assertEqual(len(tm["flags"]) + tm["more"], 400)
+        self.assertEqual(lines[0]["dropped"]["flags"], tm["more"])
+        self.assertLess(sum(len(json.dumps(l)) + 1 for l in lines), 15000 * 1.2)
+
+    def test_export_keeps_no_test_names(self):
+        row = next(l for l in temper_record.compact_events([self.scan(1, self.FLAGS, task=1)], "20260101-x-abcd") if l["k"] == "t")
+        kept = temper_record.strip_line(row, temper_record._hasher("0123456789abcdef"), strip_summaries=True, strip_paths=True)
+        self.assertEqual([sorted(f) for f in kept["tamper"][-1]["flags"]], [["kind", "path"]] * 2)
+        self.assertEqual(kept["tamper"][-1]["flags"][0]["kind"], "edited-assertion")
+        self.assertNotIn("test_", json.dumps(kept))
+
+
 class ExportTest(unittest.TestCase):
     def setUp(self):
         self._ctx = temp_git_repo()

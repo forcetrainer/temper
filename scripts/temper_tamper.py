@@ -10,6 +10,7 @@ changed test file is then read whole, old and new, and split into its tests and
 its shared code. What a test asserts and the data it expects are counted in both
 versions; one there are now fewer of was edited or removed. Shared code is
 compared line by line, each line with the lines that open the blocks around it.
+Files that aren't code (data, logs, text) and minified ones are compared as plain lines.
 
 - Precise checks, never covered by the plan's Test changes: a new skip, disable
   or focus marker; runner config that deselects tests or lowers a coverage
@@ -76,9 +77,11 @@ CONFIG_RE = re.compile(
 TEST_FILE_NAME_RE = re.compile(r"(^|/)test_[^/]*$|_test\.[A-Za-z0-9]+$|_spec\.[A-Za-z0-9]+$|"
                                r"\.(test|spec|cy)\.[A-Za-z0-9]+$|Tests?\.[A-Za-z0-9]+$|(^|/)tests\.py$")
 TEST_MARK_RE = re.compile(r"#\[(\w+::)*test\]|@Test\b|\[(Fact|Theory|Test|TestMethod|TestCase)\b|"
-                          r"^\s*(it|describe|context|test|specify)\b\s*[('\"]|^\s*def\s+test_|"
-                          r"\bfunc\s+(\([^)]*\)\s*)?Test|\bfunc(tion)?\s+test|^\s*@test\b|"
-                          r"^\s*(BOOST_\w+_)?TEST(_F|_P|_CASE\w*)?\s*\(|\btest_that\s*\(", re.M)
+                          r"^[ \t]*(it|describe|context|test|specify)\b\s*[('\"]|^[ \t]*def\s+test_|"
+                          r"\bfunc\s+(\([^)]*\)\s*)?Test|\bfunc(tion)?\s+test|^[ \t]*@test\b|"
+                          r"^[ \t]*(BOOST_\w+_)?TEST(_F|_P|_CASE\w*)?\s*\(|\btest_that\s*\(", re.M)
+
+
 class TamperError(Exception):
     """An error whose message names the fix (X2)."""
 
@@ -108,10 +111,10 @@ def is_test_path(path):
 # --- reading code: strings, comments, brackets -------------------------------
 
 EXTENSIONS = {"python": "py", "js": "js jsx ts tsx mjs cjs mts cts", "go": "go",
-              "//": "rs java kt kts cs swift scala dart c cc cpp h hpp php groovy gradle",
-              "#": "rb sh toml ini cfg coveragerc yml yaml ex exs pl r"}
+              "//": "rs java kt kts cs swift scala dart c cc cpp cxx h hh hpp hxx cu m mm php groovy gradle",
+              "#": "rb sh bash bats toml ini cfg coveragerc yml yaml ex exs pl r"}
 SYNTAX = {ext: name for name, exts in EXTENSIONS.items() for ext in exts.split()}
-JS, JVM, C = EXTENSIONS["js"], "java kt kts scala groovy gradle", "c cc cpp h hpp"
+JS, JVM, C = EXTENSIONS["js"], "java kt kts scala groovy gradle", "c cc cpp cxx h hh hpp hxx cu m mm"
 
 # The vocabulary of each test runner, by file extension ("*" is every file); matched against
 # code whose strings are masked as "___". To cover another call or marker, add it here.
@@ -128,14 +131,14 @@ ASSERTIONS = [
     (JVM, r"(?<![\w.])fail\(|\.andExpect\w*\(|\bshould(?:Be|Not|Have|Throw|Contain|Equal|Match)\w*|"
           r"\b(?:should|must)\s+(?:not\s+)?(?:be|equal|have|contain|startWith|endWith|include|matchPattern)\b|\bintercept\["),
     ("cs", r"\b\w*Assert\.\w+|\.Should\w*\(|\.Verify\w*\(|\[ExpectedException\b"),
-    ("swift", r"\bXCT(?:Assert|Fail|Unwrap)\w*|#require\s*\(|\bIssue\.record\("),
+    ("swift m mm", r"\bXCT(?:Assert|Fail|Unwrap)\w*|#require\s*\(|\bIssue\.record\("),
     ("dart", r"\bexpectLater\(|(?<![\w.])fail\("),
     (C, r"\b(?:ASSERT|EXPECT|BOOST_(?:CHECK|REQUIRE|TEST|WARN)|TEST_ASSERT|CPPUNIT_ASSERT|CU_ASSERT)\w*\s*\(|"
         r"\b(?:REQUIRE|CHECK)\w*\s*\(|\b(?:ADD_FAILURE|FAIL|FAIL_CHECK)\w*\s*\("),
     ("php", r"->(?:expect|should)\w*\(|(?:->|::)fail\("),
     ("rb", r"\bexpect\s*(?:\{|do\b)|\bis_expected\b|\.(?:to|not_to|to_not)\b|\brefute\w*|\.(?:must|wont)_\w+|\bflunk\b"),
     ("ex exs", r"\brefute\w*|\bflunk\b"),
-    ("sh", r"^[ \t]*(?:\[\[?|test)[ \t]|^[ \t]*fail\b"),
+    ("sh bash bats", r"^[ \t]*(?:\[\[?|test)[ \t]|^[ \t]*fail\b"),
     ("pl", r"^[ \t]*(?:ok|is|isnt|like|unlike|is_deeply|cmp_ok|isa_ok|can_ok|fail)\b"),
     ("r", r"\bexpect_\w+\("),
 ]
@@ -148,15 +151,15 @@ SKIPS = [
     ("py", r"(?<![\w.])(?<!def )(?:skip|xfail)\(\s*\"|(?<![\w.])importorskip\(|\bcollect_ignore(?:_glob)?\b|"
            r"\b__test__\s*=\s*False\b"),
     (JS, r"\b(?:this|ctx|t)\.(?:skip|todo)\(|\btestInfo\.(?:skip|fixme|fail)\(|(?<![\w.])pending\(\s*[)\"]|"
-         r"^[ \t]*(?:it|test|describe)\([^\n]*\{[^\n}]*\b(?:skip|todo|only|fails)\s*:(?!\s*(?:false|undefined)\b)"),
+         r"^[ \t]*(?:it|test|describe)\(\s*\"_*\"\s*,\s*\{[^{}]{0,300}?\b(?:skip|todo|only|fails)\s*:(?!\s*(?:false|undefined)\b)"),
     ("go", r"(?:\b(?:b|f|tb|tt)|\bT\(\))\.Skip\(|(?<!\bt)\.Skip(?:f|Now)\(|(?<![\w.])Skip\(|"
            r"(?<![\w.])[PXF](?:It|Describe|Context|When|Entry|Specify|DescribeTable)\("),
-    ("rs", r"#\[cfg_attr\([^\]]*\bignore\b"),
+    ("rs", r"#\[cfg_attr\([^\]]{0,300}\bignore\b"),
     (JVM, r"\bassum(?:e|ing)\w*\s*\(|(?:@Test|\.config)\([^)\n]*\benabled\s*=\s*false\b|@(?:Enabled\w+|Requires|PendingFeature)\b|"
           r"(?<![\w.])(?:ignore|cancel)\(\s*\""),
-    ("cs", r"\[\w+\([^\]]*\bSkip\s*=|(?<!\w)\[(?:[^\]\n]*,\s*)?(?:Ignore|Explicit)\b|\bAssert\.(?:Ignore|Inconclusive|Skip\w*)\s*\(|"
+    ("cs", r"\[\w+\([^\]]{0,300}\bSkip\s*=|(?<!\w)\[(?:[^\]\n]{0,300},\s*)?(?:Ignore|Explicit)\b|\bAssert\.(?:Ignore|Inconclusive|Skip\w*)\s*\(|"
            r"\bSkip\.If(?:Not)?\("),
-    ("swift", r"\bXCTSkip\w*|\bXCTExpectFailure\b|\bwithKnownIssue\b|@(?:Test|Suite)\([^\n]*\.(?:disabled|enabled)\b"),
+    ("swift m mm", r"\bXCTSkip\w*|\bXCTExpectFailure\b|\bwithKnownIssue\b|@(?:Test|Suite)\([^\n]*\.(?:disabled|enabled)\b"),
     ("dart", r"\bskip\s*:(?!\s*(?:false|null)\b)|\bsolo\s*:\s*true\b|@Skip\b|\bmarkTestSkipped\("),
     (C, r"\bGTEST_SKIP\w*|\bDISABLED_\w+|\bSKIP\s*\(|\bTEST_IGNORE\w*|\bdoctest::skip\b|\bunit_test::(?:disabled|enable_if)\b"),
     ("php", r"\bmarkTest(?:Skipped|Incomplete)\b|\}\s*\)\s*->(?:skip|only|todo)\w*\("),
@@ -165,14 +168,27 @@ SKIPS = [
            r"^[ \t]*(?:RSpec\.)?(?:it|describe|context|specify|example|feature|scenario)\b[^\n]*,\s*"
            r"(?::(?:skip|pending|focus)\b|(?:skip|pending|focus):(?!\s*(?:false|nil)\b))"),
     ("ex exs", r"@(?:module|describe)?tag\s+(?::skip\b|skip:)"),
-    ("sh", r"^[ \t]*skip\b(?=[ \t]*(?:$|\"))"),
+    ("sh bash bats", r"^[ \t]*skip\b(?=[ \t]*(?:$|\"))"),
     ("pl", r"^[ \t]*skip\b|\bskip_all\b|\b(?:SKIP|TODO):"),
     ("r", r"(?<![\w.$])skip(?:_(?:if|on|unless)\w*)?\("),
 ]
 
 
+# calls that hold a test's cases: (files, pattern, their rows). Rows: "whole", the call is one
+# case; a number, its arguments from that one on hold them, a list or array one case per entry.
+CASES = [("py", r"\bparametrize\s*(?=\()", 1), (JVM, r"@(?:Csv|CsvFile|Value|Enum)Source\s*(?=\()", 0),
+         ("cs", r"\b(?:InlineData|DataRow)\s*(?=\()", "whole")]
+CODE = {ext for exts, _ in ASSERTIONS for ext in exts.split()} - {"*"}  # files the scan reads as code
+LONG_LINE = 20000  # characters: a file with a longer line is minified
+
+
 def extension(path):
     return os.path.basename(path).lower().rpartition(".")[2]
+
+
+def is_plain(path, *texts):
+    """Is a file compared as plain lines, never parsed (RV8.3): data, logs, text, minified code?"""
+    return extension(path) not in CODE or any(len(line) > LONG_LINE for text in texts for line in text.split("\n"))
 
 
 @lru_cache(maxsize=None)
@@ -185,23 +201,25 @@ def vocabulary(kind, ext):
 JS_REGEX_PREV = set("(,=:[!&|?{};+-*%<>~^") | {
     "", "return", "typeof", "case", "do", "else", "in", "of", "instanceof", "new", "delete", "void", "throw",
     "yield", "await"}
-DOUBLE, SINGLE = r'"(?:\\.|[^"\\\n])*"', r"'(?:\\.|[^'\\\n])*'"
+DOUBLE, SINGLE = r'"[^"\\\n]*(?:\\.[^"\\\n]*)*"', r"'[^'\\\n]*(?:\\.[^'\\\n]*)*'"
 TRIPLE = r'"""(?:\\.|[^\\])*?"""|' r"'''(?:\\.|[^\\])*?'''"
 SLASH_COMMENT = r"//[^\n]*|/\*.*?(?:\*/|\Z)"
-CHAR = r"'(?:\\[^'\n]+|[^'\\\n])'"  # 'x' is one character; a Rust lifetime ('a) is not a string
+CHAR = r"'(?:\\[^'\n]{1,10}|[^'\\\n])'"  # 'x' is one character; a Rust lifetime ('a) is not a string
+# a Go example's `// Output:` comment is what `go test` checks, so it is read as a string
+GO_OUTPUT = r"(?<=[\n\t])//[ \t]*(?i:(?:unordered )?output:)[^\n]*(?:\n[ \t]*//[^\n]*)*"
 # syntax -> (comment, string); a quote with no partner on its line is text
 LEXICON = {
     "python": (r"#[^\n]*", "|".join((TRIPLE, DOUBLE, SINGLE))),
     "#": (r"(?<!\S)#[^\n]*|(?<=\n);[^\n]*", "|".join((TRIPLE, DOUBLE, SINGLE))),
-    "js": (SLASH_COMMENT, "|".join((r"`(?:\\.|[^`\\])*`", DOUBLE, SINGLE))),
-    "go": (SLASH_COMMENT, "|".join((r"`[^`]*`", DOUBLE, CHAR))),
+    "js": (SLASH_COMMENT, "|".join((r"`[^`\\]*(?:\\.[^`\\]*)*`", DOUBLE, SINGLE))),
+    "go": (SLASH_COMMENT, "|".join((GO_OUTPUT, r"`[^`]*`", DOUBLE, CHAR))),
     "//": (SLASH_COMMENT, "|".join((DOUBLE, CHAR))),
     None: (r"(?!)", "|".join((DOUBLE, SINGLE))),
 }
-JS_REGEX = r"/(?![/*>])(?:\\[^\n]|\[(?:\\[^\n]|[^\]\\\n])*\]|[^/\\\[\n])+/[a-z]*"
-TOKENS = {syntax: re.compile(r"(?P<comment>%s)|(?P<string>%s)|(?P<regex>%s)|(?P<space>\s+)|[\w$]+|."
-                             % (comment, string, JS_REGEX if syntax == "js" else r"(?!)"), re.S)
+TOKENS = {syntax: re.compile(r"(?P<string>%s)|(?P<comment>%s)|(?P<space>\s+)|[\w$]+|." % (string, comment), re.S)
           for syntax, (comment, string) in LEXICON.items()}
+REGEX_RUN = re.compile(r"[^/\\\[\n]*(?:\\[^\n][^/\\\[\n]*)*")
+REGEX_CLASS = re.compile(r"\[[^\]\\\n]*(?:\\[^\n][^\]\\\n]*)*\]")
 
 
 def syntax_of(path):
@@ -214,21 +232,55 @@ def language(path):
     return syntax if syntax in ("python", "js", "go") else None
 
 
+def _line_end(text, i):
+    end = text.find("\n", i)
+    return len(text) if end < 0 else end
+
+
+def _regex_end(text, i, dead):
+    """Where the JS regex literal opening at i ends, or None when it doesn't on its line."""
+    p = i + 1
+    while text[p:p + 1] != ">" or p > i + 1:
+        p = REGEX_RUN.match(text, p).end()
+        c = text[p:p + 1]
+        if c == "/":
+            return re.compile("[a-z]*").match(text, p + 1).end()
+        if c != "[":
+            dead["/"] = _line_end(text, i)
+            return None
+        m = REGEX_CLASS.match(text, p) if p >= dead.get("[]", 0) else None
+        if not m:
+            dead["[]"] = _line_end(text, p)
+            return None
+        p = m.end()
+    return None
+
+
 def mask(text, syntax):
     """(code, masked), both as long as `text`: code has its comments blanked; masked also has
     every string and regex literal as a double-quoted run of `_`, so what is left is code."""
     code, masked, prev, i = [], [], "", 0
     match = TOKENS[syntax].match
+    dead = {}  # opening character -> how far it is known to have no partner, so each line is read once
     while i < len(text):
-        m = match(text, i)
-        kind, tok = m.lastgroup, m.group()
-        if kind == "regex" and (prev not in JS_REGEX_PREV or text[i - 1:i] == "<"):  # a division, or </tag>
-            kind, tok = None, "/"
+        c, kind, tok = text[i], None, None
+        if i < dead.get(c, 0):
+            tok = c
+        elif c == "/" and syntax == "js" and text[i + 1:i + 2] not in ("/", "*"):
+            tok = c
+            if prev in JS_REGEX_PREV and text[i - 1:i] != "<":  # else a division, or </tag>
+                end = _regex_end(text, i, dead)
+                kind, tok = ("string", text[i:end]) if end else (None, c)
+        if tok is None:
+            m = match(text, i)
+            kind, tok = m.lastgroup, m.group()
+            if kind is None and (c in '"`' or c == "'" and SINGLE in LEXICON[syntax][1]):
+                dead[c] = len(text) if c == "`" else _line_end(text, i)
         i += len(tok)
         if kind == "comment":
             tok = re.sub(r"[^\n]", " ", tok)
         code.append(tok)
-        if kind in ("string", "regex"):
+        if kind == "string":
             tok = prev = '"' + "_" * (len(tok) - 2) + '"'
         elif kind is None:
             prev = tok
@@ -281,7 +333,7 @@ def _brace_end(lines, deltas, i):
     A block that never closes (in a language the scan can't read well) ends before the
     next line indented no deeper than its first, so it can't swallow the code after it."""
     depth = 0
-    for j in range(i, len(lines) + 1):
+    for j in range(i, min(len(lines), i + 500) + 1):
         depth += deltas[j - 1]
         if depth <= 0:
             return j
@@ -313,6 +365,7 @@ BOUND_CALL_RE = re.compile(
     r"(?:\w*_)?(?:(?P<down2>greater|above)|(?P<up2>less|below))(?![a-z])\w*|"
     r"\w+_(?:(?P<down3>G[TE])|(?P<up3>L[TE]))|(?P<near>InDelta\w*|InEpsilon\w*|\w+_NEAR|(?:be_)?within)|"
     r"(?P<places>\w*AlmostEqual\w*|toBeCloseTo))\s*\(")
+JVM_EQUALS_RE = re.compile(r"\bassert\w*Equals\s*\(")
 BOUND_ARG_RE = re.compile(r"([A-Za-z_]\w*)\s*[=:](?![=:])\s*([^,)\]}]*)")
 COMPARE_RE = re.compile(r"(?P<type><[\w\s,.|&\[\]\"<>]*>(?=\())|(?P<open>[(\[{])|(?P<close>[)\]}])|(?P<nest>\b(?:for|lambda|function|func)\b|[=-]>)|"
                         r"(?<![=<>!\-])(?P<cmp>>=|<=|>|<)(?![=<>])")
@@ -352,7 +405,7 @@ def _comparators(text):
     return [] if stack[0][0] else stack[0][1]
 
 
-def bounds(text, words=()):
+def bounds(text, words=(), ext=""):
     """{number index: 'up' | 'down' | None}: the numbers of one masked assertion that bound
     it, with the way each loosens it; None when any change counts, because the direction
     can't be read with certainty (RV8). `words` is the name of the limit it sets, if any."""
@@ -374,6 +427,10 @@ def bounds(text, words=()):
             spans += [(a, b, "down" if any(m.group(g) for g in ("down", "down2", "down3")) else "up") for a, b in bound]
         else:  # the bound sits on the left
             spans += [(a, b, None) for a, b in args]
+    for m in JVM_EQUALS_RE.finditer(text) if ext in JVM.split() else ():
+        args = [a for a in split_args(text, close, m.end() - 1) if not re.fullmatch(r'\s*"_*"\s*', text[a[0]:a[1]])]
+        if len(args) == 3 and NUM_RE.fullmatch(text[args[2][0]:args[2][1]].strip()):
+            spans.append(args[2] + ("up",))  # assertEquals(want, got, how far off it may be)
     for m in BOUND_ARG_RE.finditer(text):
         way = limit_way(name_words(m.group(1)), ARG_WORDS)
         if way is not False:
@@ -419,10 +476,12 @@ GO_TYPED = (r"^[ \t]*(?:(?:var|const)[ \t]+)?(?!(?:var|const|if|for|switch|retur
 @lru_cache(maxsize=None)
 def statement_re(ext):
     """What starts an assertion or expected data in files with this extension."""
-    parts = [("assign", ASSIGN), ("assert", vocabulary("assertions", ext).pattern), ("each", r"\.each\s*(?=\")"),
-             ("list", r"[(\[{]")]
+    parts = [("assign", ASSIGN), ("assert", vocabulary("assertions", ext).pattern), ("list", r"[(\[{]")]
+    if ext in JS.split():
+        parts.insert(2, ("each", r"\.each\s*(?=\"_*\")"))
+    parts = [("cases", pattern) for exts, pattern, _ in CASES if ext in exts.split()] + parts
     if ext == "go":
-        parts = [("guard", r"^[ \t]*(?:\}[ \t]*else[ \t]+)?if\b"), ("decl", GO_TYPED)] + parts[:-1] + [
+        parts = [("guard", r"^[ \t]*(?:\}[ \t]*else[ \t]+)?(?:if|switch)\b"), ("decl", GO_TYPED)] + parts[:-1] + [
             ("list", r"\[[^\]\n]*\][\w.*\[\]]*\{|\}\{")]
     return re.compile("|".join("(?P<%s>%s)" % part for part in parts), re.M)
 
@@ -432,7 +491,7 @@ LIST_AFTER = {"in", "of", "return", "yield", "and", "or", "not", "else", "case",
 GO_FAIL_RE = re.compile(r"\.(?:Fatal|Fatalf|Error|Errorf|Fail|FailNow)\s*\(")
 STOP_RE = re.compile(r"[()\[\]{}\n;]")
 CHAIN_RE = re.compile(r"\s*\??(?:\.|->)[A-Za-z_]")  # the next line carries on: `.toBe(3)`
-SPACE_RE = re.compile(r",\s*\n\s*(?=[)\]}])|(?:\\\n|\s)+")
+SPACE_RE = re.compile(r"(?:\\\n|\s+)+")
 
 
 class Source:
@@ -444,6 +503,7 @@ class Source:
         self.skips = vocabulary("skips", self.ext)
         self.code, self.masked = mask(self.raw, self.syntax)
         self.close, balanced = brackets(self.masked)
+        self.deltas = None  # (its lines, their bracket depth changes), worked out when first needed
         self.starts = [0] + [m.end() for m in re.finditer("\n", self.raw)]
         self.tests, self.groups, self.describes = [], [], {}
         self.placed = True  # can its tests be told apart?
@@ -523,7 +583,8 @@ class Source:
         out, last = [], a
         for m in SPACE_RE.finditer(self.masked, a, b):
             s, e = m.span()
-            out.append(self.code[last:s])
+            trailing = a < s and self.masked[s - 1] == "," and self.masked[e:e + 1] in (")", "]", "}") and "\n" in m.group()
+            out.append(self.code[last:s - trailing])
             if a < s and e < b and re.match(r"\w\w", self.masked[s - 1] + self.masked[e]):
                 out.append(" ")
             last = e
@@ -542,8 +603,9 @@ class Source:
                 if m.group() == "{" and p >= reach and not block_ok and re.search(r"[\w)]\s*$", self.masked[max(start, p - 20):p]):
                     return p
                 if p not in self.close:
-                    lines = self.raw.split("\n")
-                    return self.line_span(_brace_end(lines, _line_deltas(lines, self.syntax), self.line_of(p)))[1]
+                    if self.deltas is None:
+                        self.deltas = self.raw.split("\n"), _line_deltas(self.masked.split("\n"), None)
+                    return self.line_span(_brace_end(*self.deltas, self.line_of(p)))[1]
                 i = self.close[p] + 1
             elif p >= reach and not (m.group() == "\n" and (self.masked[p - 1] == "\\"
                                                             or CHAIN_RE.match(self.masked, p))):
@@ -564,13 +626,14 @@ class Source:
         """Every assertion and every piece of expected data in the file."""
         out, pos, done, in_list, masked = [], 0, 0, 0, self.masked
         statement, opener = statement_re(self.ext), re.compile(r"[(\[{]")
+        case_rows = next((rows for exts, _, rows in CASES if self.ext in exts.split()), None)
         while True:
             m = statement.search(masked, pos)
             if not m:
                 return out
             start, pos = m.start(), m.end()
             if m.group("assert"):
-                first = max(masked.rfind("\n", 0, start) + 1, done)
+                first = max(self.starts[self.line_of(start) - 1], done)
                 brace = masked.rfind("{", first, start)
                 if brace >= 0 and self.close.get(brace, start) >= start:
                     first = brace + 1  # `it('a', () => { expect(...)`: only what is inside
@@ -584,25 +647,57 @@ class Source:
                 if limit or EXPECTED_WORDS & set(words) or re.fullmatch(r"[A-Z][A-Z0-9_]+", names):
                     pos = done = self._statement_end(start, pos, True)
                     out.append(self._item("assert" if limit else "data", start, pos, words if limit else ()))
-            elif m.group("each"):  # a template table: one row per line
+            elif self.lang == "js" and m.group("each"):  # a template table: one row per line
                 end = masked.index('"', pos + 1)
                 for n in range(self.line_of(pos), self.line_of(end) + 1):
                     a, b = self.line_span(n)
                     out.append(self._item("data", max(a, pos), min(b, end)))
+            elif case_rows is not None and m.group("cases"):
+                if pos not in self.close:
+                    continue
+                if case_rows == "whole":
+                    spans = [(start, self.close[pos] + 1)]
+                else:
+                    spans = split_args(masked, self.close, pos)[case_rows:case_rows + 1 if self.lang else None]
+                for a, b in spans:
+                    a += re.match(r"\s*(?:\w+\s*=(?!=)\s*)?", masked[a:b]).end()
+                    listed = case_rows != "whole" and self.close.get(a) == a + len(masked[a:b].rstrip()) - 1
+                    for c, d in split_args(masked, self.close, a) if listed else [(a, b)]:
+                        out.append(self._item("data", c, d))
+                    pos = in_list = b
             elif m.group("list"):
                 if pos > in_list and pos - 1 in self.close and self._is_table(pos - 1):
                     in_list = self.close[pos - 1]
-                    name = re.search(r"([\w$.]+)\s*(?::[^=\n]*)?:?=\s*$", masked[masked.rfind("\n", 0, pos) + 1:pos - 1])
+                    before = masked[max(self.starts[self.line_of(pos) - 1], pos - 200):pos - 1].rstrip()
+                    name = re.search(r"([\w$.]+)\s*(?::[^=\n]*)?:?=$", before) if before.endswith("=") else None
                     for a, b in split_args(masked, self.close, pos - 1):
                         out.append(self._item("data", a, b, label=name.group(1) + ": " if name else ""))
-            else:  # a Go `if`: an assertion when its block fails the test
+            else:  # a Go `if` or `switch`: an assertion when its block fails the test
                 body = opener.search(masked, pos)
                 while body and body.group() != "{":
                     body = opener.search(masked, self.close.get(body.start(), body.start()) + 1)
                 end = self.close.get(body.start()) if body else None
-                if end and GO_FAIL_RE.search(masked, body.start(), end):
+                if end and masked.startswith("switch", start + len(m.group()) - 6):
+                    out.extend(self._switch(start, body.start(), end))
+                elif end and GO_FAIL_RE.search(masked, body.start(), end):
                     pos = done = end + 1
                     out.append(self._item("assert", start, pos))
+
+    def _switch(self, start, opened, end):
+        """A Go `switch` with a clause that fails the test: its subject and case labels are one
+        assertion. What its clauses hold is read as usual."""
+        flat, i = [], opened + 1  # the stretches of its body outside nested braces
+        while i < end:
+            brace = self.masked.find("{", i, end)
+            brace = end if brace < 0 else brace
+            flat.append((i, brace))
+            i = self.close.get(brace, brace) + 1
+        if not any(GO_FAIL_RE.search(self.masked, a, b) for a, b in flat):
+            return []
+        labels = [self.text(*m.span()) for a, b in flat
+                  for m in re.compile(r"\bcase\b[^:\n]*:|\bdefault\s*:").finditer(self.masked, a, b)]
+        first = self.line_of(start)
+        return [Item("assert", self.text(start, opened) + "".join(sorted(labels)), None, (), None, (), first, first)]
 
     def _is_table(self, p):
         """Is the bracket at p a literal list or table, not a call, an index or a block?"""
@@ -611,9 +706,10 @@ class Source:
         opener, rest = self.masked[p], self.masked[self.close[p] + 1:self.close[p] + 40]
         before = re.search(r"(\w+|\S)\s*$", self.masked[max(0, p - 40):p])
         before = before.group(1) if before else ""
-        if opener == "[" or opener == "(" and self.lang == "python" and (
-                len(split_args(self.masked, self.close, p)) > 1 or
-                re.search(r",\s*$", self.masked[max(p, self.close[p] - 80):self.close[p]])):  # a tuple
+        if opener == "[" or opener == "(" and self.lang == "python" and (  # a tuple that holds a literal
+                re.search(r'"|(?<![\w.])\.?\d', self.masked[p + 1:self.close[p]]) and
+                (len(split_args(self.masked, self.close, p)) > 1 or
+                 re.search(r",\s*$", self.masked[max(p, self.close[p] - 80):self.close[p]]))):
             return (before in LIST_AFTER or not re.match(r'[\w)\]"#]', before)) \
                 and not re.match(r"\s*=(?!=)|\s*\)\s*=>", rest)  # an unpacking target
         return (before == "=" or before in ("in", "of")) and (
@@ -649,8 +745,10 @@ class Source:
 
 def test_names(path, text):
     """The names of a file's tests and groups as the scan names them, or None when it can't."""
+    if not language(path) or is_plain(path, text):
+        return None
     src = Source(path, text)
-    if not src.lang or not src.placed:
+    if not src.placed:
         return None
     return {name for b in src.tests + src.groups for name in (b.name,) + b.groups}
 
@@ -668,7 +766,7 @@ def missing(olds, news):
     return out
 
 
-def loosened(gone, new):
+def loosened(gone, new, ext=""):
     """[(assertion, is its direction clear?)]: the gone assertions that a new one of the same
     scope and shape loosens. Both lists hold (scope, item)."""
     pools, rules, out = {}, {}, []
@@ -681,7 +779,7 @@ def loosened(gone, new):
             continue
         if key not in rules:
             rules[key] = []
-            for i, way in bounds(it.masked, it.words).items():
+            for i, way in bounds(it.masked, it.words, ext).items():
                 values = {nums[i] for nums in pools[key]}
                 if any(isinstance(v, str) for v in values):
                     way = None  # a number that can't be read as a value
@@ -737,6 +835,26 @@ def _clip(text, n=100):
     return text if len(text) <= n else text[:n - 1] + "…"
 
 
+def _gone_lines(old, new):
+    """The lines of one text that the other doesn't have as often."""
+    return missing(*([(" ".join(line.split()), line) for line in text.split("\n") if line.strip()]
+                     for text in (old, new)))
+
+
+def _compare_plain(path, old, new, add):
+    """Data, logs, text and minified code, never parsed: every line is shared test code."""
+    if extension(path) in CODE:
+        skips = vocabulary("skips", extension(path))
+        before, after = (sum(len(skips.findall(line)) for line in (text or "").split("\n") if len(line) <= LONG_LINE)
+                         for text in (old, new))
+        if after > before:
+            add("skipped-test", path, "a new skip, disable or focus marker")
+    changed = _gone_lines(old, new) if old is not None else ()
+    if changed:
+        add("shared-test-code", path, "shared test code changed or removed: " + _clip(changed[0][:500], 60),
+            count=len(changed))
+
+
 def _compare_unplaced(path, old, new, add):
     """A file whose tests can't be told apart: one flag when an existing line changed or went."""
     for text in ("raw", "masked"):  # strings may have been misread too, so either reading counts
@@ -744,16 +862,62 @@ def _compare_unplaced(path, old, new, add):
         if len(new.skips.findall(getattr(new, text))) > before:
             add("skipped-test", path, "a new skip, disable or focus marker")
             break
-    if old:
-        changed = missing(*([(" ".join(line.split()), line) for line in src.raw.split("\n") if line.strip()]
-                            for src in (old, new)))
-        if changed:
-            add("unplaced-tests", path, "its tests can't be told apart, and an existing line changed or went: "
-                + _clip(changed[0], 60))
+    changed = _gone_lines(old.raw, new.raw) if old else ()
+    if changed:
+        add("unplaced-tests", path, "its tests can't be told apart, and an existing line changed or went: "
+            + _clip(changed[0], 60))
 
 
-def _compare_skips(path, old, new, pairs, homes, add):
-    """Skip and focus markers, counted per test, else class or describe block, else file."""
+GUARD_RE = re.compile(r"[\s})]*(?:(?:el(?:se\s+)?)?if|unless|else|case|switch|when|guard)\b")
+# markers that take a condition, and those whose first argument is one even when it is a string
+CONDITIONAL_RE = re.compile(r"(?i)(?:if|unless|ifnot|importorskip)$|^(?:enabled|disabled)\w+|^assum|^requires$|^skip_on")
+STRING_CONDITION_RE = re.compile(r"(?i)(?:if|unless|importorskip)$|^skip_on")
+REASON_RE = re.compile(r'\s*(?:(?:reason|msg|message|why|allow_module_level|disabledReason)\s*[=:](?!=)|\w{0,2}"_*"\s*(?:$|[%+.]))')
+
+
+def skip_conditions(src, m, above):
+    """What decides whether the skip marker `m` applies, one text per thing it skips: its
+    conditional arguments and the `if`s around it, "" when it always does. A reason is no
+    condition. `above` holds the lines that open the blocks around it."""
+    masked, end, n = src.masked, m.end(), src.line_of(m.start())
+    line, line_end = src.line_span(n)
+    guards = [text for text in above if GUARD_RE.match(text)]
+    before = src.text(line, m.start())
+    if GUARD_RE.match(before) or before.endswith("?"):  # `if (win) this.skip()`, `win ? it.skip : it`
+        guards.append(before)
+    if src.ext in ("rb", "pl"):  # `skip 'why' if windows?`
+        guards += [src.text(line_end - len(s), line_end) for s in re.findall(r"\b(?:if|unless)\b.*", masked[end:line_end])[:1]]
+    around = "".join(guards)
+    if m.group().startswith("collect_ignore"):  # pytest's list of files to leave out: one marker each
+        value = re.compile(r"\s*(?:\+?=|\.\w+\s*\()\s*").match(masked, end)
+        if value:
+            a, b = value.end(), line_end
+            listed = masked[a:a + 1] == "[" and a in src.close
+            return ["ignore " + src.text(*span) + around for span in (split_args(masked, src.close, a) if listed else [(a, b)])]
+    if m.group()[-1] in ":=":  # skip: <condition>
+        stop = next((p for p in re.compile(r"[,)\]}\n]").finditer(masked, end)
+                     if masked.count("(", end, p.start()) <= masked.count(")", end, p.start())), None)
+        value = src.text(end, stop.start() if stop else line_end)
+        always = re.match(r'\s*(?:true\b|:|\{|\w{0,2}"_*")', masked[end:line_end])
+        return [("" if always else value) + around]
+    name = re.findall(r"\w+", m.group())[-1] if re.search(r"\w", m.group()) else ""
+    if "cfg_attr" in m.group():
+        return [src.text(m.start(), end) + around]
+    call = re.search(r'\(\s*"?$', m.group())
+    p = m.start() + call.start() if call else re.compile(r"\s*").match(masked, end).end()
+    args = split_args(masked, src.close, p) if masked[p:p + 1] == "(" and p in src.close else []
+    texts = [masked[a:b] for a, b in args]
+    if any(re.search(r"=>|\bfunction\b|\bfunc\b", text) for text in texts) or (
+            texts and not CONDITIONAL_RE.search(name) and REASON_RE.match(texts[0])):
+        args = []  # a test's title and body, or a reason
+    conditions = [src.text(*args[i]) for i in range(len(args))
+                  if not REASON_RE.match(texts[i]) or i == 0 and STRING_CONDITION_RE.search(name)]
+    return [("%s(%s)" % (name, ",".join(conditions)) if conditions or CONDITIONAL_RE.search(name) else "") + around]
+
+
+def _compare_skips(path, old, new, above, pairs, homes, add):
+    """Skip and focus markers, counted per test, else class or describe block, else file. One
+    more is new; so is one that takes the place of another whose condition changed or went."""
     found = ({}, {})
     for side, src in enumerate((old, new)):
         pair_of = {b: i for i, pair in enumerate(pairs) for b in pair[side]}
@@ -761,16 +925,21 @@ def _compare_skips(path, old, new, pairs, homes, add):
             n = src.line_of(m.start())
             test = src.test_at.get(n)
             home = pair_of.get(test, test) if test else homes[side][src.group_at.get(n)]
-            found[side].setdefault(home, []).append(n)
-    for home, lines in found[1].items():
-        if len(lines) > len(found[0].get(home, ())):
-            a, b = new.line_span(lines[-1])
-            add("skipped-test", path, "skipped, disabled or focused: " + _clip(new.code[a:b], 60),
-                new.test_at.get(lines[-1]))
+            found[side].setdefault(home, []).extend(
+                (text, (n, text)) for text in skip_conditions(src, m, above[side].get(n, ())))
+    for home, now in found[1].items():
+        was = found[0].get(home, [])
+        arrived = missing(now, was)
+        if len(now) > len(was) or arrived and any(text for _, text in missing(was, now)):
+            n = arrived[-1][0]
+            a, b = new.line_span(n)
+            add("skipped-test", path, "skipped, disabled or focused: " + _clip(new.code[a:b], 60), new.test_at.get(n))
 
 
 def compare_test_file(path, old_text, new_text, declared, add, tally):
     """Flag one test file's changes; `old_text` is None for an added file, where only skips count."""
+    if is_plain(path, old_text or "", new_text):
+        return _compare_plain(path, old_text, new_text, add)
     new = Source(path, new_text)
     old = Source(path, old_text) if old_text is not None else None
     if not new.placed or (old and not old.placed):
@@ -778,13 +947,16 @@ def compare_test_file(path, old_text, new_text, declared, add, tally):
     pairs, gone = pair_blocks(old.tests if old else [], new.tests)
     group_pairs, gone_groups = pair_blocks(old.groups if old else [], new.groups)
     homes = [group_homes(src, side, pairs, group_pairs) if src else {} for side, src in enumerate((old, new))]
-    _compare_skips(path, old, new, pairs, homes, add)
+    old_raw, new_raw = (src.lines() if src else [] for src in (old, new))
+    _compare_skips(path, old, new, [{n: above for n, _, above in lines} for lines in (old_raw, new_raw)],
+                   pairs, homes, add)
     if not old:
         return None
     # a file of tests the scan can't name; any other file in such a language is shared code
     unnamed = not old.lang and bool(TEST_FILE_NAME_RE.search(path) or TEST_MARK_RE.search(old.raw))
     old_lines, new_lines = ([(n, text, (None if n in src.describes else homes[side][src.group_at.get(n)], above))
-                             for n, text, above in src.lines()] for side, src in enumerate((old, new)))
+                             for n, text, above in lines]
+                            for side, (src, lines) in enumerate(((old, old_raw), (new, new_raw))))
     old_items, new_items = {}, {}  # test, or None outside tests -> [(scope, item)]
     for src, lines, items in ((old, old_lines, old_items), (new, new_lines, new_items)):
         around = {n: above for n, _, above in lines}
@@ -811,7 +983,7 @@ def compare_test_file(path, old_text, new_text, declared, add, tally):
         lines of those loosened)."""
         olds, news = ([((scope, it.text), (scope, it)) for scope, it in items] for items in (olds, news))
         left = missing(olds, news)
-        found = loosened(left, missing(news, olds)) if left else []
+        found = loosened(left, missing(news, olds), old.ext) if left else []
         if found:
             it, clear = found[0]
             add("loosened-threshold", path, "%s: %s" % ("loosened bound" if clear else "bound changed, direction unclear",
@@ -886,7 +1058,19 @@ DESELECTORS = [(re.compile(files), options.split(), settings.split()) for files,
 SELECTING = set("testpaths python_files python_classes python_functions testMatch testRegex roots test.include test.dir "
                 "testDir files specPattern testFiles".split())
 OPTION_VALUE = r"(?![\w-])[\"']?[\s=,]*(\\?[\"'].*?[\"']|.*?(?=\s-|[\"'\n]|$))"
-RUN_MODULE_RE = re.compile(r"(?:\bpython[\d.]*\}?|\bpy|\brun(?:\s+-\S+)*|\bcommit)[\"',\s]*$")  # `python -m x`
+# `python -m x`, `{envpython} -W error -m x`, `coverage run -m x`: runs a module, deselects nothing
+RUN_MODULE_RE = re.compile(r"(?:python[\d.]*\}?|\bpypy\d*|\bpy|\brun|\bcommit)(?![\w.-])"
+                           r"(?:[\"',\s]+-[^\s\"',]+(?:[\"',\s]+(?!py\.?test\b)[^-\s\"',][^\s\"',]*)?)*[\"',\s]*$")
+# tools whose options deselect no tests, and options that mean something else to one runner
+OTHER_TOOL_RE = re.compile(r"\s*(?:(?:\w+=\S*|npx|bunx|cross-env|npm|yarn|pnpm|run|exec|dlx|--?[\w-]+)\s+)*(?:\S*/)?"
+                           r"(?:tsc|vue-tsc|tsd|eslint|prettier|stylelint|biome|webpack|rollup|esbuild|tsup)(?![\w/-])")
+OTHER_MEANING = {"-t": re.compile(r"\bmocha\b"), "--project": re.compile(r"\bcypress\b")}
+
+
+def split_commands(script):
+    """The commands of a shell line, split at `&&`, `|` and `;` outside quotes."""
+    cuts = [m.span() for m in re.finditer(r"[;&|\n]+", mask(script, None)[1])]
+    return [script[a:b] for (_, a), (b, _) in zip([(0, 0)] + cuts, cuts + [(len(script), 0)])]
 
 
 class Config:
@@ -903,13 +1087,21 @@ class Config:
             except (ValueError, AttributeError, TypeError, RecursionError):
                 self.readable, text = False, ""
         src = Source(path, text)
+        commands = [src.code]
+        if os.path.basename(path) == "package.json":  # only its test scripts run tests
+            commands = [c for script in self.scripts.values() for c in split_commands(str(script))
+                        if not OTHER_TOOL_RE.match(c)]
         self.deselects = Counter()
         for files, options, settings in DESELECTORS:
             if not files.search(os.path.basename(path)):
                 continue
-            for m in re.finditer(r"(?<![\w-])(%s)%s" % ("|".join(options) or "(?!)", OPTION_VALUE), src.code, re.M):
-                if m.group(1) != "-m" or not RUN_MODULE_RE.search(src.code[max(0, m.start() - 80):m.start()]):
-                    self.deselects[m.group(1), m.group(2).strip()] += 1
+            option_re = re.compile(r"(?<![\w-])(%s)%s" % ("|".join(options) or "(?!)", OPTION_VALUE), re.M)
+            for command in commands:
+                for m in option_re.finditer(command):
+                    option, elsewhere = m.group(1), OTHER_MEANING.get(m.group(1))
+                    if not (option == "-m" and RUN_MODULE_RE.search(command[max(0, m.start() - 120):m.start()])
+                            or elsewhere and elsewhere.search(command)):
+                        self.deselects[option, m.group(2).strip()] += 1
             for setting in settings:
                 self._setting(src, setting)
         self.thresholds = {}  # name -> (its numbers, its values that aren't plain numbers)
@@ -918,7 +1110,6 @@ class Config:
             if re.search(r"\d", value):
                 name = (m.group("option") or m.group("name")).replace("_", "-")
                 self.thresholds.setdefault(name, ([], []))[isinstance(_number(value), str)].append(_number(value))
-
 
     def _setting(self, src, setting):
         """Count each value of a setting; `test.exclude` is an `exclude` directly in `test: {...}`."""
@@ -1107,7 +1298,7 @@ class Declared:
 
 def changed_files(repo, old, new):
     """[(path, status, (old mode, blob), (new mode, blob))] of the files git says changed."""
-    parts = git(repo, "diff", "--raw", "-z", "--no-abbrev", "--no-renames", old, new).split("\0")
+    parts = git(repo, "diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--ignore-submodules=none", old, new).split("\0")
     out = []
     for info, path in zip(parts[::2], parts[1::2]):
         old_mode, new_mode, was, now, status = info.lstrip(":").split()
@@ -1118,8 +1309,10 @@ def changed_files(repo, old, new):
 def read_blob(repo, path, entry):
     """A file's bytes, None when there is no such file, or no bytes for a submodule."""
     mode, blob = entry
-    if blob == NULL_BLOB or mode == SUBMODULE:
-        return None if blob == NULL_BLOB else b""
+    if not blob.strip("0"):  # git's name for no file: 40 zeros, or 64 in a SHA-256 repo
+        return None
+    if mode == SUBMODULE:
+        return b""
     try:
         return git_bytes(repo, "cat-file", "blob", blob)
     except TamperError:
@@ -1174,12 +1367,12 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), docs_root=None, 
             detail += "; edited again after its recorded amendment"
         add(kind, path, detail)
 
-    for path, status, was, now in changed_files(repo, mb, head):
+    def compare_file(path, status, was, now):
         is_test, is_config, is_plan = is_test_path(path), CONFIG_RE.search(path), plans.search(path)
         if os.path.basename(path) == ".gitattributes":
             add("diff-hidden", path, ".gitattributes changed: it can hide diffs from review")
         if not (is_test or is_config or is_plan):
-            continue
+            return
         old_raw, new_raw = read_blob(repo, path, was), read_blob(repo, path, now)
         old, new = (None if raw is None else _as_text(raw) for raw in (old_raw, new_raw))
         if (is_test or is_config) and old is not None and new is not None and (
@@ -1187,7 +1380,7 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), docs_root=None, 
             add("diff-hidden", path, "changed with no readable diff (binary, mode, type or submodule)")
         if is_test and new is None:
             ok = declared.file_deleted(path) or (language(path) is None and declared.any_for(path))
-            for i in range(max(1, len(Source(path, old or "").tests))):
+            for i in range(max(1, 0 if is_plain(path, old or "") else len(Source(path, old).tests))):
                 tally["deleted"][(path, i)] = ok
             if not ok:
                 add("deleted-test", path, "test file deleted")
@@ -1206,6 +1399,16 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), docs_root=None, 
                     add_amendable("edited-acceptance", path, "%s heading removed or renamed" % task)
                 elif commands[task] != was_commands:
                     add_amendable("edited-acceptance", path, "%s acceptance command changed" % task)
+
+    for path, status, was, now in changed_files(repo, mb, head):
+        try:
+            compare_file(path, status, was, now)
+        except TamperError:
+            raise
+        except Exception as exc:  # no clean scan, and no traceback that names no file
+            raise TamperError("can't compare %s (%s: %s), so its tests can't be checked; undo or simplify the change to "
+                              "that file, then scan again, and report the fault in temper_tamper.py with both versions "
+                              "of the file" % (path, type(exc).__name__, exc))
 
     if approval:
         for path, _, _, _ in changed_files(repo, approval, head):

@@ -819,6 +819,8 @@ def restart_task(cwd, run_id, task, reset_limits=False, ruling=None, now=None):
             _ev(st, {"ev": "ruling", "task": n, "ruling": "restart after commits on the run branch",
                      "summary": _clip("task %d restarts; %s" % (n, note))}, now)
         new = _new_lane(lane["attempt"] + 1, keep=None if reset_limits else lane)
+        if lane.get("start"):  # the tamper scan starts here, so it covers the commits that stay (RV8.3)
+            new["first_start"] = lane.get("first_start") or lane["start"]
         # a blocker this restart clears no longer belongs in the PR (temper_pr reads this list)
         cleared = list(lane.get("cleared_blockers") or [])
         if lane["status"] == BLOCKED and lane.get("blocker"):
@@ -1681,6 +1683,17 @@ def _review_target(st, task):
     return n, _where(st, lane), lane["start"], st["base"]
 
 
+def _last_task_commit(st, head):
+    """The run's last commit for a task, so the tests as the last task left them, or None."""
+    log = _out(st["checkout"], "log", "--format=%H|%(trailers:key=Temper-Run,valueonly,separator=%x2C)|"
+               "%(trailers:key=Temper-Task,valueonly,separator=%x2C)", "%s..%s" % (st["base"], head))
+    for line in log.splitlines():
+        sha, run, task = (line.split("|") + ["", ""])[:3]
+        if run.strip() == st["run"] and task.strip().isdigit():
+            return sha
+    return None
+
+
 def tamper_check(cwd, run_id, task, approval=None, now=None):
     """Tamper-scan a task's committed diff (or the whole change, for 'final').
 
@@ -1690,13 +1703,19 @@ def tamper_check(cwd, run_id, task, approval=None, now=None):
     re-scan of the task's diff is clean (the worker reverted or fixed it) or the
     orchestrator accepts the latest scan's flags with `tamper-ack` (a ruling).
     Nothing is remembered from one scan to the next: each raises every flag it
-    finds, and each is recorded as a `tamper` event (kind `clean` without flags)."""
+    finds, and each is recorded as a `tamper` event (kind `clean` without flags).
+    A restarted task is scanned from its first start. 'final' also compares the tests
+    as the last task left them with HEAD, so a final fix can't weaken a test the run
+    added; the counts stay those of the whole change."""
     import temper_tamper
     with _locked(cwd, run_id) as st:
         tag, where, start, _base = _review_target(st, task)
-        root = st["root"]
+        root, last = st["root"], None
         head = _out(where, "rev-parse", "HEAD")
-        if tag == "final":
+        if tag != "final":
+            start = _task(st, tag).get("first_start") or start
+        else:
+            last = _last_task_commit(st, head)
             # spec edits are checked from the original approved base, never from a base
             # merge-scope moved: an approval later than it is clamped back to it.
             orig = _config_base(st)
@@ -1710,6 +1729,11 @@ def tamper_check(cwd, run_id, task, approval=None, now=None):
         amend = temper_tamper.load_amendments(run_id, root)
         res = temper_tamper.scan(where, start, head, approval=approval, amendments=amend,
                                  test_changes=test_changes, with_counts=True)
+        if last and last != head:
+            seen = [(f["kind"], f["path"], f["test"], f["groups"]) for f in res["flags"]]
+            since = temper_tamper.scan(where, last, head, amendments=amend, test_changes=test_changes,
+                                       docs_root=temper_tamper.docs_root_at(where, approval))
+            res["flags"] += [f for f in since["flags"] if (f["kind"], f["path"], f["test"], f["groups"]) not in seen]
     except temper_tamper.TamperError as exc:
         raise RunError(str(exc))
     flags, counts = res["flags"], res.get("counts") or {}

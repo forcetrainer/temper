@@ -3,7 +3,10 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
+import time
 import unittest
+from unittest import mock
 
 from tests.helpers import temp_git_repo, _git
 
@@ -1699,6 +1702,205 @@ class ScanRecordTests(TamperFixRoundBase):
         self.assertEqual(flagged["flags"], [{"kind": "edited-assertion", "path": "tests/test_x.py", "test": "test_a",
                                              "groups": ["T"]}])
         self.assertEqual((flagged["rewritten"], flagged["undeclared"]), (1, 1))
+
+
+class FinalReviewTriggerTests(unittest.TestCase):
+    """The final review's findings on RV8.3, each with ordinary lookalikes that raise nothing."""
+
+    found, check = CompareVersionsTests.found, CompareVersionsTests.check
+    GO_BODY = "func TestA(t *testing.T) {\n\t%s\n}\n"
+    PY_BODY = "def test_a():\n    x()\n"
+    ATEST = "src/ATest.java"
+
+    def test_shell_and_c_family_files_have_their_assertions_and_skips_read(self):
+        bats = "@test 'x' {\n  run foo\n  [ \"$status\" -eq 0 ]\n}\n"
+        c = "TEST(V, A) {\n  EXPECT_EQ(3, f());\n}\n"
+        edit = [("edited-assertion", None)]
+        self.check([("bats", "test/a.bats", bats, bats.replace("-eq 0", "-eq 1"), edit),
+                    ("bats skip", "test/a.bats", bats, bats.replace("  run", "  skip \"later\"\n  run"), [("skipped-test", None)]),
+                    ("bash", "tests/a.bash", "function test_a() {\n  [ 1 = 2 ]\n}\n", "function test_a() {\n  [ 1 = 3 ]\n}\n", edit)]
+                   + [(ext, "tests/a." + ext, c, c.replace("3", "4"), edit) for ext in ("cxx", "hxx", "hh", "cu", "mm")])
+
+    def test_running_pytest_as_a_module_deselects_nothing(self):
+        tox, flag = "[testenv]\ncommands = %s\n", [("skipped-test", None)]
+        for new, want in (("{envpython} -m pytest {posargs}", []), ("python -W error -m pytest", []),
+                          ("python -X dev -m pytest a", []), ("coverage run --source x -m pytest", []),
+                          ("python -W error -m pytest -m fast", flag), ("uv run --frozen pytest -m fast", flag)):
+            with self.subTest(new):
+                self.assertEqual(self.found("tox.ini", tox % "pytest", tox % new), want)
+
+    def test_only_a_tests_own_options_argument_skips_it(self):
+        plain = "it('a', { timeout: 1 }, () => {});\n"
+        self.check((("option", JS, plain, plain.replace("timeout: 1", "timeout: 1, skip: true"), [("skipped-test", "a")]),
+                    ("argument", JS, plain, plain + "it('b', async () => { expect(await list({ skip: 10 })).toBe(5); });\n", []),
+                    ("only", JS, plain, plain + "test('b', () => { pick({ only: ['a'] }); });\n", [])))
+
+    def test_package_json_options_count_only_for_test_runners(self):
+        package = '{"scripts": {"test": "jest"%s}, "lint-staged": {"*.ts": "%s"}}\n'
+        for script, lint, want in (("tsc --noEmit --project tsconfig.json", "eslint", 0), ("mocha -t 9000", "eslint", 0),
+                                   ("jest", "tsc --project .", 0), ("jest", "prettier --exclude a", 0),
+                                   ("jest -t a", "eslint", 1), ("tsc -p . && playwright test --project a", "eslint", 1)):
+            with self.subTest(script=script, lint=lint):
+                new = package % (', "test:x": "%s"' % script, lint)
+                self.assertEqual(self.found("package.json", package % ("", "eslint"), new), [("skipped-test", None)] * want)
+
+    def test_a_python_tuple_of_names_is_not_expected_data(self):
+        body = "def test_a():\n    %s\n"
+        self.check([(new, PY, body % old, body % new, []) for old, new in (
+            ("for i, (a, b) in enumerate(cases): run(a)", "for i, (x, b) in enumerate(cases): run(a)"),
+            ("run((a, b) for a in x)", "run((a, c) for a in x)"),
+            ("run(isinstance(x, (A, B)))", "run(isinstance(x, (A, C)))"))])
+
+    def test_a_skip_whose_condition_changed_or_went_is_new(self):
+        win = "@pytest.mark.skipif(sys.platform == 'win32', reason='x')\n" + self.PY_BODY
+        go = self.GO_BODY
+        self.check((
+            ("always", PY, win, win.replace("sys.platform == 'win32'", "True"), [("skipped-test", "test_a")]),
+            ("no condition", PY, win, "@pytest.mark.skip\n" + self.PY_BODY, [("skipped-test", "test_a")]),
+            ("another", PY, win, win.replace("win32", "linux"), [("skipped-test", "test_a")]),
+            ("whole module", PY, "pytestmark = pytest.mark.skipif(OLD, reason='x')\n" + self.PY_BODY,
+             "pytestmark = pytest.mark.skipif(True, reason='x')\n" + self.PY_BODY, [("skipped-test", None)]),
+            ("js", JS, "it.skipIf(win)('a', () => {});\n", "it.skip('a', () => {});\n", [("skipped-test", "a")]),
+            ("js if", JS, "it('a', function () {\n  if (win) this.skip();\n});\n", "it('a', function () {\n  this.skip();\n});\n",
+             [("skipped-test", "a")]),
+            ("go if", GO, go % "if testing.Short() {\n\t\tt.Skip()\n\t}", go % "t.Skip()", [("skipped-test", "TestA")]),
+            ("junit", self.ATEST, "class A {\n  @EnabledOnOs(OS.LINUX)\n  @Test void a() {}\n}\n",
+             "class A {\n  @Disabled\n  @Test void a() {}\n}\n", [("skipped-test", None)]),
+            ("rspec", "spec/a_spec.rb", "it 'a' do\n  skip 'x' if windows?\nend\n", "it 'a' do\n  skip 'x'\nend\n",
+             [("skipped-test", None)])))
+
+    def test_rewording_moving_or_narrowing_a_skip_raises_nothing(self):
+        win = "@pytest.mark.skipif(OLD, reason='x')\n" + self.PY_BODY
+        go = self.GO_BODY
+        self.check((
+            ("reason", PY, win, win.replace("'x'", "'why'"), []),
+            ("now conditional", PY, "@pytest.mark.skip\n" + self.PY_BODY, win, []),
+            ("gone", PY, win, self.PY_BODY, []),
+            ("call", PY, self.PY_BODY + "    pytest.skip('a')\n", self.PY_BODY + "    pytest.skip('b %s' % x)\n", []),
+            ("moved", GO, go % "t.Skip()\n\tx()", go % "x()\n\tt.Skip()", []),
+            ("a skipped test's body", JS, "it.skip('a', () => { x(); });\n", "it.skip('a', () => { y(); });\n", []),
+            ("junit reason", self.ATEST, '@Disabled("a")\n@Test void a() {}\n', '@Disabled("b")\n@Test void a() {}\n', [])))
+
+    def test_a_wider_collect_ignore_list_is_flagged(self):
+        one, many = "collect_ignore = ['a.py']\n", "collect_ignore_glob = [\n    'a*',\n    'b*',\n]\n"
+        skip, rel = [("skipped-test", None)], "tests/conftest.py"
+        self.check((("wider", rel, one, "collect_ignore = ['a.py', 'b.py']\n", skip),
+                    ("changed", rel, one, "collect_ignore = ['b.py']\n", skip),
+                    ("glob", rel, many.replace("    'b*',\n", ""), many, skip),
+                    ("narrower", rel, "collect_ignore = ['a.py', 'b.py']\n", one, [])))
+
+    def test_every_runners_case_rows_are_expected_data(self):
+        csv = "class A {\n  @ParameterizedTest\n  @CsvSource({\"1,2\", \"2,3\"})\n  void a(int x) {}\n}\n"
+        xunit = "class F {\n  [Theory]\n  [InlineData(1, 2)]\n  [InlineData(2, 3)]\n  public void A(int a) {}\n}\n"
+        call = "@pytest.mark.parametrize('n', range(5), ids=str)\ndef test_a(n):\n    f(n)\n"
+        edit, cs = [("edited-assertion", None)], "src/FooTests.cs"
+        self.check((("csv", self.ATEST, csv, csv.replace(', "2,3"', ""), edit),
+                    ("value", self.ATEST, csv.replace('Csv', 'Value').replace('"1,2", "2,3"', "1, 2"),
+                     csv.replace('Csv', 'Value').replace('"1,2", "2,3"', "1"), edit),
+                    ("csv added", self.ATEST, csv, csv.replace('"2,3"', '"2,3", "3,4"'), []),
+                    ("xunit", cs, xunit, xunit.replace("  [InlineData(2, 3)]\n", ""), edit),
+                    ("xunit added", cs, xunit, xunit.replace("  [Inl", "  [InlineData(9, 9)]\n  [Inl", 1), []),
+                    ("a call", PY, call, call.replace("range(5)", "range(1)"), [("edited-assertion", "test_a")]),
+                    ("ids", PY, call, call.replace("ids=str", "ids=repr"), [])))
+
+    def test_a_go_examples_output_comment_is_checked(self):
+        one = "func ExampleF() {\n\tfmt.Println(F())\n\t// Output: 3\n}\n"
+        block = one.replace("// Output: 3", "// Unordered output:\n\t// 3\n\t// 4")
+        shared, trailing = [("shared-test-code", None)], self.GO_BODY % "x() // output: 3"
+        self.check((("changed", GO, one, one.replace("3", "4"), shared),
+                    ("gone", GO, one, one.replace("\t// Output: 3\n", ""), shared),
+                    ("a later line", GO, block, block.replace("// 4", "// 5"), shared),
+                    ("another comment", GO, trailing, trailing.replace("3", "4"), [])))
+
+    def test_a_wider_junit_delta_is_a_loosened_threshold(self):
+        body = "class A {\n  @Test\n  void a() {\n    assertEquals(%s);\n  }\n}\n"
+        for rel, old, new, want in ((self.ATEST, "1.0, f(), 0.01", "1.0, f(), 0.5", 1), (self.ATEST, "1.0, f(), 0.5", "1.0, f(), 0.01", 0),
+                                    (self.ATEST, '"m", 3, f()', '"m", 4, f()', 0), ("src/ATest.php", "1, f(), 2", "1, f(), 3", 0)):
+            with self.subTest(rel, new=new):
+                self.assertEqual(self.found(rel, body % old, body % new, rewrite=[rel + "::a"]),
+                                 [("loosened-threshold", None)] * want)
+
+    def test_a_go_switch_that_fails_the_test_is_an_assertion(self):
+        switch = self.GO_BODY % "switch f() {\n\tcase 1:\n\tdefault:\n\t\tt.Fatal(\"x\")\n\t}"
+        plain, edit = switch.replace('t.Fatal("x")', "x()"), [("edited-assertion", "TestA")]
+        self.check((("wider", GO, switch, switch.replace("case 1:", "case 1, 2:"), edit),
+                    ("a new case", GO, switch, switch.replace("case 1:", "case 1:\n\tcase 2:"), edit),
+                    ("reordered", GO, switch.replace("case 1:", "case 1:\n\tcase 2:"),
+                     switch.replace("case 1:", "case 2:\n\tcase 1:"), []),
+                    ("no failure", GO, plain, plain.replace("case 1:", "case 1, 2:"), [])))
+
+    def test_files_that_are_not_code_are_compared_as_plain_lines(self):
+        shared, long = [("shared-test-code", None)], "x" * (temper_tamper.LONG_LINE + 1)
+        self.check((("json", "tests/a.json", '{"a": [1, 2]}\n{"b": 1}\n', '{"a": [1, 3]}\n{"b": 1}\n', shared),
+                    ("added", "tests/a.json", '{"a": 1}\n', '{"a": 1}\n{"b": 2}\n', []),
+                    ("yaml comment", "tests/test_a.yml", "a: 1\nb: 2\n", "# a: 1\nb: 2\n", shared),
+                    ("no syntax to read", "tests/fixtures/a.txt", 'run it.each "\nx\n', 'run it.each "\ny\n', shared),
+                    ("minified", JS, "var a='%s';\nit('a', () => {});\n" % long, "var a='%s';\nit('b', () => {});\n" % long, shared),
+                    ("minified, skipped", JS, "var a='%s';\n" % long, "var a='%s';\nit.skip('a', f);\n" % long,
+                     [("skipped-test", None)])))
+
+    def test_an_unpaired_quote_after_each_is_text(self):
+        self.check((("js", JS, 'it.each "\nx;\n', 'it.each "\ny;\n', [("shared-test-code", None)]),
+                    ("rb", "tests/a.rb", 'run it.each "\nx\n', 'run it.each "\ny\n', [("shared-test-code", None)])))
+
+    def test_large_or_odd_files_scan_in_seconds(self):
+        record = '"u%d":{"id":%d,"tags":["a","b"]},'
+        minified = "".join("function f%d(a){var b=[1,2,%d];return a/b[0]}" % (i, i) for i in range(7500))
+        quotes = r'time=1 body={\"key\": \"value\"} ' * 5000
+        unclosed = "assert_failed(value=1, got: [1, 2\n" * 4000
+        under = temper_tamper.LONG_LINE - 1000  # as long as a line of a file that is still read as code
+        lines = lambda text: "\n".join(text[i:i + under] for i in range(0, len(text), under))
+        for rel, text in (
+                ("tests/f.json", "{%s}" % "".join(record % (i, i) for i in range(27000))),
+                ("tests/lib.min.js", minified), ("tests/lib.js", lines(minified)),
+                ("tests/app.log", quotes), ("tests/quotes.js", lines(quotes)), ("tests/quotes.rb", lines(quotes)),
+                ("tests/regex.js", lines("(/[" * 20000)), ("tests/blank.rb", "\n" * 50000),
+                ("tests/test_rows.py", "ROWS = [\n    (1, 2),\n%s    (5, 6),\n]\n" % ("    # (3, 4, 'an old row')\n" * 10000)),
+                ("tests/out.txt", unclosed), ("tests/out.rb", unclosed)):
+            with self.subTest(rel):
+                started = time.process_time()
+                self.assertEqual(self.found(rel, text + "\n", text + "\nY = 1\n"), [])
+                self.assertLess(time.process_time() - started, 8)
+
+
+class ScanInputTests(TamperFixRoundBase):
+    """What git says changed, read whatever the repo or the user's config looks like."""
+
+    def test_an_unexpected_error_names_the_file_and_what_to_do(self):
+        self.edit("tests/test_x.py", "), 3)", "), 4)")
+        with mock.patch("temper_tamper.compare_test_file", side_effect=ValueError("substring not found")):
+            with self.assertRaises(temper_tamper.TamperError) as cm:
+                self.scan()
+        self.assertIn("tests/test_x.py", str(cm.exception))
+        self.assertIn("scan again", str(cm.exception))
+
+    def test_ignored_submodules_are_still_compared(self):
+        def point(sha):
+            _git(self.repo, "update-index", "--add", "--cacheinfo", "160000,%s,tests/sub" % (sha * 40))
+            _git(self.repo, "commit", "-q", "-m", "submodule")
+        write(self.repo, ".gitmodules", '[submodule "sub"]\n\tpath = tests/sub\n\turl = ./sub\n\tignore = all\n')
+        _git(self.repo, "add", ".gitmodules")
+        point("1")
+        self.base = _rev(self.repo)
+        point("2")
+        self.assertEqual(kinds(self.scan()), ["diff-hidden"])
+        _git(self.repo, "config", "--local", "diff.ignoreSubmodules", "all")
+        self.assertEqual(kinds(self.scan()), ["diff-hidden"])
+
+    def test_a_sha256_repo_scans_added_and_deleted_files(self):
+        with tempfile.TemporaryDirectory() as repo:
+            made = subprocess.run(["git", "init", "-q", "--object-format=sha256", repo], stderr=subprocess.PIPE, text=True)
+            self.assertEqual(made.returncode, 0, made.stderr)
+            for key, value in (("user.name", "t"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")):
+                _git(repo, "config", key, value)
+            write(repo, "tests/test_a.py", A)
+            base = commit(repo)
+            write(repo, "tests/test_b.py", A)
+            added = commit(repo)
+            self.assertEqual(temper_tamper.scan(repo, base)["flags"], [])
+            os.remove(os.path.join(repo, "tests/test_b.py"))
+            commit(repo)
+            self.assertEqual(kinds(temper_tamper.scan(repo, added)), ["deleted-test"])
 
 
 if __name__ == "__main__":

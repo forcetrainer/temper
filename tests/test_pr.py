@@ -489,6 +489,48 @@ class FollowUpBodyTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("kept the old flag name", proc.stdout)
 
+    def follow_up(self, r):
+        """Compact the run, start a follow-up, and return the PR's attention section for both."""
+        tr.end_run(r.repo, r.run, "pr-open", pr=7)
+        temper_record.compact_run(r.run, cwd=r.repo)
+        follow = temper_record.new_run("fixture-follow", cwd=r.repo)
+        plan = os.path.join(r.repo, ".temper", "plan-%s.md" % follow)
+        write(plan, PLAN)
+        tr.init_run(r.repo, follow, plan, gear=2)
+        return lambda: section(tp.render(follow, {}, r.repo, earlier=[r.run]), 2)
+
+    def test_a_compacted_runs_tamper_flags_are_still_listed(self):
+        flag = lambda test: {"kind": "edited-assertion", "path": "tests/test_a.py", "test": test, "groups": ["T"]}
+        scan = lambda flags, **where: r.ev(dict({"ev": "tamper", "kind": "edited-assertion" if flags else "clean",
+                                                 "paths": ["tests/test_a.py"], "flags": flags}, **where))
+        with RunRepo() as r:
+            scan([flag("test_x")], task=1)
+            r.ev({"ev": "ruling", "task": 1, "ruling": "tamper ack: the spec changed it", "summary": "x"})
+            scan([flag("test_y")])
+            r.finish_one()
+            before = [l for l in section(tp.render(r.run, {}, r.repo), 2).splitlines() if "Tamper flag" in l]
+            after = [l for l in self.follow_up(r)().splitlines() if "Tamper flag" in l]
+            self.assertEqual(len(before), 2)
+            self.assertEqual(after, before)
+            self.assertIn("(final review, open):** edited-assertion in `tests/test_a.py::test_y` (T)", after[0])
+            self.assertIn("accepted: the spec changed it", after[1])
+
+    def test_a_record_from_an_older_temper_lists_what_it_holds(self):
+        with RunRepo() as r:
+            r.finish_one()
+            attention = self.follow_up(r)
+            path = os.path.join(temper_record.run_dir(r.run, r.repo), "run.jsonl")
+            with open(path, encoding="utf-8") as fh:
+                lines = [json.loads(l) for l in fh]
+            row = next(l for l in lines if l["k"] == "t")
+            row["tamper"] = [{"kind": "clean"}, {"kind": "deleted-test,edited-assertion",
+                                                 "paths": ["tests/a.py", "tests/b.py"], "n": 7}]
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.writelines(json.dumps(l) + "\n" for l in lines)
+            line = next(l for l in attention().splitlines() if "Tamper flag" in l)
+            self.assertIn("older record", line)
+            self.assertIn("deleted-test,edited-assertion in `tests/a.py`, `tests/b.py` (7 files changed in all)", line)
+
     def test_earlier_runs_are_ordered_missing_ones_noted_and_resolved_blockers_dropped(self):
         with RunRepo() as r:
             first = r.run

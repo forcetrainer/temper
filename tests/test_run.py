@@ -2053,6 +2053,65 @@ class UnitAckTests(unittest.TestCase):
             self.assertEqual([e["flags"] for e in events(r.repo, r.run, "tamper")], [want] * 3)
 
 
+class ScanRangeTests(unittest.TestCase):
+    """RV8.3 and RV8.5: which commits a task's scan and the final scan cover."""
+
+    NEW = "tests/test_new.py"
+    TEST = "def test_n():\n    assert f() == 1\n    assert f(2) < 5\n"
+
+    def names(self, r, task):
+        return [(f["kind"], f["test"]) for f in tr.tamper_check(r.repo, r.run, task)["flags"]]
+
+    def finish(self, r, n, files):
+        tr.start_task(r.repo, r.run, n)
+        r.do(n, files)
+        tr.tamper_check(r.repo, r.run, n)
+        tr.finish_task(r.repo, r.run, n)
+
+    def test_a_restarted_task_is_scanned_from_its_first_start(self):
+        with Run([simple(1, files=[self.NEW]), simple(2, files=[self.NEW, "f2.txt"])]) as r:
+            self.finish(r, 1, {self.NEW: self.TEST})
+            tr.start_task(r.repo, r.run, 2)
+            r.do(2, {self.NEW: self.TEST.replace("< 5", "< 500")})
+            want = [("loosened-threshold", "test_n")]
+            self.assertEqual(self.names(r, 2), want)
+            for text in ("two\n", "three\n"):  # its commits stay on the branch, however often it restarts
+                tr.restart_task(r.repo, r.run, 2)
+                tr.start_task(r.repo, r.run, 2)
+                r.do(2, {"f2.txt": text})
+                self.assertEqual(self.names(r, 2), want)
+            with self.assertRaises(tr.RunError) as cm:
+                tr.finish_task(r.repo, r.run, 2)
+            self.assertIn("open tamper flags", str(cm.exception))
+
+    def test_the_final_scan_sees_a_final_fix_weaken_a_test_the_run_added(self):
+        with Run([simple(1, files=[self.NEW])]) as r:
+            self.finish(r, 1, {self.NEW: self.TEST})
+            self.assertEqual(self.names(r, "final"), [])
+            write(os.path.join(r.repo, self.NEW), "def test_n():\n    assert f(2) < 500\n")
+            tr.commit_task(r.repo, r.run, "final", "fix", "final fix", [self.NEW])
+            want = [("loosened-threshold", "test_n"), ("edited-assertion", "test_n")]
+            self.assertEqual(sorted(self.names(r, "final")), sorted(want))
+            self.assertEqual(len(events(r.repo, r.run, "tamper")[-1]["flags"]), 2)
+
+    def test_a_flag_both_final_comparisons_raise_is_listed_once(self):
+        with Run([simple(1)], files={UNIT_FILE: UNIT_TESTS}) as r:
+            self.finish(r, 1, {"f1.txt": "one\n"})
+            write(os.path.join(r.repo, UNIT_FILE), UNIT_TESTS.replace("(1, 1)", "(1, 10)"))
+            tr.commit_task(r.repo, r.run, "final", "fix", "final fix", [UNIT_FILE])
+            self.assertEqual(self.names(r, "final"), [("edited-assertion", "test_a")])
+            self.assertEqual(events(r.repo, r.run, "tamper")[-1]["rewritten"], 1)
+
+    def test_an_unexpected_scan_error_is_a_run_error_naming_the_file(self):
+        with Run([simple(1)], files={UNIT_FILE: UNIT_TESTS}) as r:
+            tr.start_task(r.repo, r.run, 1)
+            r.do(1, {UNIT_FILE: UNIT_TESTS.replace("(1, 1)", "(1, 10)")})
+            with mock.patch("temper_tamper.compare_test_file", side_effect=ValueError("substring not found")):
+                with self.assertRaises(tr.RunError) as cm:
+                    tr.tamper_check(r.repo, r.run, 1)
+            self.assertIn(UNIT_FILE, str(cm.exception))
+
+
 
 if __name__ == "__main__":
     unittest.main()

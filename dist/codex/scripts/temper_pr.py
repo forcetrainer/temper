@@ -211,7 +211,33 @@ def _from_compact(lines):
                              "location": line.get("loc", ""), "summary": line.get(temper_record.SUMMARY_KEY, ""),
                              "effect": line.get("effect"), "severity": line.get("sev"),
                              "outcome": line.get("out"), "unverified": line.get("ok") is False})
-    return events, findings
+    return events + _compact_scans(lines), findings
+
+
+def _compact_scans(lines):
+    """Each task's last tamper scan, and the final one, as `tamper` events in the order they
+    ran: "accepted" says why its flags were accepted, "more" counts flags the record had no
+    room for. A scan from an older temper ("older") has only its kind, paths and their count."""
+    out = []
+    for line in lines:
+        scans = line.get("tamper") if line.get("k") == "t" else None
+        if not isinstance(scans, list) or not scans or not isinstance(scans[-1], dict):
+            continue
+        scan, task = scans[-1], line.get("task") or None
+        ev = {"ev": "tamper", "kind": scan.get("kind", ""), "paths": scan.get("paths", [])}
+        if task:
+            ev["task"] = task
+        ev.update({c: line[c] for c in COUNTS if c in line})
+        if isinstance(scan.get("flags"), list):
+            ev.update(t=scan.get("t", 0), flags=scan["flags"], more=scan.get("more", 0))
+            if scan.get("ok"):
+                acks = [str(l.get("ruling", "")) for l in lines if l.get("k") == "e" and l.get("task") == task
+                        and str(l.get("ruling", "")).startswith("tamper ack")]
+                ev["accepted"] = acks[-1][len("tamper ack"):].lstrip(": ").strip() if acks else ""
+        elif ev["kind"] != "clean":
+            ev["older"] = scan.get("n", len(ev["paths"]))
+        out.append(ev)
+    return sorted(out, key=lambda e: (e.get("t", 0), "task" not in e))
 
 
 def load_run(run_id, cwd=None, allow_compact=False):
@@ -334,7 +360,7 @@ def _merged_flags(scans):
 
 
 def tamper_status(events):
-    """What the log says about tamper flags (RV8.5): {"flags", "legacy", "counts"}.
+    """What the log says about tamper flags (RV8.5): {"flags", "more", "legacy", "counts"}.
 
     flags: _merged_flags of each task's last scan and the last final scan. legacy: (task
     key, flag, ruling or None) from a record whose flags have no names, open ones first;
@@ -364,16 +390,20 @@ def tamper_status(events):
             scans.pop(key, None)  # so the scans stay in the order they last ran
             open_by.pop(key, None)
             if isinstance(e.get("flags"), list):
-                scans[key] = {"flags": [f for f in e["flags"] if isinstance(f, dict)], "reason": None}
+                scans[key] = {"flags": [f for f in e["flags"] if isinstance(f, dict)], "reason": e.get("accepted"),
+                              "more": e.get("more", 0)}
             elif e.get("kind") == "clean" or not e.get("paths") and not e.get("kind"):
                 acked = [a for a in acked if a[0] != key or a[1].get("allowed")]
             else:
                 open_by[key] = [{"kind": e.get("kind", ""), "paths": list(e.get("paths", []))}]
+                if "older" in e:
+                    open_by[key][0]["older"] = e["older"]
     if "final" in counts:
         total = counts["final"]
     else:
         total = {c: sum(v[c] for v in counts.values()) for c in COUNTS} if counts else None
     return {"flags": _merged_flags(list(scans.items())), "counts": total,
+            "more": [(key, scan["more"]) for key, scan in scans.items() if scan["more"]],
             "legacy": [(k, f, None) for k, fs in open_by.items() for f in fs] + acked}
 
 
@@ -406,6 +436,10 @@ def _legacy_tamper_item(key, f, ack):
     paths = ", ".join(_code(p) for p in f.get("paths", [])) or "no paths"
     if f.get("allowed"):
         return "**Test edits accepted (%s: %s):** %s" % (_scan_label(key), clean(ack or "no reason recorded"), paths)
+    if "older" in f:  # a compact record from an older temper
+        return ("**Tamper flag (%s; an older record, which keeps no test names and not whether it was accepted):** "
+                "%s in %s (%s changed in all)" % (_scan_label(key), clean(f["kind"]), paths,
+                                                 "%s file%s" % (f["older"], "" if f["older"] == 1 else "s")))
     state = "open" if ack is None else "accepted: %s" % clean(ack or "no reason recorded")
     return "**Tamper flag (%s, %s):** %s in %s" % (_scan_label(key), state, clean(f.get("kind", "")), paths)
 
@@ -486,6 +520,8 @@ def _attention(run, inp, resolved_later=None, security=()):
     for item in sorted(tam["flags"], key=lambda i: (not i["open"], not i["open"] and i["flag"].get("kind")
                                                     not in DECLARED_CHECK_KINDS)):
         items.append(_tamper_item(item))
+    items += ["**Tamper flags (%s):** %s more are not named here: the run's short record had no room for them."
+              % (_scan_label(key), n) for key, n in tam["more"]]
     items += [text for is_open, text in legacy if not is_open]
     items.extend(_added_after_first_pin(run))
     for t in _list(inp, "tamper"):
