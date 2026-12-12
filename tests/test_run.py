@@ -1278,6 +1278,34 @@ class FinalRoundTests(unittest.TestCase):
             self.review(r, _found("bug two"), reviewer="second-family")
             self.assertTrue(self.show(r)["stop"])
 
+    def test_a_reviewer_that_cannot_run_is_named_and_does_not_hold_the_stop(self):
+        for name in ("security", "second-family"):
+            with self.subTest(absent=name), Run([simple(1)]) as r:
+                self.commit(r, "one\n")
+                self.review(r, _found("bug one"))
+                self.review(r, _found("bug two"), reviewer=name)
+                self.commit(r, "one\ntwo\n")
+                self.review(r, _found("bug one"))
+                self.assertEqual(self.show(r)["waiting"], [name])  # not said to be absent: still waited for
+                out = self.show(r, absent=[name])
+                self.assertEqual((out["waiting"], out["absent"]), ([], [name]))
+                self.assertEqual(sorted(out["open"]), ["bug one (f1.txt:1)", "bug two (f1.txt:1)"])
+                self.assertTrue(out["stop"])
+                self.show(r, answer="round", recommended="cut")
+                self.commit(r, "one\nthree\n")
+                self.review(r)
+                out = self.show(r)  # absent on one commit only: waited for again on the next
+                self.assertEqual((out["waiting"], out["absent"], out["stop"]), ([name], [], None))
+                self.review(r, reviewer=name)
+                self.assertEqual(self.show(r, absent=[name])["absent"], [])  # it did report
+
+    def test_the_main_reviewer_cannot_be_absent(self):
+        with Run([simple(1)]) as r:
+            proc = subprocess.run([sys.executable, tr.__file__, "--repo", r.repo, "final-round", r.run, "--absent",
+                                   "main"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("invalid choice: 'main'", proc.stderr)
+
     def test_what_is_deferred_or_advisory_never_stops(self):
         with Run([simple(1)]) as r:
             self.two_rounds(r, _found("old problem", "README.md:1", "# throwaway"), _found("nit", matters="no"),

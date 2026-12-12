@@ -43,7 +43,7 @@ CLI (run from inside the run checkout; every command prints JSON):
                                               accept open tamper flags (a ruling); else they block finish
   temper_run.py dispose <run> <task|final|merge> --verdict FILE [--area GLOB ...] [--defer ID ...]
                 [--reviewer main|security|second-family] [--merge SHA]
-  temper_run.py final-round <run> [--failed suite|ci|audit|none ...]
+  temper_run.py final-round <run> [--failed suite|ci|audit|none ...] [--absent security|second-family ...]
                 [--answer ship|cut|rethink|round --recommended ship|cut|rethink [--wait SECS]]
                                               the PR's final review rounds, what is open, how much the
                                               PR has grown, and the stop after round 2 (RV7); with
@@ -1839,7 +1839,8 @@ def _to_review(st):
 def final_state(st):
     """The PR's final review so far, over this run and every run named by a Temper-Run
     trailer on its commits: `heads` and `rounds`; `uncounted` runs (no record here);
-    `waiting` final reviewers that have not covered the latest commit; what is `open`
+    `waiting` final reviewers that have not covered the latest commit, and `absent` ones
+    recorded as unable to run on it (never a pass: what they left open stays open); what is `open`
     and needs a fix, as {key: text}; and the user's `answer`, if it covers all of that."""
     co, root, run_id = st["checkout"], st["root"], st["run"]
     base = _merge_base(st)
@@ -1856,7 +1857,7 @@ def final_state(st):
         except (temper_record.RecordError, OSError, ValueError):
             uncounted.append(rid)
     heads = list(dict.fromkeys(heads))
-    latest, waiting, open_ = _to_review(st), [], {}
+    latest, waiting, absent, open_ = _to_review(st), [], [], {}
     for name in FINAL_REVIEWERS:
         path = os.path.join(_run_dir(root, run_id), "dispose-final-%s.json" % name)
         state = {}
@@ -1867,9 +1868,11 @@ def final_state(st):
             except (OSError, ValueError) as exc:
                 raise RunError("cannot read %s (%s); delete it and dispose that reviewer's verdict again" % (path, exc))
         covered = ((st.get("final_reviews") or {}).get(name) or {}).get("head")
-        if (state or (name == "main" and st.get("gear") != 1)) and not (
-                covered and _is_ancestor(co, latest, covered)):
-            waiting.append(name)
+        if not (covered and _is_ancestor(co, latest, covered)):
+            if (st.get("final_absent") or {}).get(name) == latest:
+                absent.append(name)
+            elif state or (name == "main" and st.get("gear") != 1):
+                waiting.append(name)
         open_.update({fid: "%s (%s)" % (e["summary"], e["location"]) for fid, e in state.get("findings", {}).items()
                       if e["status"] == "open" and e.get("outcome") in ("fix", "fix-ruling")})
     for check, head in (st.get("final_failed") or {}).items():
@@ -1880,8 +1883,8 @@ def final_state(st):
         open_["%stamper@%s" % (CHECK_KEY, latest)] = "the final tamper scan has open flags"
     said = st.get("final_answer") or {}
     covers = said.get("rounds") == len(heads) and set(open_) <= set(said.get("open", []))
-    return {"heads": heads, "rounds": len(heads), "uncounted": uncounted, "waiting": waiting, "open": open_,
-            "answer": said["answer"] if covers else None}
+    return {"heads": heads, "rounds": len(heads), "uncounted": uncounted, "waiting": waiting, "absent": absent,
+            "open": open_, "answer": said["answer"] if covers else None}
 
 
 def _pr_lines(st, head):
@@ -1897,16 +1900,19 @@ def _pr_lines(st, head):
             "removed": sum(int(r[1]) for r in rows if r[1] != "-")}
 
 
-def final_round(cwd, run_id, failed=(), answer=None, recommended=None, wait=None, now=None):
+def final_round(cwd, run_id, failed=(), answer=None, recommended=None, wait=None, now=None, absent=()):
     """Report RV7's round limit for the PR, or record the user's answer to its stop.
 
     failed: final checks that failed on this commit (`none`: they pass now); the tamper
-    scan's flags are read from the run. An answer covers what is open now and the current
+    scan's flags are read from the run. absent: reviewers that can't run on this commit, so
+    the stop doesn't wait for them. An answer covers what is open now and the current
     round count, so the next review's findings ask again. `ship` makes what is open blockers."""
     with _locked(cwd, run_id) as st:
         _check_checkout(st)
         if failed:
             st["final_failed"] = {c: _to_review(st) for c in failed if c != "none"}
+        if absent:
+            st["final_absent"] = dict(st.get("final_absent") or {}, **{name: _to_review(st) for name in absent})
         final = final_state(st)
         rounds, open_ = final["rounds"], final["open"]
         now_lines, first = _pr_lines(st, "HEAD"), _pr_lines(st, final["heads"][0]) if rounds else None
@@ -1916,13 +1922,15 @@ def final_round(cwd, run_id, failed=(), answer=None, recommended=None, wait=None
         if answer:
             if final["waiting"]:
                 raise RunError("the %s final reviewer(s) have not reported on the latest commit; dispose their "
-                               "verdicts (`temper_run.py dispose %s final --reviewer ...`), then ask the user"
+                               "verdicts (`temper_run.py dispose %s final --reviewer ...`), or name one that can't run "
+                               "with --absent, then ask the user"
                                % (", ".join(final["waiting"]), run_id))
             if not recommended:
                 raise RunError("--answer needs --recommended ship|cut|rethink: the choice you recommended")
             if not open_ and rounds < MAX_FINAL_ROUNDS:
                 raise RunError("there is nothing to ask: nothing needs a fix after %d round(s); drop --answer" % rounds)
-            for text in open_.values() if answer == "ship" else ():
+            missing = ["the %s final reviewer could not run on the latest commit" % name for name in final["absent"]]
+            for text in [*open_.values(), *missing] if answer == "ship" else ():
                 _ev(st, {"ev": "blocker", "summary": _clip(text)}, now)
             event = {"ev": "stop", "condition": condition, "recommended": recommended, "answer": answer,
                      "matched": answer == recommended}
@@ -1932,7 +1940,7 @@ def final_round(cwd, run_id, failed=(), answer=None, recommended=None, wait=None
         stop = None
         if open_ and rounds >= MAX_FINAL_ROUNDS and not final["waiting"] and not final["answer"]:
             stop = {"condition": condition, "options": ["ship", "cut", "rethink"]}
-        return {"rounds": rounds, "open": list(open_.values()), "waiting": final["waiting"],
+        return {"rounds": rounds, "open": list(open_.values()), "waiting": final["waiting"], "absent": final["absent"],
                 "uncounted": final["uncounted"], "growth": {"now": now_lines, "first_review": first},
                 "answer": final["answer"], "stop": stop}
 
@@ -2582,6 +2590,7 @@ def main(argv=None):
     p.add_argument("run")
     p.add_argument("--failed", action="append", default=[], choices=(*FINAL_CHECKS, "none"),
                    help="a final check that failed on this commit (repeatable); none: they all pass now")
+    p.add_argument("--absent", action="append", default=[], choices=FINAL_REVIEWERS[1:])
     p.add_argument("--answer", default=None, choices=("ship", "cut", "rethink", "round"))
     p.add_argument("--recommended", default=None, choices=("ship", "cut", "rethink"))
     p.add_argument("--wait", type=float, default=None)
@@ -2666,7 +2675,7 @@ def main(argv=None):
             r = dispose_review(cwd, a.run, a.task, _read_verdict(a.verdict), a.area, a.defer,
                                reviewer=a.reviewer, merge=a.merge)
         elif c == "final-round":
-            r = final_round(cwd, a.run, a.failed, a.answer, a.recommended, a.wait)
+            r = final_round(cwd, a.run, a.failed, a.answer, a.recommended, a.wait, absent=a.absent)
         elif c == "merge-scope":
             r = merge_scope(cwd, a.run, a.merge)
         elif c == "cleanup":

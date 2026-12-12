@@ -563,10 +563,11 @@ def _commit_info(co, rng):
 
 
 def check_nothing_to_fix(run, run_id):
-    """Refuse (naming the fix) while a final finding needs a fix and the user hasn't chosen to ship (RV7.5)."""
+    """Refuse (naming the fix) while a final finding needs a fix and the user hasn't chosen to ship (RV7.5).
+    Returns the final reviewers that could not run, when the user shipped without them."""
     st = run["state"]
     if not st or not os.path.isdir(st.get("checkout", "")):
-        return
+        return []
     try:
         final = temper_run.final_state(st)
     except temper_run.RunError as exc:
@@ -575,11 +576,12 @@ def check_nothing_to_fix(run, run_id):
     if left and final["answer"] != "ship":
         raise PRError("the final review still has %d finding(s) to fix (%s); fix them and review again, or %s, "
                       "then render again" % (len(left), "; ".join(left[:3]), temper_run.ASK_FIX % run_id))
+    return final["absent"] if final["answer"] == "ship" else []
 
 
-def check_final_coverage(run, run_id):
+def check_final_coverage(run, run_id, absent=()):
     """Refuse (naming the fix) unless the final tamper scan and every final reviewer's
-    disposition cover HEAD, or only docs-only `docs` commits of this run follow them."""
+    disposition (but the `absent` ones') cover HEAD, or only docs-only `docs` commits of this run follow them."""
     st = run["state"]
     if not st or not st.get("tamper_gate") or not os.path.isdir(st.get("checkout", "")):
         return None
@@ -600,7 +602,7 @@ def check_final_coverage(run, run_id):
                       "again" % (st.get("gear"), run_id))
     for name in sorted(states):
         m = re.fullmatch(r"dispose-final-(.+)\.json", name)
-        if m:
+        if m and m.group(1) not in absent:
             h = (reviews.get(m.group(1)) or {}).get("head")
             if not h:
                 raise PRError("the %s final reviewer's disposition records no HEAD; dispose its verdict again "
@@ -740,6 +742,20 @@ def _merge(sections_per_run, empty):
     return out or [empty]
 
 
+def _read_input(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError) as exc:
+        raise PRError("cannot read --input %s (%s); pass a JSON object file" % (path, exc))
+
+
+def _kept_input(run):
+    """An earlier run's spec and plan review findings, kept only in its pr-input.json."""
+    path = os.path.join(run["dir"], "pr-input.json")
+    return {"advisory": _read_input(path).get("advisory")} if os.path.exists(path) else {}
+
+
 def render(run_id, inp=None, cwd=None, earlier=(), remote="origin"):
     """The PR body, as markdown. `earlier`: earlier run ids on the same PR (oldest first)."""
     inp = inp or {}
@@ -749,8 +765,7 @@ def render(run_id, inp=None, cwd=None, earlier=(), remote="origin"):
     if unknown:
         raise PRError("unknown input key(s) %s; use only %s" % (", ".join(unknown), ", ".join(INPUT_KEYS)))
     run = load_run(run_id, cwd)
-    check_final_coverage(run, run_id)
-    check_nothing_to_fix(run, run_id)
+    check_final_coverage(run, run_id, check_nothing_to_fix(run, run_id))
     security = security_flags(run, remote)
     olds, missing = [], []
     for rid in dict.fromkeys(r for r in earlier if r != run_id):
@@ -763,7 +778,7 @@ def render(run_id, inp=None, cwd=None, earlier=(), remote="origin"):
     olds = [o for _, o in olds]
     if earlier or missing:
         runs = olds + [run]
-        inps = [{}] * len(olds) + [inp]
+        inps = [_kept_input(o) for o in olds] + [inp]
         later_resolved = []
         for k in range(len(runs)):
             ids = set()
@@ -861,11 +876,7 @@ def main(argv=None):
     try:
         inp = {}
         if a.input:
-            try:
-                with open(a.input, encoding="utf-8") as fh:
-                    inp = json.load(fh)
-            except (OSError, ValueError) as exc:
-                raise PRError("cannot read --input %s (%s); pass a JSON object file" % (a.input, exc))
+            inp = _read_input(a.input)
         body = render(a.run, inp, a.repo, earlier=a.earlier, remote=a.remote)
         if not a.out:
             sys.stdout.write(body)
