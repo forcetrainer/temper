@@ -64,13 +64,14 @@ Findings go through RV3–RV4. Fixes go to a fresh worker at the plan's highest 
 **Rounds are counted per PR.**
 1. A round is one commit reviewed by the final reviewers, however many of them ran on it. The count covers every run on the PR: this run, and each run named by a `Temper-Run` trailer on the PR's commits. A run with no record on this machine can't be counted, and temper says so.
 2. After round 1, what matters is fixed and reviewed again without asking.
-3. After round 2 or any later round, once every final reviewer has reported, the run stops (FL7.3) if anything still needs a fix: an open finding whose outcome is a fix (RV4; deferred and advisory findings don't count), or a failed suite, CI command, audit or tamper flag. The stop lists what is open, shows how much the code has grown (lines the PR adds and removes now, against the same numbers at its first final review), and offers three choices, one of them recommended:
+3. After round 2 or any later round, once every final reviewer has reported, the run stops (FL7.3) if anything still needs a fix: an open finding whose outcome is a fix (RV4; deferred and advisory findings don't count), an open real fork, or a failed suite, CI command, audit or tamper flag. The stop lists what is open, shows how much the code has grown (lines the PR adds and removes now, against the same numbers at its first final review), and offers three choices, one of them recommended:
    - **ship it:** what is open becomes blockers on the PR;
    - **cut it down:** remove or simplify the part that keeps failing, then one more round. The stop names any spec text the cut removes, finish line included; the user's yes approves that edit;
    - **rethink it:** a spec change, back to gate 1 ([flow](flow.md) FL9.2).
    The user may ask for another fix round instead. Every yes covers one round.
 4. A follow-up's new commits always get their final review, without asking. The rounds already used on the PR still count, so if that review leaves something to fix, the run stops at once.
-5. The script holds this: after round 2 it refuses a final-review fix commit without the user's yes, and refuses the PR body while a finding that needs a fix is open and the user hasn't chosen to ship.
+5. The script holds this: after round 2 it refuses a final-review fix commit without the user's yes, and refuses the PR body while a finding that needs a fix, or a real fork, is open and the user hasn't chosen to ship. A ship covers only the commit it was given on.
+6. A run with no final reviewer (gear 1 without a security pass) counts no rounds: when a check still fails after two fix attempts, temper asks the same question, and every yes covers one more attempt.
 
 **Must do:**
 - every spec or amendment temper writes has a finish line, approved at gate 1 and given to every reviewer;
