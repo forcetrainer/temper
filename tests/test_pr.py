@@ -255,7 +255,7 @@ class PRBodyTests(unittest.TestCase):
     def test_summary_line_names_undeclared_and_older_records_have_none(self):
         with RunRepo() as r:
             r.ev({"ev": "tamper", "task": 1, "kind": "deleted-test", "paths": ["a.py"],
-                  "flags": [{"kind": "deleted-test", "path": "a.py", "test": "t", "id": "8d1b2c3d4e5f6074"}],
+                  "flags": [{"kind": "deleted-test", "path": "a.py", "test": "t"}],
                   "deleted": 3, "rewritten": 1, "declared": 2, "undeclared": 2})
             self.assertIn("- Tests: 3 deleted and 1 rewritten; 2 declared in the plan, 2 not declared.",
                           section(r.body(), 7))
@@ -267,30 +267,61 @@ class PRBodyTests(unittest.TestCase):
 
     def test_open_flags_by_name_precede_acknowledged_ones(self):
         with RunRepo() as r:
-            skip = {"kind": "skipped-test", "path": "tests/test_s.py", "id": "5a1b2c3d4e5f6071"}
-            gone = {"kind": "deleted-test", "path": "tests/test_g.py", "test": "test_g", "id": "6b1b2c3d4e5f6072"}
+            skip = {"kind": "skipped-test", "path": "tests/test_s.py"}
+            gone = {"kind": "deleted-test", "path": "tests/test_g.py", "test": "test_g", "groups": ["A", "in"]}
             r.ev({"ev": "tamper", "task": 1, "kind": "deleted-test,skipped-test", "paths": ["tests/test_g.py",
                   "tests/test_s.py"], "flags": [skip, gone]})
             r.ev({"ev": "ruling", "task": 1, "ruling": "tamper ack: helper went with it", "summary": "x"})
-            r.ev({"ev": "tamper", "task": 1, "kind": "clean", "paths": [], "flags": []})
             r.ev({"ev": "tamper", "task": 2, "kind": "deleted-test", "paths": ["tests/test_a.py"],
-                  "flags": [{"kind": "deleted-test", "path": "tests/test_a.py", "test": "test_x", "id": "7c1b2c3d4e5f6073"}]})
+                  "flags": [{"kind": "deleted-test", "path": "tests/test_a.py", "test": "test_x"}]})
             att = section(r.body(), 2).splitlines()
             self.assertTrue(att[0].startswith("- **Tamper flag (task 2, open):** deleted-test in "
                                               "`tests/test_a.py::test_x`"), att)
             self.assertIn("- **Tamper flag (task 1, accepted: helper went with it):** deleted-test in "
-                          "`tests/test_g.py::test_g`", att[1])
+                          "`tests/test_g.py::test_g` (A &gt; in)", att[1])
             self.assertIn("accepted: helper went with it):** skipped-test in `tests/test_s.py`", att[2])
 
-    def test_two_accepted_flags_with_one_identity_are_both_listed(self):
+    def scan_event(self, r, task, flags, ack=None):
+        where = {} if task == "final" else {"task": task}
+        r.ev(dict({"ev": "tamper", "kind": ",".join(sorted({f["kind"] for f in flags})) or "clean",
+                   "paths": sorted({f["path"] for f in flags}), "flags": flags}, **where))
+        if ack:
+            r.ev(dict({"ev": "ruling", "ruling": "tamper ack: " + ack, "summary": "x"}, **where))
+
+    def tamper_lines(self, r):
+        return [l for l in section(r.body(), 2).splitlines() if "Tamper flag" in l]
+
+    def test_each_flag_of_the_last_task_scans_and_the_final_scan_is_listed_once(self):
+        edit = {"kind": "edited-assertion", "path": "tests/test_a.py", "test": "test_x", "groups": ["T"]}
+        gone = {"kind": "deleted-test", "path": "tests/test_b.py", "test": "test_y"}
+        shared = {"kind": "shared-test-code", "path": "tests/test_c.py"}
+        same = dict(edit, groups=["U"])  # the same name in another class is another flag
         with RunRepo() as r:
-            same = {"kind": "edited-assertion", "path": "tests/test_s.py", "test": "test_s", "id": "9a1b2c3d4e5f6070"}
-            r.ev({"ev": "tamper", "task": 1, "kind": "edited-assertion", "paths": ["tests/test_s.py"],
-                  "flags": [same, dict(same)]})
-            r.ev({"ev": "ruling", "task": 1, "ruling": "tamper ack: both lines changed", "summary": "x"})
-            att = section(r.body(), 2)
-            self.assertEqual(att.count("accepted: both lines changed):** edited-assertion in `tests/test_s.py::test_s`"),
-                             2, att)
+            self.scan_event(r, 1, [edit, gone, shared], "the spec changed")
+            self.scan_event(r, 1, [edit, gone], "the spec changed it")  # accepted twice; a fix put the helper back
+            self.scan_event(r, "final", [edit, same])
+            lines = self.tamper_lines(r)
+            self.assertEqual(len(lines), 3, lines)
+            self.assertIn("(task 1, final review, open; accepted before: the spec changed it):** edited-assertion in "
+                          "`tests/test_a.py::test_x` (T)", lines[0])
+            self.assertIn("(final review, open):** edited-assertion in `tests/test_a.py::test_x` (U)", lines[1])
+            self.assertIn("(task 1, task scan only, accepted: the spec changed it):** deleted-test", lines[2])
+            r.ev({"ev": "ruling", "ruling": "tamper ack: still right", "summary": "x"})
+            lines = self.tamper_lines(r)
+            self.assertEqual(len(lines), 3, lines)
+            self.assertIn("(task 1, final review, accepted: the spec changed it (task 1); still right (final review)):**",
+                          lines[0])
+
+    def test_one_reason_given_twice_is_shown_once_and_a_later_clean_scan_drops_a_flag(self):
+        edit = {"kind": "edited-assertion", "path": "tests/test_a.py", "test": "test_x"}
+        with RunRepo() as r:
+            self.scan_event(r, 1, [edit], "same why")
+            self.scan_event(r, "final", [edit], "same why")
+            self.assertEqual([l.count("same why") for l in self.tamper_lines(r)], [1])
+        with RunRepo() as r:
+            self.scan_event(r, 1, [edit], "same why")
+            self.scan_event(r, 1, [])
+            self.assertEqual(self.tamper_lines(r), [])
 
     def test_entries_added_after_the_first_pin_are_listed_by_name(self):
         def amend(r, entries, why):

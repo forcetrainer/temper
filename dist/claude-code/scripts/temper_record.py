@@ -634,7 +634,7 @@ def compact_events(events, run_id, skipped=0):
                 tm["paths"] = [_clip(p, PATH_MAX) for p in paths[:CAP_TAMPER_PATHS] if isinstance(p, str)]
                 tm["n"] = len(paths)
             row["_tm"].append(tm)
-            # the latest scan's test counts (RV8.4); an older event without them leaves the row as it was
+            # the latest scan's test counts (RV8.5); an older event without them leaves the row as it was
             got = {k: ev[k] for k in TAMPER_COUNTS
                    if isinstance(ev.get(k), int) and not isinstance(ev.get(k), bool) and ev[k] >= 0}
             if len(got) == len(TAMPER_COUNTS):
@@ -717,7 +717,7 @@ def compact_events(events, run_id, skipped=0):
             if len(commits) > CAP_COMMITS:
                 row["c_n"] = len(commits)
         if tamper:
-            row["tamper"] = tamper[:CAP_TAMPER]
+            row["tamper"] = tamper[-CAP_TAMPER:]  # every scan is recorded: the last ones count (RC5)
         task_lines.append(row)
 
     return _fit_budget(header, task_lines, findings, others)

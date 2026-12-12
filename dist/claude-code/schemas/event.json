@@ -456,15 +456,16 @@
               "test": {
                 "$ref": "#/$defs/short"
               },
-              "id": {
-                "type": "string",
-                "pattern": "^[0-9a-f]{16}$"
+              "groups": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/short"
+                }
               }
             },
             "required": [
               "kind",
-              "path",
-              "id"
+              "path"
             ],
             "additionalProperties": false
           }

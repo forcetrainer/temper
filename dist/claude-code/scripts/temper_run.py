@@ -1681,59 +1681,16 @@ def _review_target(st, task):
     return n, _where(st, lane), lane["start"], st["base"]
 
 
-def _acked_ids(st, tag):
-    """Flag identities accepted by `tamper-ack` (RV8.3), each with how many flags of
-    that identity were accepted: the task's own for a task scan; every task's and the
-    final scan's for 'final'. Acknowledgements recorded before flags had identities
-    hold none, so they carry nothing forward."""
-    if tag == "final":
-        holders = list(st["tasks"].values()) + [st.get("tamper_final") or {}]
-    else:
-        holders = [_task(st, tag)]
-    counts = {}
-    for h in holders:
-        for i in h.get("tamper_acked") or []:
-            if isinstance(i, str):
-                counts[i] = counts.get(i, 0) + 1
-    return counts
-
-
-def _drop_acked(flags, acked):
-    """The flags an acknowledgement doesn't cover: an identity accepted n times drops
-    at most n flags of that identity, so a second identical flag is raised (RV8.3)."""
-    left, out = dict(acked), []
-    for f in flags:
-        if left.get(f.get("id"), 0) > 0:
-            left[f["id"]] -= 1
-        else:
-            out.append(f)
-    return out
-
-
-def _flag_record(f):
-    """A flag as the state and the `tamper` event hold it: kind, path, test, id (RC4)."""
-    out = {"kind": _clip(f["kind"]), "path": str(f["path"])[:300]}
-    if f.get("test"):
-        out["test"] = _clip(f["test"])
-    if f.get("id"):
-        out["id"] = f["id"]
-    return out
-
-
 def tamper_check(cwd, run_id, task, approval=None, now=None):
     """Tamper-scan a task's committed diff (or the whole change, for 'final').
 
     The scan reads the Test changes that apply from the pinned plan: the task's
-    for a task scan, every task's combined for 'final' (RV8). Flags whose
-    identity a `tamper-ack` accepted are dropped (the task's own acks for a task
-    scan, every ack for 'final'; an identity accepted n times drops at most n
-    flags). Tamper flags don't go through disposition. An
-    open flag on a task blocks finishing it until a re-scan of the task's diff is
-    clean (the worker reverted or fixed it) or the orchestrator accepts it with
-    `tamper-ack` (a ruling). A clean scan (a task's or the final one) is always
-    recorded as a `tamper` event (kind `clean`); a flagged scan is recorded unless
-    its open flags and its counts are the same as the last recorded scan's. After
-    a `tamper-ack`, the next scan with any flag open is always recorded (RV8.3)."""
+    for a task scan, every task's combined for 'final' (RV8). Tamper flags don't
+    go through disposition. An open flag on a task blocks finishing it until a
+    re-scan of the task's diff is clean (the worker reverted or fixed it) or the
+    orchestrator accepts the latest scan's flags with `tamper-ack` (a ruling).
+    Nothing is remembered from one scan to the next: each raises every flag it
+    finds, and each is recorded as a `tamper` event (kind `clean` without flags)."""
     import temper_tamper
     with _locked(cwd, run_id) as st:
         tag, where, start, _base = _review_target(st, task)
@@ -1755,36 +1712,20 @@ def tamper_check(cwd, run_id, task, approval=None, now=None):
                                  test_changes=test_changes, with_counts=True)
     except temper_tamper.TamperError as exc:
         raise RunError(str(exc))
-    counts = res.get("counts") or {}
+    flags, counts = res["flags"], res.get("counts") or {}
+    event = temper_tamper.tamper_event(res, None if tag == "final" else tag)
     with _locked(cwd, run_id) as st:
-        flags = _drop_acked(res["flags"], _acked_ids(st, tag))
         holder = st.setdefault("tamper_final", {}) if tag == "final" else _task(st, tag)
-        records = [_flag_record(f) for f in flags]
-        ids = sorted(f["id"] for f in records)
-        holder["tamper"] = {"open": bool(flags), "head": head, "acked": False, "flags": records,
+        holder["tamper"] = {"open": bool(flags), "head": head, "acked": False, "flags": event["flags"],
                             "counts": counts}
-        # the open flags and counts of the last recorded scan; absent (an older state) always
-        # records. A clean scan, of a task or the final one, is always recorded, so the PR's
-        # counts are the latest scan's.
-        same = holder.get("tamper_logged") == ids and holder.get("tamper_logged_counts") == counts
-        if not flags or not same:
-            event = {"ev": "tamper", "kind": _clip(",".join(sorted({f["kind"] for f in flags})) or "clean"),
-                     "paths": sorted({f["path"][:300] for f in flags}), "flags": records}
-            event.update(counts)
-            if tag != "final":
-                event["task"] = tag
-            _ev(st, event, now)
-            holder["tamper_logged"] = ids
-            holder["tamper_logged_counts"] = counts
+        _ev(st, event, now)
     return {"task": tag, "open": bool(flags), "flags": flags, "spec_changes": res["spec_changes"],
-            "counts": counts, "acknowledged": len(res["flags"]) - len(flags)}
+            "counts": counts}
 
 
 def tamper_ack(cwd, run_id, task, ruling, now=None):
-    """Accept a task's open tamper flags (e.g. a legitimate test rename), recorded as a
-    ruling. The accepted flags' identities are kept, each counted: later scans of the
-    task, and the final scan, don't raise them again while their unit is unchanged
-    (RV8.3)."""
+    """Accept the flags of a task's latest tamper scan (e.g. a legitimate test rename),
+    recorded as a ruling. The next scan raises them again (RV8.4)."""
     if not (ruling or "").strip():
         raise RunError("tamper-ack needs --ruling <why the flagged edit is legitimate>")
     with _locked(cwd, run_id) as st:
@@ -1798,18 +1739,13 @@ def tamper_ack(cwd, run_id, task, ruling, now=None):
             raise RunError("task %s has no open tamper flags; run `temper_run.py tamper %s %s` first"
                            % (tag, run_id, tag))
         tam.update(open=False, acked=True)
-        ids = [f["id"] for f in tam.get("flags", []) if isinstance(f.get("id"), str)]
-        # the open flags weren't covered by earlier acks, so the counts add up
-        holder["tamper_acked"] = sorted([i for i in holder.get("tamper_acked") or [] if isinstance(i, str)] + ids)
-        # the next scan with any flag open is always recorded, so a flag still open reaches the PR
-        holder["tamper_logged"] = None
         event = {"ev": "ruling", "ruling": _clip("tamper ack: %s" % ruling),
                  "summary": _clip("accepted tamper flags: %s"
                                   % ", ".join(sorted({f["kind"] for f in tam.get("flags", [])})))}
         if tag != "final":
             event["task"] = tag
         _ev(st, event, now)
-        return {"task": tag, "acked": True, "ids": len(ids)}
+        return {"task": tag, "acked": True, "flags": len(tam.get("flags", []))}
 
 
 def plan_area(st):

@@ -355,8 +355,8 @@ def _git_show(repo, base, path):
 
 def base_exists(repo, base):
     """A callable (file, name) -> bool: does the test file (and test) exist at `base`?
-    Names are checked as the tamper scan names them, in Python, JavaScript and Go
-    files; in other files only the file is checked."""
+    Names are checked as the tamper scan names them; in a file whose tests it can't
+    name, only the file is checked."""
     import temper_tamper
     cache = {}
 
@@ -366,9 +366,8 @@ def base_exists(repo, base):
         text = cache[f]
         if text is None:
             return False
-        if name is None or not f.endswith((".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".go")):
-            return True
-        return name in temper_tamper.def_counts(text)
+        names = None if name is None else temper_tamper.test_names(f, text)
+        return names is None or name in names
     return exists
 
 

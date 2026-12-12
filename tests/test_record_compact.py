@@ -298,6 +298,11 @@ class TamperCountsCompactTest(unittest.TestCase):
                                                 strip_summaries=True)
             self.assertEqual({k: stripped[k] for k in last}, last)
 
+    def test_compact_keeps_the_last_scans_flags_however_many_scans_ran(self):
+        evs = [self.ev(t, 1, "deleted-test") for t in range(6)] + [self.ev(7, 1, "skipped-test")]
+        rows = [l for l in temper_record.compact_events(evs, "20260101-x-abcd") if l["k"] == "t"]
+        self.assertEqual(rows[0]["tamper"][-1]["kind"], "skipped-test")
+
 
 class ExportTest(unittest.TestCase):
     def setUp(self):

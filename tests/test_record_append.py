@@ -354,15 +354,16 @@ class AmendmentBlobComputedTest(unittest.TestCase):
 
 
 class TamperEventTests(unittest.TestCase):
-    """RC4: a tamper event's flags (kind, path, test, id) and its four counts."""
+    """RC4: a tamper event's flags (kind, path, test, groups) and its four counts."""
 
     EV = {"ev": "tamper", "v": 1, "t": 1.0, "task": 1, "kind": "deleted-test", "paths": ["tests/a.py"],
-          "flags": [{"kind": "deleted-test", "path": "tests/a.py", "test": "test_x", "id": "0123456789abcdef"},
-                    {"kind": "diff-hidden", "path": ".gitattributes", "id": "fedcba9876543210"}],
+          "flags": [{"kind": "deleted-test", "path": "tests/a.py", "test": "test_x", "groups": ["T", "inner"]},
+                    {"kind": "diff-hidden", "path": ".gitattributes"}],
           "deleted": 2, "rewritten": 1, "declared": 2, "undeclared": 1}
 
     def test_flags_and_counts_are_accepted(self):
         self.assertEqual(temper_record.validate_event(self.EV), [])
+        self.assertEqual(temper_record.validate_event(dict(self.EV, flags=[])), [])
 
     def test_a_test_name_over_100_characters_is_rejected(self):
         ev = json.loads(json.dumps(self.EV))
@@ -373,12 +374,11 @@ class TamperEventTests(unittest.TestCase):
         self.assertEqual(temper_record.validate_event(ev), [])
 
     def test_flag_text_bad_ids_and_counts_are_rejected(self):
-        for change in ({"text": "assert x == 1"}, {"id": "not-a-hash"}, {"id": None}):
+        for change in ({"text": "assert x == 1"}, {"id": "0123456789abcdef"}, {"groups": "T"},
+                       {"groups": ["g" * 101]}, {"kind": None}):
             with self.subTest(change=change):
                 ev = json.loads(json.dumps(self.EV))
                 ev["flags"][0].update(change)
-                if change.get("id", 1) is None:
-                    del ev["flags"][0]["id"]
                 self.assertNotEqual(temper_record.validate_event(ev), [])
         for key in ("deleted", "rewritten", "declared", "undeclared"):
             with self.subTest(key=key):

@@ -41,10 +41,12 @@ CLI:
     the file). The title defaults to the plan's title.
 
 Tamper flags are read from the run log (`tamper` events, and `tamper ack`
-rulings) and lead Needs your attention, each by name: flags still open first,
-then accepted undeclared flags, then accepted precise-check flags, then every
-Test changes entry and **Subset:** task in the current plan pin but not in the
-first pin (RV8.4). The Run summary gets one tamper line from the events' counts
+rulings) and lead Needs your attention, each by name: those of each task's last
+scan and of the last final scan, each once with the reasons it was accepted for,
+and marked "task scan only" when the final scan didn't raise it. Flags still open
+come first, then accepted undeclared flags, then accepted precise-check flags,
+then every Test changes entry and **Subset:** task in the current plan pin but
+not in the first pin (RV8.5). The Run summary gets one tamper line from the events' counts
 (tests deleted and rewritten, declared and not); a record with no counts gets
 none. A run branch that
 edits temper.toml is flagged (the run used the base commit's version).
@@ -296,67 +298,87 @@ DECLARED_CHECK_KINDS = ("deleted-test", "edited-assertion")
 
 
 def _flag_name(f):
-    path = str(f.get("path", ""))
-    return "%s::%s" % (path, f["test"]) if f.get("test") else path
+    """`path::test`, as Test changes writes it, then the test's groups in brackets."""
+    name = _code("%s::%s" % (f.get("path", ""), f["test"]) if f.get("test") else f.get("path", ""))
+    return "%s (%s)" % (name, clean(" > ".join(map(str, f["groups"])))) if f.get("groups") else name
+
+
+COUNTS = ("deleted", "rewritten", "declared", "undeclared")
+
+
+def _scan_label(key):
+    return "final review" if key == "final" else "task %s" % key
+
+
+def _merged_flags(scans):
+    """Each flag of the given last scans once (RV8.5): {"flag", "open", "scans" (labels),
+    "reasons" [(label, reason)]}. A flag is open when the latest of them was never accepted."""
+    merged = {}
+    for key, scan in scans:
+        seen = set()
+        for f in scan["flags"]:
+            name = (f.get("kind"), f.get("path"), f.get("test"), tuple(f.get("groups") or ()))
+            if name in seen:
+                continue
+            seen.add(name)
+            item = merged.setdefault(name, {"flag": f, "open": True, "scans": [], "reasons": []})
+            item["open"] = scan["reason"] is None
+            item["scans"].append(_scan_label(key))
+            if scan["reason"] is not None:
+                item["reasons"].append((_scan_label(key), scan["reason"] or "no reason recorded"))
+    if any(key == "final" for key, _ in scans):
+        for item in merged.values():
+            if _scan_label("final") not in item["scans"]:
+                item["scans"].append("task scan only")
+    return list(merged.values())
 
 
 def tamper_status(events):
-    """What the log says about tamper flags (RV8): {"open": [...], "acked": [...], "counts": ...}.
+    """What the log says about tamper flags (RV8.5): {"flags", "legacy", "counts"}.
 
-    open and acked hold (task key, flag, ruling or None); a flag is {"kind", "path",
-    "test"?, "id"?}, or for a record from before flags were named, {"legacy": True,
-    "kind", "paths"}. A scan replaces its task's open flags; a `tamper ack` ruling
-    moves them to acked, where they stay (a later clean scan doesn't clear a named
-    flag). counts is the summary line's numbers: the final scan's latest counts, else
-    each task's latest summed; None when no event carries counts (an older record)."""
-    open_by, order, acked, latest = {}, [], [], {}
+    flags: _merged_flags of each task's last scan and the last final scan. legacy: (task
+    key, flag, ruling or None) from a record whose flags have no names, open ones first;
+    a flag there is {"kind", "paths"}, a `tamper ack` accepts it and a clean scan clears
+    it. counts: the final scan's latest counts, else each task's latest summed; None when
+    no event carries counts (an older record)."""
+    scans, counts, open_by, acked = {}, {}, {}, []
     for e in events:
-        ev = e.get("ev")
-        if ev == "tamper" and e.get("kind") == "allowed":  # an older record's --allow: accepted by a ruling
-            key = e.get("task", "final")
-            acked.append((key, {"allowed": True, "kind": "allowed", "paths": list(e.get("paths", []))}, ""))
-            continue
-        if ev == "ruling" and str(e.get("ruling", "")).startswith("tamper allow"):
-            key = e.get("task", "final")
+        ev, key, ruling = e.get("ev"), e.get("task", "final"), str(e.get("ruling", ""))
+        if ev == "ruling" and ruling.startswith("tamper allow"):
             for i in range(len(acked) - 1, -1, -1):
                 if acked[i][0] == key and acked[i][1].get("allowed"):
-                    acked[i] = (key, acked[i][1], e["ruling"][len("tamper allow"):].lstrip(": ").strip())
+                    acked[i] = (key, acked[i][1], ruling[len("tamper allow"):].lstrip(": ").strip())
                     break
+        elif ev == "ruling" and ruling.startswith("tamper ack"):
+            reason = ruling[len("tamper ack"):].lstrip(": ").strip()
+            if key in scans:
+                scans[key]["reason"] = reason
+            acked.extend((key, f, reason) for f in open_by.pop(key, []))
+        elif ev != "tamper":
             continue
-        if ev == "tamper":
-            key = e.get("task", "final")
-            if all(isinstance(e.get(c), int) and not isinstance(e.get(c), bool)
-                   for c in ("deleted", "rewritten", "declared", "undeclared")):
-                latest[key] = {c: e[c] for c in ("deleted", "rewritten", "declared", "undeclared")}
-            if key not in order:
-                order.append(key)
+        elif e.get("kind") == "allowed":  # an older record's --allow: accepted by a ruling
+            acked.append((key, {"allowed": True, "kind": "allowed", "paths": list(e.get("paths", []))}, ""))
+        else:
+            if all(isinstance(e.get(c), int) and not isinstance(e.get(c), bool) for c in COUNTS):
+                counts[key] = {c: e[c] for c in COUNTS}
+            scans.pop(key, None)  # so the scans stay in the order they last ran
+            open_by.pop(key, None)
             if isinstance(e.get("flags"), list):
-                open_by[key] = [dict(f, legacy=False) for f in e["flags"] if isinstance(f, dict)]
-                continue
-            if e.get("kind") == "clean" or not e.get("paths") and not e.get("kind"):
-                open_by[key] = []
-                acked[:] = [a for a in acked if not (a[0] == key and a[1].get("legacy"))]
-                continue
-            open_by[key] = [{"legacy": True, "kind": e.get("kind", ""), "paths": list(e.get("paths", []))}]
-        elif ev == "ruling" and str(e.get("ruling", "")).startswith("tamper ack"):
-            key = e.get("task", "final")
-            reason = e["ruling"][len("tamper ack"):].lstrip(": ").strip()
-            # every open flag is its own item: two flags with one identity (the same line
-            # twice) were both accepted, and a later scan never re-raises an accepted one
-            acked.extend((key, f, reason) for f in open_by.get(key, []))
-            open_by[key] = []
-    opened = [(k, f, None) for k in order for f in open_by.get(k, [])]
-    if "final" in latest:
-        counts = latest["final"]
-    elif latest:
-        counts = {c: sum(v[c] for v in latest.values()) for c in ("deleted", "rewritten", "declared", "undeclared")}
+                scans[key] = {"flags": [f for f in e["flags"] if isinstance(f, dict)], "reason": None}
+            elif e.get("kind") == "clean" or not e.get("paths") and not e.get("kind"):
+                acked = [a for a in acked if a[0] != key or a[1].get("allowed")]
+            else:
+                open_by[key] = [{"kind": e.get("kind", ""), "paths": list(e.get("paths", []))}]
+    if "final" in counts:
+        total = counts["final"]
     else:
-        counts = None
-    return {"open": opened, "acked": acked, "counts": counts}
+        total = {c: sum(v[c] for v in counts.values()) for c in COUNTS} if counts else None
+    return {"flags": _merged_flags(list(scans.items())), "counts": total,
+            "legacy": [(k, f, None) for k, fs in open_by.items() for f in fs] + acked}
 
 
 def _tamper_summary(counts):
-    """The Run summary's tamper line (RV8.4); None for a record with no counts."""
+    """The Run summary's tamper line (RV8.5); None for a record with no counts."""
     if counts is None:
         return None
     head = "%d deleted and %d rewritten" % (counts["deleted"], counts["rewritten"])
@@ -366,17 +388,26 @@ def _tamper_summary(counts):
                                                                        counts["undeclared"])
 
 
-def _tamper_item(key, f, ack):
-    where = "task %s" % key if key != "final" else "final review"
+def _tamper_item(item):
+    reasons = item["reasons"]
+    if len({r for _, r in reasons}) > 1:
+        why = "; ".join("%s (%s)" % (clean(r), label) for label, r in reasons)
+    else:
+        why = clean(reasons[0][1]) if reasons else ""
+    if item["open"]:
+        why = "open" + ("; accepted before: %s" % why if why else "")
+    else:
+        why = "accepted: %s" % why
+    return ("**Tamper flag (%s, %s):** %s in %s"
+            % (", ".join(item["scans"]), why, clean(item["flag"].get("kind", "")), _flag_name(item["flag"])))
+
+
+def _legacy_tamper_item(key, f, ack):
+    paths = ", ".join(_code(p) for p in f.get("paths", [])) or "no paths"
     if f.get("allowed"):
-        return ("**Test edits accepted (%s: %s):** %s"
-                % (where, clean(ack or "no reason recorded"),
-                   ", ".join(_code(p) for p in f.get("paths", [])) or "no paths"))
+        return "**Test edits accepted (%s: %s):** %s" % (_scan_label(key), clean(ack or "no reason recorded"), paths)
     state = "open" if ack is None else "accepted: %s" % clean(ack or "no reason recorded")
-    if f.get("legacy"):
-        paths = ", ".join(_code(p) for p in f.get("paths", [])) or "no paths"
-        return "**Tamper flag (%s, %s):** %s in %s" % (where, state, clean(f.get("kind", "")), paths)
-    return "**Tamper flag (%s, %s):** %s in %s" % (where, state, clean(f.get("kind", "")), _code(_flag_name(f)))
+    return "**Tamper flag (%s, %s):** %s in %s" % (_scan_label(key), state, clean(f.get("kind", "")), paths)
 
 
 def _added_after_first_pin(run):
@@ -449,13 +480,13 @@ def _attention(run, inp, resolved_later=None, security=()):
     evs, st = run["events"], run["state"]
     items = []
     tam = tamper_status(evs)
-    for key, f, ack in tam["open"]:  # RV8.4: flags still open lead the tamper items
-        items.append(_tamper_item(key, f, ack))
-    for precise in (False, True):  # then accepted ones: undeclared, then precise-check
-        for key, f, ack in tam["acked"]:
-            if (f.get("kind") not in DECLARED_CHECK_KINDS and not f.get("legacy")
-                    and not f.get("allowed")) == precise:
-                items.append(_tamper_item(key, f, ack))
+    legacy = [(ack is None, _legacy_tamper_item(key, f, ack)) for key, f, ack in tam["legacy"]]
+    items += [text for is_open, text in legacy if is_open]
+    # open flags first, then accepted ones: undeclared, then precise-check (RV8.5)
+    for item in sorted(tam["flags"], key=lambda i: (not i["open"], not i["open"] and i["flag"].get("kind")
+                                                    not in DECLARED_CHECK_KINDS)):
+        items.append(_tamper_item(item))
+    items += [text for is_open, text in legacy if not is_open]
     items.extend(_added_after_first_pin(run))
     for t in _list(inp, "tamper"):
         items.append("**Tamper flag:** %s" % clean(t))
@@ -573,8 +604,7 @@ def _glob_hits(glob, path):
     return "/" not in glob.strip("/") and bool(temper_lint.glob_to_regex(glob).match(path.rsplit("/", 1)[-1]))
 
 
-# The same hardening as temper_tamper: user config can't colour, re-prefix, restrict or
-# sign-annotate what render reads.
+# User config can't colour, re-prefix, restrict or sign-annotate what render reads.
 GIT_SAFE = ("-c", "log.showSignature=false", "-c", "color.ui=never", "-c", "color.diff=never",
             "-c", "core.quotepath=off", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
             "-c", "diff.relative=false", "-c", "diff.srcPrefix=a/", "-c", "diff.dstPrefix=b/")
