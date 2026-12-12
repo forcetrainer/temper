@@ -2013,9 +2013,6 @@ UNIT_TESTS = (
     "        self.assertEqual(3, 3)\n"
 )
 UNIT_FILE = "tests/test_u.py"
-OTHER_PLAN = "docs/temper/plans/other.md"
-OTHER_PLAN_TEXT = ("# Plan: other\n\n## Task 1: one\n\n- **Acceptance:**\n  ```\n  make one\n  ```\n\n"
-                   "## Task 2: two\n\n- **Acceptance:**\n  ```\n  make two\n  ```\n")
 
 
 class UnitAckTests(unittest.TestCase):
@@ -2023,7 +2020,7 @@ class UnitAckTests(unittest.TestCase):
     with open flags after a tamper-ack is always recorded."""
 
     def run_with(self, tasks):
-        return Run(tasks, files={UNIT_FILE: UNIT_TESTS, OTHER_PLAN: OTHER_PLAN_TEXT})
+        return Run(tasks, files={UNIT_FILE: UNIT_TESTS})
 
     def scan(self, r, task):
         return tr.tamper_check(r.repo, r.run, task)
@@ -2050,26 +2047,30 @@ class UnitAckTests(unittest.TestCase):
             self.assertEqual(res["acknowledged"], 1)
 
     def test_the_first_flagged_scan_after_an_ack_is_always_recorded(self):
-        with self.run_with([simple(1, files=[OTHER_PLAN])]) as r:
+        with self.run_with([simple(1, files=[UNIT_FILE])]) as r:
             tr.start_task(r.repo, r.run, 1)
-            # a removed task heading's unit is absent, so two removals share an identity
-            r.do(1, {OTHER_PLAN: OTHER_PLAN_TEXT.replace("## Task 1: one", "## One")})
+            # test_a's two values change; a new test right below repeats `assertEqual(2, 2)`, so
+            # git keeps that line as context and shows only one of test_a's lines as changed
+            acked = UNIT_TESTS.replace("(1, 1)", "(1, 10)").replace("(2, 2)", "(2, 20)")
+            repeat = "    def test_new(self):\n        self.assertEqual(2, 2)\n\n"
+            r.do(1, {UNIT_FILE: acked.replace("    def test_b", repeat + "    def test_b")})
             first = self.scan(r, 1)
-            self.assertEqual([f["kind"] for f in first["flags"]], ["edited-acceptance"])
+            self.assertEqual([f["test"] for f in first["flags"]], ["test_a"])
             self.assertEqual(len(events(r.repo, r.run, "tamper")), 1)
             self.scan(r, 1)  # the same open flags and counts: not recorded again
             self.assertEqual(len(events(r.repo, r.run, "tamper")), 1)
-            tr.tamper_ack(r.repo, r.run, 1, "the task was renamed")
-            r.do(1, {OTHER_PLAN: OTHER_PLAN_TEXT.replace("## Task 1: one", "## One").replace("## Task 2: two",
-                                                                                              "## Two")})
+            tr.tamper_ack(r.repo, r.run, 1, "the spec changed the first value")
+            # the new test goes: test_a is exactly as accepted, but now shows two flags
+            r.do(1, {UNIT_FILE: acked})
             res = self.scan(r, 1)
             self.assertEqual([f["id"] for f in res["flags"]], [first["flags"][0]["id"]])
+            self.assertEqual((res["acknowledged"], res["counts"]), (1, first["counts"]))
             t = events(r.repo, r.run, "tamper")
-            self.assertEqual(len(t), 2)  # the same open set {A} as the last recorded scan, recorded
+            self.assertEqual(len(t), 2)  # the same open set as the last recorded scan, recorded
             self.assertEqual([f["id"] for f in t[-1]["flags"]], [first["flags"][0]["id"]])
             self.scan(r, 1)
             self.assertEqual(len(events(r.repo, r.run, "tamper")), 2)
-            tr.tamper_ack(r.repo, r.run, 1, "renamed too")
+            tr.tamper_ack(r.repo, r.run, 1, "and the second")
             self.assertFalse(self.scan(r, 1)["open"])
             self.assertFalse(self.scan(r, 1)["open"])
             self.assertEqual([e["kind"] for e in events(r.repo, r.run, "tamper")][2:], ["clean", "clean"])

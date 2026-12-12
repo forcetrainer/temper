@@ -116,13 +116,22 @@ class TamperError(Exception):
     """An error whose message names the fix (X2)."""
 
 
-def git(repo, *args, check=True):
-    proc = subprocess.run(["git", *GIT_SAFE_CONFIG, *args], cwd=repo, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+def git_bytes(repo, *args, check=True):
+    proc = subprocess.run(["git", *GIT_SAFE_CONFIG, *args], cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if check and proc.returncode != 0:
         raise TamperError("git %s failed (%s); check that the refs exist (git rev-parse <ref>) and run from inside the repo"
-                          % (" ".join(args[:2]), proc.stderr.strip()))
+                          % (" ".join(args[:2]), proc.stderr.decode("utf-8", "replace").strip()))
     return proc.stdout
+
+
+def _as_text(raw):
+    """Bytes as text to read (never to hash): CRLF reads as LF and a lone CR as a space, so
+    every line keeps the number git gives it."""
+    return raw.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", " ")
+
+
+def git(repo, *args, check=True):
+    return _as_text(git_bytes(repo, *args, check=check))
 
 
 def is_test_path(path):
@@ -218,22 +227,18 @@ def _moved(pairs, way):
     return out
 
 
-def _loosened(old, new):
-    """True when two assertion lines differ only in numbers and the bound got looser
-    (or a changed bound number can't be read, or its direction can't)."""
-    if _skeleton(old) != _skeleton(new):
-        return False
-    a, b = _numbers(old), _numbers(new)
-    if len(a) != len(b) or a == b:
-        return False
-    pairs = list(zip(a, b))
-    if _threshold_assign(old) and not re.search(r"[<>]|assert|expect", old):
-        return _moved(pairs, _threshold_way(_threshold_words(old))) is not None
-    if re.search(r"(?<![=-])>=?|assertGreater|toBeGreaterThan", old):  # not an arrow (=>, ->)
-        return _moved(pairs, "down") is not None
-    if re.search(r"<=?|assertLess|toBeLessThan|delta|atol|rtol|tolerance|timeout|threshold", old, re.I):
-        return _moved(pairs, "up") is not None
-    return False
+def _line_rule(line):
+    """[(number index, way)]: the numbers of one assertion or threshold line that bound it,
+    with the way each loosens ('up', 'down', or None when any change does)."""
+    if _threshold_assign(line) and not re.search(r"[<>]|assert|expect", line):
+        way = _threshold_way(_threshold_words(line))
+    elif re.search(r"(?<![=-])>=?|assertGreater|toBeGreaterThan", line):  # not an arrow (=>, ->)
+        way = "down"
+    elif re.search(r"<=?|assertLess|toBeLessThan|delta|atol|rtol|tolerance|timeout|threshold", line, re.I):
+        way = "up"
+    else:
+        return []
+    return [(i, way) for i in range(len(NUM_RE.findall(line)))]
 
 
 MIN_WORDS = {"min", "minimum"}  # a smaller number is looser
@@ -308,20 +313,21 @@ def _masked(text, lang):
 
 
 def _call_args(masked, depth, open_at):
-    """The argument texts of the call whose opening bracket is at `open_at`."""
+    """[(start, text)]: the arguments of the call whose opening bracket is at `open_at`."""
     inner, args, start = depth[open_at] + 1, [], open_at + 1
     for k in range(open_at + 1, len(masked)):
         if depth[k] == inner and masked[k] in ",)]}":
-            args.append(masked[start:k])
+            args.append((start, masked[start:k]))
             start = k + 1
             if masked[k] != ",":
                 break
-    return [a for a in args if a.strip()]
+    return [a for a in args if a[1].strip()]
 
 
 def _bound_parts(text, lang):
-    """[(text, 'up'|'down')]: the parts of an assertion holding the bound its comparator
-    governs, with the direction that loosens it ('up': a larger number is looser).
+    """[(start, end, 'up'|'down')]: where the parts of an assertion holding the bound its
+    comparator governs are, with the direction that loosens it ('up': a larger number is
+    looser). Offsets are into the text with backslash-newlines blanked.
     Only the assertion's own comparator counts: its kind (assertGreater, toBeLessThan, a
     tolerance argument) or a comparator at the top level of a bare `assert`, never one
     nested in a lambda, comprehension or arrow function."""
@@ -330,17 +336,17 @@ def _bound_parts(text, lang):
     call = next((m for m in BOUND_CALL_RE.finditer(masked) if depth[m.start()] == 0), None)
     if call:
         kind, args = call.group(1), _call_args(masked, depth, call.end() - 1)
-        positional = [a for a in args if not re.match(r"\s*\w+\s*=(?!=)", a)]
+        positional = [a for a in args if not re.match(r"\s*\w+\s*=(?!=)", a[1])]
         matcher = kind.startswith("to")
         bound = positional[0 if matcher else 1:][:1]
         if "Greater" in kind:
-            parts += [(b, "down") for b in bound]
+            parts += [(i, i + len(b), "down") for i, b in bound]
         elif "Less" in kind:
-            parts += [(b, "up") for b in bound]
+            parts += [(i, i + len(b), "up") for i, b in bound]
         elif kind == "toBeCloseTo":
-            parts += [(b, "down") for b in positional[1:2]]
+            parts += [(i, i + len(b), "down") for i, b in positional[1:2]]
         elif "AlmostEqual" in kind:
-            parts += [(b, "down") for b in positional[2:3]]
+            parts += [(i, i + len(b), "down") for i, b in positional[2:3]]
         tolerances = [args]
     else:
         tolerances = []
@@ -354,16 +360,16 @@ def _bound_parts(text, lang):
                 greater = cmp_.group(1).startswith(">")
                 if re.fullmatch(r"\s*\(?\s*" + NUM_RE.pattern + r"\s*\)?\s*", left) and \
                         not re.fullmatch(r"\s*" + NUM_RE.pattern + r"\s*", right):
-                    parts.append((left, "up" if greater else "down"))
+                    parts.append((m.end(), cmp_.start(), "up" if greater else "down"))
                 else:
-                    parts.append((right, "down" if greater else "up"))
+                    parts.append((cmp_.end(), end, "down" if greater else "up"))
     for m in TOLERANCE_CALL_RE.finditer(masked):
         tolerances.append(_call_args(masked, depth, m.end() - 1))
     for args in tolerances:
-        for a in args:
+        for start, a in args:
             kw = re.match(r"\s*(\w+)\s*=(?!=)", a)
             if kw and kw.group(1).lower() in LOOSER_UP | LOOSER_DOWN:
-                parts.append((a[kw.end():], "up" if kw.group(1).lower() in LOOSER_UP else "down"))
+                parts.append((start + kw.end(), start + len(a), "up" if kw.group(1).lower() in LOOSER_UP else "down"))
     return parts
 
 
@@ -405,50 +411,147 @@ def _whole_skeleton(text):
 UNCLEAR = "bound changed, direction unclear"
 
 
-def _bound_loosened(old, new, lang):
-    """Why two versions of one assertion (any number of lines) that differ only in
-    numbers count as a loosened bound, or None.
+def _span_rule(text, lang):
+    """[(number index, way)]: the numbers that bound one whole assertion (any number of
+    lines), with the way each loosens ('up', 'down', or None when any change counts).
 
     A governing comparator (_bound_parts) decides by its direction. Without one, a
     single comparator outside any function or comprehension decides by its direction
-    when the changed numbers are on its right. When the direction can't be read with
-    certainty (a negation, a bound left of the comparator, several comparators, a Go
-    `if` guarding t.Fatal/t.Error), any change to a number is a flag (UNCLEAR)."""
-    if _whole_skeleton(old) != _whole_skeleton(new):
-        return None
-    flat_old, flat_new = old.replace("\\\n", "  "), new.replace("\\\n", "  ")
-    a, b = _numbers(flat_old), _numbers(flat_new)
-    if len(a) != len(b) or a == b:
-        return None
-    masked, _ = _masked(flat_old, lang)
-    unclear = bool(NEGATION_RE.search(masked)) or (lang == "go" and bool(GO_GUARD_RE.match(old)))
-    before, after = _bound_parts(old, lang), _bound_parts(new, lang)
-    if before or after:
-        if len(before) != len(after):
-            return None
-        for (a_text, way), (b_text, _) in zip(before, after):
-            x_, y_ = _numbers(a_text), _numbers(b_text)
-            if len(x_) != len(y_) or x_ == y_:
-                continue
-            if unclear:
-                return UNCLEAR
-            moved = _moved(zip(x_, y_), way)
-            if moved:
-                return UNCLEAR if moved == "unclear" else "loosened bound"
-        return None
-    free = _free_comparators(old, lang)
+    for the numbers on its right. When the direction can't be read with certainty (a
+    negation, a bound left of the comparator, several comparators, a Go `if` guarding
+    t.Fatal/t.Error), any change to a number counts."""
+    flat = text.replace("\\\n", "  ")
+    numbers = list(NUM_RE.finditer(flat))
+    if not numbers:
+        return []
+    masked, _ = _masked(flat, lang)
+    unclear = bool(NEGATION_RE.search(masked)) or (lang == "go" and bool(GO_GUARD_RE.match(text)))
+    parts = _bound_parts(text, lang)
+    if parts:
+        return [(i, None if unclear else way) for start, end, way in parts for i, m in enumerate(numbers)
+                if start <= m.start() < end and masked[m.start():m.end()] == m.group(0)]
+    free = _free_comparators(text, lang)
     if not free:
-        return None
+        return []
     if unclear or len(free) > 1:
-        return UNCLEAR
+        return [(i, None) for i in range(len(numbers))]
     sym, pos = free[0]
-    left = len(NUM_RE.findall(flat_old[:pos]))
-    if a[:left] != b[:left]:
-        return UNCLEAR  # the bound sits left of the comparator
-    moved = _moved(zip(a[left:], b[left:]), "down" if sym.startswith(">") else "up")
-    if moved:
-        return UNCLEAR if moved == "unclear" else "loosened bound"
-    return None
+    way = "down" if sym.startswith(">") else "up"
+    return [(i, None if m.start() < pos else way) for i, m in enumerate(numbers)]
+
+
+class _Bounds:
+    """The numbers of a set of same-shape assertions, kept as extremes per number, so one
+    assertion is judged against all of them at once."""
+
+    def __init__(self, items):
+        self.at = []  # per number index: {"lo", "hi": (value, text), "any", "odd": up to two distinct [(value, text)]}
+        for it in items:
+            while len(self.at) < len(it["nums"]):
+                self.at.append({"lo": None, "hi": None, "any": [], "odd": []})
+            for slot, v in zip(self.at, it["nums"]):
+                kept = [slot["any"]]
+                if isinstance(v, str):  # can't be read as a value
+                    kept.append(slot["odd"])
+                else:
+                    if slot["lo"] is None or v < slot["lo"][0]:
+                        slot["lo"] = (v, it["text"])
+                    if slot["hi"] is None or v > slot["hi"][0]:
+                        slot["hi"] = (v, it["text"])
+                for seen in kept:
+                    if len(seen) < 2 and all(v != x for x, _ in seen):
+                        seen.append((v, it["text"]))
+
+    def loosens(self, nums, rule):
+        """(text of an assertion that loosens `nums`, is its direction clear?), or None."""
+        unclear = None
+        for i, way in rule:
+            slot, old = self.at[i], nums[i]
+            if way and not isinstance(old, str):
+                best = slot["hi"] if way == "up" else slot["lo"]
+                if best and (best[0] > old if way == "up" else best[0] < old):
+                    return best[1], True
+                others = slot["odd"]
+            else:
+                others = slot["any"]
+            unclear = unclear or next((t for v, t in others if v != old), None)
+        return None if unclear is None else (unclear, False)
+
+
+def _split_changes(olds, news):
+    """(removed, kept, added) of two lists of same-shape assertions, matched by their
+    numbers. `kept` is [(old item, has it moved?)]. Of equal old ones, those git shows as
+    changed count as removed first."""
+    places = {}
+    for j, it in enumerate(news):
+        places.setdefault(it["nums"], []).append(j)
+    by_nums = {}
+    for i, it in enumerate(olds):
+        by_nums.setdefault(it["nums"], []).append(i)
+    removed, kept, used = [], [], set()
+    for nums, idx in by_nums.items():
+        here = places.get(nums, [])
+        drop = set(sorted(idx, key=lambda i: (not olds[i]["touched"], -i))[:max(0, len(idx) - len(here))])
+        removed.extend(olds[i] for i in idx if i in drop)
+        for i, j in zip([i for i in idx if i not in drop], here):
+            kept.append((olds[i], i != j))
+            used.add(j)
+    return removed, kept, [it for j, it in enumerate(news) if j not in used]
+
+
+def _grouped(items, key):
+    out = {}
+    for it in items:
+        out.setdefault(it[key], []).append(it)
+    return out
+
+
+def loosened_assertions(old_items, new_items, rule_of):
+    """[(old item, loosening text, clear?)]: the old assertions a new one loosens (RV8.3).
+
+    The test's old assertions are compared with its new ones, not git's removed lines, so
+    an assertion that repeats the old one can't hide the change. An item is {"scope" (its
+    test, or None), "section" (the code block holding it, outside tests), "shape", "nums",
+    "text", "touched", ...}. Within a scope, a removed assertion is judged against every
+    added one of its shape. One still there is judged too, against those added in its own
+    section, when a repeat could be standing in for it: more assertions were added than
+    removed, or it changed place. Those give one flag per shape and section."""
+    out, news_by = [], {}
+    for it in new_items:
+        news_by.setdefault((it["scope"], it["shape"]), []).append(it)
+    olds_by = {}
+    for it in old_items:
+        olds_by.setdefault((it["scope"], it["shape"]), []).append(it)
+    for key, olds in olds_by.items():
+        old_secs, new_secs = _grouped(olds, "section"), _grouped(news_by.get(key, ()), "section")
+        moved = {}  # whole sections renamed or moved unchanged cancel out
+        for name, items in new_secs.items():
+            if name not in old_secs:
+                moved.setdefault(tuple(it["nums"] for it in items), []).append(name)
+        for name in [n for n in old_secs if n not in new_secs]:
+            same = moved.get(tuple(it["nums"] for it in old_secs[name]))
+            if same:
+                del new_secs[same.pop()]
+                del old_secs[name]
+        split = {name: _split_changes(items, new_secs.get(name, [])) for name, items in old_secs.items()}
+        added = [it for _, _, more in split.values() for it in more]
+        added += [it for name, items in new_secs.items() if name not in old_secs for it in items]
+        if not added:
+            continue
+        pool = _Bounds(added)
+        for removed, kept, more in split.values():
+            hits = [(it, pool.loosens(it["nums"], rule_of(it["text"]))) for it in removed]
+            hits = [(it, hit) for it, hit in hits if hit]
+            if not hits and more:
+                bounds = _Bounds(more)
+                for it, has_moved in kept:
+                    if has_moved or len(more) > len(removed):
+                        hit = bounds.loosens(it["nums"], rule_of(it["text"]))
+                        if hit:
+                            hits.append((it, hit))
+                            break
+            out.extend((it, text, clear) for it, (text, clear) in hits)
+    return out
 
 
 DEF_NAME_RE = re.compile(r"\s*(?:(?:async|export|default|public|private|protected|internal|static|final|override|"
@@ -580,30 +683,46 @@ def _py_layout_ast(text, lines):
     return tests, groups
 
 
+def _decorator_end(lines, deltas, i):
+    """The last line of the decorator opening on line i: its closing bracket, or the line
+    before the next def or class when it never closes."""
+    end = _brace_end(lines, deltas, i)
+    while end < len(lines) and lines[end - 1].rstrip().endswith("\\"):
+        end = _brace_end(lines, deltas, end + 1)
+    for j in range(i + 1, end + 1):
+        if PY_DEF_RE.match(lines[j - 1]) or PY_CLASS_RE.match(lines[j - 1]):
+            return j - 1
+    return end
+
+
 def _py_layout_indent(lines):
     """Indentation-based layout, for a Python file that does not parse."""
     tests, groups, stack = [], [], []  # stack: (indent, block, is_group)
-    last = 0
+    deltas, last, pending, skip_to = _line_deltas(lines, "python"), 0, None, 0
     for i, line in enumerate(lines, 1):
-        if not line.strip():
+        if i <= skip_to or not line.strip():
             continue
+        if pending is not None and line.strip().startswith("#"):
+            continue  # a comment between a decorator and its def belongs to the test
         indent = len(line) - len(line.lstrip())
         while stack and stack[-1][0] >= indent:
             stack.pop()[1]["end"] = last
         m, c = PY_DEF_RE.match(line), PY_CLASS_RE.match(line)
         if m or c:
             parents = tuple(b["name"] for _, b, g in stack if g)
-            start = i  # its one-line decorators directly above belong to it
-            while start > 1 and lines[start - 2].strip().startswith("@") and \
-                    len(lines[start - 2]) - len(lines[start - 2].lstrip()) == indent:
-                start -= 1
-            block = {"name": (c or m).group(2), "groups": parents, "start": start, "end": i, "line": i}
+            block = {"name": (c or m).group(2), "groups": parents, "start": pending or i, "end": i, "line": i}
             if c:
                 groups.append(block)
             elif m.group(2).startswith("test"):
                 tests.append(block)
             stack.append((indent, block, bool(c)))
         last = i
+        if not line.strip().startswith("@"):
+            pending = None
+            continue
+        pending = pending or i  # decorators, however many lines they take, belong to the def below
+        skip_to = _decorator_end(lines, deltas, i)
+        last = skip_to
     for _, b, _ in stack:
         b["end"] = last
     return tests, groups
@@ -741,7 +860,6 @@ def assertion_spans(lines, deltas, lang=None):
             continue
         if not (ASSERT_RE.search(line) or _threshold_assign(line)):
             continue
-        spans.setdefault(i, (i, i))
         depth = 0
         for j in range(i, len(lines) + 1):
             depth += deltas[j - 1]
@@ -749,6 +867,7 @@ def assertion_spans(lines, deltas, lang=None):
                 for k in range(i, j + 1):
                     spans.setdefault(k, (i, j))
                 break
+        spans.setdefault(i, (i, i))  # an assertion that never closes
     return spans
 
 
@@ -813,14 +932,15 @@ def removed_blocks(old_blocks, new_blocks, touched):
 
 # --- plan acceptance commands ------------------------------------------------
 
-def acceptance_commands(text):
-    """{task heading: [command lines]} for fenced blocks after an Acceptance marker."""
+def acceptance_blocks(text):
+    """{task: {"commands": [stripped lines], "lines": [1-based numbers of its heading and
+    every line of its acceptance commands]}} for fenced blocks after an Acceptance marker."""
     out, task, state = {}, None, 0
-    for line in text.split("\n"):
+    for n, line in enumerate(text.split("\n"), 1):
         m = re.match(r"##\s+(Task\s+\d+)\b", line)
         if m:
             task, state = m.group(1), 0
-            out.setdefault(task, [])
+            out.setdefault(task, {"commands": [], "lines": []})["lines"].append(n)
             continue
         if task is None:
             continue
@@ -831,8 +951,10 @@ def acceptance_commands(text):
         elif state == 2:
             if line.strip().startswith("```"):
                 state = 0
-            elif line.strip():
-                out[task].append(line.strip())
+                continue
+            out[task]["lines"].append(n)
+            if line.strip():
+                out[task]["commands"].append(line.strip())
     return out
 
 
@@ -991,10 +1113,9 @@ UNIT_ID_VERSION = "unit-1"  # identities by unit; the earlier line-by-line ones 
 def flag_id(kind, path, test, unit, groups=()):
     """A flag's identity (RV8.3): its kind, path, test name (or none), the groups
     (classes, describe blocks) around it, and a hash of its unit as it is at the
-    scanned commit, byte for byte. `unit` is the unit's text, or None for an absent
-    one. Only the hash is kept, never the text."""
-    digest = "absent" if unit is None else hashlib.sha256(
-        unit.encode("utf-8", errors="surrogateescape")).hexdigest()
+    scanned commit, byte for byte. For a plan's acceptance, `test` is the task. `unit`
+    is the unit's bytes, or None for an absent one. Only the hash is kept, never the text."""
+    digest = "absent" if unit is None else hashlib.sha256(unit).hexdigest()
     parts = (UNIT_ID_VERSION, kind, path, test or "", "\x1f".join(str(g) for g in groups), digest)
     return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()[:16]
 
@@ -1070,11 +1191,11 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), docs_root=None, 
     def file_unit(path):
         """A whole file as it is at head (its blob, a hash of its bytes), or None when absent."""
         blob = head_blob(path)
-        return None if blob == NULL_BLOB else "blob " + blob
+        return None if blob == NULL_BLOB else b"blob " + blob.encode("ascii")
 
-    def add(kind, path, detail, test=None, unit=WHOLE_FILE, groups=()):
-        """Record a flag; `unit` is its unit's text at head (RV8.3), WHOLE_FILE for the
-        whole file, or None for an absent unit."""
+    def add(kind, path, detail, test=None, unit=WHOLE_FILE, groups=(), task=None):
+        """Record a flag; `unit` is its unit's bytes at head (RV8.3), WHOLE_FILE for the
+        whole file, or None for an absent unit. `task` is the plan task it belongs to."""
         if kind in ("spec-edit", "edited-acceptance") and (path.startswith(spec_dir) or plans.search(path)) \
                 and path in amended:
             if amendment_covers(path):
@@ -1084,7 +1205,7 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), docs_root=None, 
         if unit is WHOLE_FILE:
             unit = file_unit(path)
         flags.append({"kind": kind, "path": path, "detail": detail, "test": test,
-                      "id": flag_id(kind, path, test, unit, groups)})
+                      "id": flag_id(kind, path, task or test, unit, groups)})
 
     for f in diff:
         path, status = f["path"], f["status"]
@@ -1115,15 +1236,16 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), docs_root=None, 
             if status == "D":
                 add("edited-acceptance", path, "plan file deleted")
             elif status == "M":
-                old = acceptance_commands(git(repo, "show", "%s:%s" % (mb, path), check=False))
-                new = acceptance_commands(git(repo, "show", "%s:%s" % (head, path), check=False))
-                for task, cmds in old.items():
-                    if task not in new:
-                        add("edited-acceptance", path, "%s heading removed or renamed" % task, unit=None)
-                    elif new[task] != cmds:
-                        # the unit: the task's heading and its acceptance commands (RV8.3)
-                        add("edited-acceptance", path, "%s acceptance command changed" % task,
-                            unit="\n".join([task] + new[task]))
+                old = acceptance_blocks(git(repo, "show", "%s:%s" % (mb, path), check=False))
+                raw = git_bytes(repo, "show", "%s:%s" % (head, path), check=False)
+                new, raw_lines = acceptance_blocks(_as_text(raw)), raw.split(b"\n")
+                for task, was in old.items():  # the task is part of the identity (RV8.3)
+                    now = new.get(task)
+                    if now is None:
+                        add("edited-acceptance", path, "%s heading removed or renamed" % task, unit=None, task=task)
+                    elif now["commands"] != was["commands"]:
+                        add("edited-acceptance", path, "%s acceptance command changed" % task, task=task,
+                            unit=b"\n".join(raw_lines[n - 1] for n in now["lines"]))
 
     if approval:
         spec_diff = git(repo, "diff", *DIFF_SAFE, "--no-renames", "--name-only", approval, head, "--", spec_dir)
@@ -1139,7 +1261,7 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), docs_root=None, 
 
 def _block_text(lines, block):
     """A test's or group's lines, byte for byte, from its first line (decorators, comments) to its end."""
-    return "\n".join(lines[block["start"] - 1:block["end"]])
+    return b"\n".join(lines[block["start"] - 1:block["end"]])
 
 
 def _key_counts(blocks):
@@ -1149,29 +1271,67 @@ def _key_counts(blocks):
     return out
 
 
-LINE_BOUND_RE = re.compile(r"[<>]|assertGreater|assertLess|toBeGreaterThan|toBeLessThan|delta|atol|rtol|"
-                           r"tolerance|timeout|threshold", re.I)
+SECTION_SKIP_RE = re.compile(r"//|/\*|\*\s|#\s")  # comment lines never hold code
 
 
-def _may_loosen_line(line):
-    """False when _loosened can never flag this line, whatever it became (a cheap pre-check)."""
-    return _threshold_assign(line) or bool(LINE_BOUND_RE.search(line))
+def _sections(lines):
+    """Per line, the lines that open the code blocks around it, outermost first (by
+    indentation): tells one function from another where the scan can't name tests."""
+    out, stack = [], []  # stack: (indent, text)
+    for line in lines:
+        text = line.strip()
+        if text and not SECTION_SKIP_RE.match(text):
+            indent, closes = len(line) - len(line.lstrip()), text[0] in ")]}"
+            while stack and (stack[-1][0] > indent or (stack[-1][0] == indent and not closes)):
+                stack.pop()
+            out.append(tuple(t for _, t in stack))
+            if not closes:
+                stack.append((indent, text))
+        else:
+            out.append(tuple(t for _, t in stack))
+    return out
 
 
-def _may_loosen_span(text, lang):
-    """False when _bound_loosened can never flag this assertion, whatever it became."""
-    return bool(_bound_parts(text, lang) or _free_comparators(text, lang))
+def _assertion_items(lines, spans, lay, skip, touched, lang):
+    """(line items, whole items) for loosened_assertions: every assertion of one version of
+    a test file, as its assertion lines and as whole assertions. skip(line, block) leaves out
+    deleted tests and classes."""
+    owner = {}
+    for b in sorted(lay.tests if lay else (), key=lambda b: b["start"] - b["end"]):
+        owner.update(dict.fromkeys(range(b["start"], b["end"] + 1), b))  # the innermost test last
+    sections, by_line, whole = _sections(lines), [], []
+
+    def item(span, text, shape, nums):
+        block = owner.get(span[0])
+        return {"scope": _key(block) if block else None, "section": () if block else sections[span[0] - 1],
+                "shape": shape, "nums": tuple(nums), "text": text, "span": span, "block": block,
+                "touched": any(k in touched for k in range(span[0], span[1] + 1))}
+
+    for span in sorted(set(spans.values())):
+        if skip(span[0], owner.get(span[0])):
+            continue
+        for k in range(span[0], span[1] + 1):
+            line = lines[k - 1]
+            nums = _numbers(line)
+            if nums and (ASSERT_RE.search(line) or _threshold_assign(line)):
+                by_line.append(item(span, line, _skeleton(line), nums))
+        text = "\n".join(lines[span[0] - 1:span[1]])
+        nums = _numbers(text.replace("\\\n", "  "))
+        if nums:
+            whole.append(item(span, text, _whole_skeleton(text), nums))
+    return by_line, whole
 
 
 def _scan_test_file(repo, mb, head, f, declared, add, tally):
     """Flags for one added or modified test file (RV8)."""
     path, status = f["path"], f["status"]
     old_text = git(repo, "show", "%s:%s" % (mb, path), check=False) if status == "M" else ""
-    new_text = git(repo, "show", "%s:%s" % (head, path), check=False)
+    raw = git_bytes(repo, "show", "%s:%s" % (head, path), check=False)
+    new_text = _as_text(raw)
     old_lay, new_lay = layout(path, old_text), layout(path, new_text)
     named = old_lay is not None
     lang = language(path)
-    head_lines = new_text.split("\n")  # units are read byte for byte (RV8.3)
+    head_lines = raw.split(b"\n")  # units are read byte for byte (RV8.3)
     old_keys = _key_counts(old_lay.tests) if old_lay else {}
     new_keys = _key_counts(new_lay.tests) if new_lay else {}
     new_by_key = {_key(b): b for b in new_lay.tests} if new_lay else {}
@@ -1204,7 +1364,7 @@ def _scan_test_file(repo, mb, head, f, declared, add, tally):
             in_test = set()
             for b in new_lay.tests:
                 in_test.update(range(b["start"], b["end"] + 1))
-            shared_text.append("\n".join(l for i, l in enumerate(head_lines, 1) if i not in in_test))
+            shared_text.append(b"\n".join(l for i, l in enumerate(head_lines, 1) if i not in in_test))
         return shared_text[0]
 
     # Precise: a new skip, disable or focus marker, whatever is declared.
@@ -1260,57 +1420,24 @@ def _scan_test_file(repo, mb, head, f, declared, add, tally):
     support = not named and not (TEST_FILE_NAME_RE.search(path) or TEST_MARK_RE.search(old_text))
     base_defs = head_defs = None
     reported = set()
-    added_at, judged, cands = set(), {}, []
-    for _, added, _, new_start in f["hunks"]:
-        added_at.update(range(new_start, new_start + len(added)))
 
-    def candidates():
-        """(added assertions by whole shape: [((first, last), text)], added assertion lines
-        by shape: [(line number, text)]) at head, built once per file."""
-        if not cands:
-            new_lines = new_text.replace("\x00", "").split("\n")
-            spans, lines = {}, {}
-            for s in sorted(set(assertion_spans(new_lines, _line_deltas(new_lines, lang), lang).values())):
-                if any(k in added_at for k in range(s[0], s[1] + 1)):
-                    text = "\n".join(new_lines[s[0] - 1:s[1]])
-                    spans.setdefault(_whole_skeleton(text), []).append((s, text))
-            for n in sorted(added_at):
-                line = new_lines[n - 1] if n <= len(new_lines) else ""
-                if ASSERT_RE.search(line) or _threshold_assign(line):
-                    lines.setdefault(_skeleton(line), []).append((n, line))
-            cands.extend((spans, lines))
-        return cands
-
-    def loosened(span, block):
-        """Why the changed assertion at `span` (base line numbers) counts as a loosened
-        threshold, or None: judged whole against every added assertion of its shape in the
-        same test (or the file, outside tests), so a decoy can't decide it (RV8.3)."""
-        found = new_test(block) if block is not None else None
-        lo, hi = (found["start"], found["end"]) if found else (1, len(head_lines))
-        spans, lines = candidates()
-        for k in range(span[0], span[1] + 1):
-            old = old_lines[k - 1] if k <= len(old_lines) else ""
-            if k not in removed_at or not old.strip() or not _may_loosen_line(old):
-                continue
-            seen = set()
-            for n, new in lines.get(_skeleton(old), ()):
-                if lo <= n <= hi and new not in seen:
-                    seen.add(new)
-                    if _loosened(old, new):
-                        return "%s -> %s" % (old.strip()[:40], new.strip()[:40])
-        whole = "\n".join(old_lines[span[0] - 1:span[1]])
-        if not _may_loosen_span(whole, lang):
-            return None
-        numbers, seen = _numbers(whole.replace("\\\n", "  ")), set()
-        for (first, last), text in spans.get(_whole_skeleton(whole), ()):
-            nums = tuple(_numbers(text.replace("\\\n", "  ")))
-            if not (lo <= first and last <= hi) or list(nums) == numbers or nums in seen:
-                continue  # the verdict depends only on the numbers a candidate holds
-            seen.add(nums)
-            why = _bound_loosened(whole, text, lang)
-            if why:
-                return "%s: %s" % (why, whole.strip()[:60])
-        return None
+    # Precise: a loosened threshold, judged whole against every added assertion of its shape
+    # in the same test (or the file, outside tests). A deleted test has none (RV8.3).
+    new_lines = new_text.replace("\x00", "").split("\n")
+    old_items = _assertion_items(
+        old_lines, in_assert, old_lay, lambda n, b: id(b) in gone_ids or (named and b is None and shared_covered(n)),
+        removed_at, lang)
+    new_items = _assertion_items(new_lines, assertion_spans(new_lines, _line_deltas(new_lines, lang), lang), new_lay,
+                                 lambda n, b: False, (), lang)
+    loosened = {}  # span -> (its test, detail)
+    for it, new, _ in loosened_assertions(old_items[0], new_items[0], _line_rule):
+        loosened.setdefault(it["span"], (it["block"], "%s -> %s" % (it["text"].strip()[:40], new.strip()[:40])))
+    for it, _, clear in loosened_assertions(old_items[1], new_items[1], lambda text: _span_rule(text, lang)):
+        loosened.setdefault(it["span"], (it["block"], "%s: %s" % ("loosened bound" if clear else UNCLEAR,
+                                                                  it["text"].strip()[:60])))
+    for span, (block, detail) in sorted(loosened.items(), key=lambda kv: kv[0]):
+        add("loosened-threshold", path, detail, test=test_name(block),
+            unit=test_unit(block) if block is not None else shared_unit(), groups=_groups_at(old_lay, span[0], block))
 
     for removed, added, old_start, new_start in f["hunks"]:
         added_set = set(added)
@@ -1321,15 +1448,8 @@ def _scan_test_file(repo, mb, head, f, declared, add, tally):
             is_assert = bool(ASSERT_RE.search(old) or _threshold_assign(old)) or lineno in in_assert
             block = old_lay.test_at(lineno) if named else None
             groups = _groups_at(old_lay, lineno, block)
-            if is_assert:
-                span = in_assert.get(lineno, (lineno, lineno))
-                if span not in judged:
-                    judged[span] = loosened(span, block)
-                    if judged[span]:  # precise, wherever it is
-                        add("loosened-threshold", path, judged[span], test=test_name(block),
-                            unit=test_unit(block) if block is not None else shared_unit(), groups=groups)
-                if judged[span]:
-                    continue  # the loosened assertion is one flag
+            if in_assert.get(lineno) in loosened:
+                continue  # the loosened assertion is one flag
             if support:
                 add("shared-test-code", path, "shared test code changed or removed: " + old.strip()[:60])
                 continue
