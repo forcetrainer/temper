@@ -1227,6 +1227,10 @@ class UnitIdentityTests(unittest.TestCase):
         self.assertEqual(self.ids(rel, base, head, test_changes=tc(delete=[rel + "::test_o"])), [])
 
 
+def _rev(repo, rev="HEAD"):
+    return subprocess.run(["git", "rev-parse", rev], cwd=repo, stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
+
+
 PY, JS, GO, RS = "tests/test_v.py", "web/v.test.js", "pkg/v_test.go", "tests/v.rs"
 A = "def test_a():\n    assert f() == 1\n"
 JS_A = "it('a', () => {\n  expect(f(1, 2)).toBe(3);\n});\n"
@@ -1399,6 +1403,206 @@ class CompareVersionsTests(unittest.TestCase):
         self.check((("test", JS, jsx, jsx.replace("toBe(1)", "toBe(2)"), [("edited-assertion", "a")]),
                     ("helper", JS, jsx, jsx.replace("return 1", "return 2"), [("shared-test-code", None)])))
 
+    def test_tuple_tables_are_expected_data(self):
+        table = "@pytest.mark.parametrize('a,b', (\n    (1, 2),\n    (2, 4),\n))\ndef test_a(a, b):\n    run(a, b)\n"
+        flat = "@pytest.mark.parametrize('a', (1, 2, 3))\ndef test_a(a):\n    run(a)\n"
+        edit = [("edited-assertion", "test_a")]
+        self.check((
+            ("row gone", PY, table, table.replace("    (2, 4),\n", ""), edit),
+            ("row changed", PY, table, table.replace("(2, 4)", "(2, 5)"), edit),
+            ("row added", PY, table, table.replace("    (2, 4),\n", "    (2, 4),\n    (3, 6),\n"), []),
+            ("value gone", PY, flat, flat.replace("(1, 2, 3)", "(1, 2)"), edit),
+            ("not a tuple", PY, "def test_a():\n    run((a + 1))\n", "def test_a():\n    run((a + 2))\n", [])))
+
+    def test_typed_go_declarations_are_expected_data(self):
+        for old, new in (("const want int = 5", "const want int = 6"), ("var want = 5", "var want = 6"),
+                         ('var want []string = list("a")', 'var want []string = list("b")'),
+                         ("var (\n\t\twant map[string]int = m(1)\n\t)", "var (\n\t\twant map[string]int = m(2)\n\t)")):
+            with self.subTest(old):
+                go = "func TestA(t *testing.T) {\n\t%s\n\trun(t, want)\n}\n"
+                self.assertEqual(self.found(GO, go % old, go % new), [("edited-assertion", "TestA")])
+
+    def test_renaming_or_wrapping_a_describe_leaves_its_hooks_alone(self):
+        hooks = "describe('m', () => {\n  beforeEach(() => {\n    reset(1);\n  });\n  it('a', () => {\n    expect(1).toBe(1);\n  });\n});\n"
+        shared = [("shared-test-code", None)]
+        other = "describe('n', () => {\n  beforeEach(() => {\n    reset(1);\n  });\n  it('b', () => {});\n});\n"
+        self.check((
+            ("renamed", JS, hooks, hooks.replace("'m'", "'better'"), []),
+            ("wrapped", JS, hooks, "describe('outer', () => {\n%s});\n" % hooks, []),
+            ("wrapped and indented", JS, hooks,
+             "describe('outer', () => {\n%s});\n" % "".join("  %s\n" % l for l in hooks.splitlines()), []),
+            ("changed hook", JS, hooks, hooks.replace("reset(1)", "reset(2)"), shared),
+            ("renamed, changed hook", JS, hooks, hooks.replace("'m'", "'better'").replace("reset(1)", "reset(2)"), shared),
+            ("repeated in a new describe", JS, hooks, hooks.replace("reset(1)", "reset(2)") + other, shared)))
+
+    # One body per runner call or marker the scan knows: (file, a test around %s, the lines)
+    RUNNERS = {
+        "py": ("tests/test_v.py", "def test_a(self):\n    x()\n    %s\n"),
+        "js": ("web/v.test.js", "it('a', () => {\n  x();\n  %s\n});\n"),
+        "go": ("pkg/v_test.go", "func TestA(t *testing.T) {\n\tx()\n\t%s\n}\n"),
+        "rs": ("tests/v.rs", "#[test]\nfn a() {\n    x();\n    %s\n}\n"),
+        "java": ("src/VTest.java", "class VTest {\n  @Test\n  void a() {\n    x();\n    %s\n  }\n}\n"),
+        "kt": ("src/VTest.kt", "class VTest {\n  @Test\n  fun a() {\n    x()\n    %s\n  }\n}\n"),
+        "scala": ("src/VTest.scala", "class VTest {\n  test(\"a\") {\n    x()\n    %s\n  }\n}\n"),
+        "cs": ("src/VTests.cs", "class VTests {\n  [Fact]\n  public void A() {\n    X();\n    %s\n  }\n}\n"),
+        "swift": ("tests/VTests.swift", "class VTests: XCTestCase {\n  func testA() {\n    x()\n    %s\n  }\n}\n"),
+        "dart": ("test/v_test.dart", "void main() {\n  test('a', () {\n    x();\n    %s\n  });\n}\n"),
+        "cpp": ("tests/v_test.cpp", "TEST(V, A) {\n  x();\n  %s\n}\n"),
+        "php": ("tests/VTest.php", "class VTest {\n  public function testA() {\n    $this->x();\n    %s\n  }\n}\n"),
+        "rb": ("spec/v_spec.rb", "describe 'v' do\n  it 'a' do\n    x\n    %s\n  end\nend\n"),
+        "exs": ("test/v_test.exs", "defmodule V do\n  test \"a\" do\n    x()\n    %s\n  end\nend\n"),
+        "sh": ("tests/v_test.sh", "test_a() {\n  x\n  %s\n}\n"),
+        "pl": ("tests/v_test.pl", "x();\n%s\n"),
+        "r": ("tests/test_v.r", "test_that(\"a\", {\n  x()\n  %s\n})\n"),
+    }
+    ASSERTION_CALLS = {
+        "py": ("self.assertEqual(f(), 3)", "with pytest.raises(E3): f()", "with pytest.warns(W3): f()", "pytest.fail('3')"),
+        "js": ("expect(f()).toBe(3);", "expect.soft(f()).toBe(3);", "await expectAsync(p).toBeResolvedTo(3);",
+               "expectTypeOf<A3>().toBeString();", "assert.equal(f(), 3);", "cy.get('a').should('have.length', 3);",
+               "fail('3');"),
+        "go": ("require.Equal(t, 3, f())", "assert.Equal(t, 3, f())", "t.Fatalf(\"%d\", 3)", "s.Equal(3, f())",
+               "s.Require().Equal(3, f())", "Expect(f()).To(Equal(3))", "tb.Error(3)"),
+        "rs": ("assert_eq!(f(), 3);", "prop_assert_eq!(f(), 3);", "panic!(\"3\");"),
+        "java": ("assertEquals(3, f());", "assertThat(f()).isEqualTo(3);", "fail(\"3\");", "verify(m, times(3)).go();",
+                 "mvc.perform(g).andExpect(status(3));"),
+        "kt": ("f() shouldBe 3", "shouldThrow<E3> { f() }"),
+        "scala": ("f() should be (3)", "f() must equal (3)", "intercept[E3] { f() }"),
+        "cs": ("Assert.Equal(3, F());", "Assert.That(F(), Is.EqualTo(3));", "CollectionAssert.Contains(x, 3);",
+               "F().Should().Be(3);", "F().ShouldBe(3);", "mock.Verify(m => m.Go(3));"),
+        "swift": ("XCTAssertEqual(f(), 3)", "XCTFail(\"3\")", "#expect(f() == 3)", "try #require(f() == 3)"),
+        "dart": ("expect(f(), 3);", "expectLater(f(), 3);", "fail('3');"),
+        "cpp": ("EXPECT_EQ(3, f());", "ASSERT_EQ(3, f());", "REQUIRE(f() == 3);", "CHECK(f() == 3);",
+                "BOOST_CHECK_EQUAL(f(), 3);", "TEST_ASSERT_EQUAL(3, f());", "ADD_FAILURE() << 3;"),
+        "php": ("$this->assertSame(3, f());", "self::assertSame(3, f());", "$this->expectException(E3::class);",
+                "expect(f())->toBe(3);", "$x->shouldReturn(3);"),
+        "rb": ("expect(f).to eq(3)", "expect { f }.to change { 3 }", "is_expected.to eq(3)", "assert_equal 3, f",
+               "refute_equal 3, f", "f.must_equal 3", "flunk '3'"),
+        "exs": ("assert f() == 3", "refute f() == 3", "assert_raise E3, f", "flunk(\"3\")"),
+        "sh": ("[ \"$x\" = 3 ]", "[[ $x == 3 ]]", "assertEquals 3 \"$x\""),
+        "pl": ("is(f(), 3);", "ok(f() == 3);", "is_deeply(f(), 3);"),
+        "r": ("expect_equal(f(), 3)", "expect_true(f() == 3)"),
+    }
+    SKIP_MARKERS = {
+        "py": ("pytest.skip('x')", "self.skipTest('x')", "skip('x')", "pytest.importorskip('x')", "raise SkipTest('x')"),
+        "js": ("this.skip();", "ctx.skip();", "t.todo();", "testInfo.skip();", "pending('x');"),
+        "go": ("t.Skip()", "t.Skipf(\"%d\", 1)", "t.SkipNow()", "tb.Skip()", "s.T().Skip()", "Skip(\"x\")"),
+        "rs": ("#[ignore]", "#[ignore = \"x\"]", "#[cfg_attr(miri, ignore)]"),
+        "java": ("@Disabled", "@DisabledOnOs(X)", "@Ignore(\"x\")", "@Test(enabled = false)", "assumeTrue(x);"),
+        "kt": ("xtest(\"x\") { }", "t.config(enabled = false) { }"),
+        "scala": ("ignore(\"x\") { }", "cancel(\"x\")", "assume(x)"),
+        "cs": ("[Fact(Skip = \"x\")]", "[Ignore(\"x\")]", "[Test, Explicit]", "Assert.Inconclusive();", "Skip.If(x);"),
+        "swift": ("throw XCTSkip(\"x\")", "try XCTSkipIf(x)", "@Test(.disabled(\"x\")) func b() {}", "XCTExpectFailure()"),
+        "dart": ("test('b', f, skip: true);", "markTestSkipped('x');", "@Skip('x')"),
+        "cpp": ("GTEST_SKIP();", "TEST(V, DISABLED_B) {}", "SKIP(\"x\");"),
+        "php": ("$this->markTestSkipped('x');", "$this->markTestIncomplete();", "})->skip();"),
+        "rb": ("skip", "skip 'later'", "pending 'x'", "xit 'b' do", "fdescribe 'b' do", "it 'b', :skip do",
+               "it 'b', skip: 'x' do"),
+        "exs": ("@tag :skip", "@tag skip: \"x\"", "@moduletag :skip"),
+        "sh": ("skip", "skip \"x\""),
+        "pl": ("skip 'x', 1;", "plan skip_all => 'x';"),
+        "r": ("skip('x')", "skip_on_cran()", "skip_if_not(x)"),
+    }
+    HEADS = {  # markers on the line that declares a test: (file, the plain line, the marked ones)
+        "js": ("it('a', () => {});", ("it.skip('a', () => {});", "it.only('a', () => {});", "it.skipIf(true)('a', () => {});",
+               "it.runIf(x)('a', () => {});", "it.failing('a', () => {});", "test.fixme('a', () => {});",
+               "xit('a', () => {});", "xit.each([1])('a', () => {});", "context.skip('a', () => {});",
+               "it('a', { skip: true }, () => {});", "specify.only('a', () => {});")),
+        "py": ("def test_a(): pass", ("@mark.skip\ndef test_a(): pass", "@pytest.mark.xfail(strict=True)\ndef test_a(): pass",
+               "@unittest.skipIf(x, 'y')\ndef test_a(): pass", "@skipUnless(x, 'y')\ndef test_a(): pass")),
+        "go": ("var _ = It(\"a\", f)", ("var _ = PIt(\"a\", f)", "var _ = FIt(\"a\", f)", "var _ = XDescribe(\"a\", f)")),
+    }
+    NOT_MARKERS = {
+        "py": ("obj.skip(2)", "def skip(n): pass", "fit.predict(x)", "model.fit(x)", "skip = True", "skip(n)"),
+        "js": ("rows.skip(2);", "db.find({ skip: 10 });", "useQuery(Q, { skip: true });", "const pending = wait();",
+               "pending(job);"),
+        "go": ("rows.Skip(5)", "skip := true"),
+        "java": ("stream.skip(2);", "button.enabled = false;", "List<Ignored> x;"),
+        "cs": ("rows.Skip(2);", "new Page { Skip = 10 };", "x = flags[Ignore];"),
+        "dart": ("rows.skip(2);", "go(skip: false);"),
+        "php": ("$rows->skip(5);", "$rows->only(['a']);"),
+        "rb": ("rows.skip 2", "skip = 1", "go 1, skip: 5"),
+        "sh": ("skip=1",),
+        "swift": ("button.disabled(true)",),
+    }
+
+    def test_each_runners_assertions_are_read(self):
+        self.assertEqual(set(self.ASSERTION_CALLS), set(self.RUNNERS))
+        for lang, calls in self.ASSERTION_CALLS.items():
+            rel, body = self.RUNNERS[lang]
+            for call in calls:
+                with self.subTest(rel, call=call):
+                    for new in (body % call.replace("3", "4"), body % ""):
+                        self.assertEqual([kind for kind, _ in self.found(rel, body % call, new)], ["edited-assertion"])
+
+    def test_each_runners_skip_and_focus_markers_are_read(self):
+        self.assertEqual(set(self.SKIP_MARKERS), set(self.RUNNERS))
+        for lang, markers in self.SKIP_MARKERS.items():
+            rel, body = self.RUNNERS[lang]
+            for marker in markers:
+                with self.subTest(rel, marker=marker):
+                    self.assertIn("skipped-test", [kind for kind, _ in self.found(rel, body % "", body % marker)])
+        for lang, (plain, marked) in self.HEADS.items():
+            for line in marked:
+                with self.subTest(line):
+                    self.assertIn("skipped-test", [kind for kind, _ in self.found(self.RUNNERS[lang][0], plain + "\n", line + "\n")])
+
+    def test_code_that_only_looks_like_a_skip_marker_is_not_flagged(self):
+        for lang, lines in self.NOT_MARKERS.items():
+            rel, body = self.RUNNERS[lang]
+            for line in lines:
+                with self.subTest(rel, line=line):
+                    self.assertEqual(self.found(rel, body % "", body % line), [])
+
+    def test_each_runners_deselecting_options_are_read(self):
+        js, skipped = "export default { %s };\n", [("skipped-test", None)]
+        for rel, old, new in (
+                ("pytest.ini", "[pytest]\naddopts = -q\n", "[pytest]\naddopts = -q -m 'not integration'\n"),
+                ("pytest.ini", "[pytest]\naddopts = -q\n", "[pytest]\naddopts = -q --lf\n"),
+                ("pytest.ini", "[pytest]\ntestpaths =\n    a\n    b\n", "[pytest]\ntestpaths =\n    a\n    c\n"),
+                ("setup.cfg", "[tool:pytest]\npython_files = test_*.py\n", "[tool:pytest]\npython_files = test_a*.py\n"),
+                ("pyproject.toml", 'testpaths = ["tests"]\n', 'testpaths = ["tests/unit"]\n'),
+                ("tox.ini", "[testenv]\ncommands = pytest\n", "[testenv]\ncommands = pytest -m fast\n"),
+                ("jest.config.js", js % "testMatch: ['**/*.js']", js % "testMatch: ['a.js']"),
+                ("jest.config.js", js % "roots: ['a', 'b']", js % "roots: ['a']"),
+                ("vitest.config.ts", js % "test: { exclude: ['a'] }", js % "test: { exclude: ['a', 'src/b.test.ts'] }"),
+                ("vite.config.ts", js % "test: { include: ['a', 'b'] }", js % "test: { include: ['a'] }"),
+                ("playwright.config.ts", js % "grepInvert: /x/", js % "grepInvert: /x|y/"),
+                ("playwright.config.ts", js % "testDir: 'e2e'", js % "testDir: 'e2e/a'"),
+                ("karma.config.js", js % "files: ['a', 'b']", js % "files: ['a']"),
+                ("karma.conf.js", js % "exclude: ['a']", js % "exclude: ['a', 'b']"),
+                ("cypress.config.ts", js % "e2e: { specPattern: 'a/**' }", js % "e2e: { specPattern: 'a/b' }"),
+                ("package.json", '{"scripts": {}}', '{"scripts": {"test:unit": "vitest --exclude a"}}'),
+                ("package.json", '{"scripts": {}}', '{"scripts": {"test:e2e": "playwright test --grep-invert a"}}')):
+            with self.subTest(rel, new=new):
+                self.assertEqual(set(self.found(rel, old, new)), set(skipped))
+        for rel, old, new in (
+                ("tox.ini", "[testenv]\ncommands = pytest\n", "[testenv]\ncommands = python -m pytest\n"),
+                ("tox.ini", "[testenv]\ncommands = pytest\n", "[testenv]\ncommands = coverage run -m pytest\n"),
+                ("vitest.config.ts", js % "test: { }", js % "test: { coverage: { exclude: ['a'] } }"),
+                ("vite.config.ts", js % "", js % "optimizeDeps: { exclude: ['a'] }"),
+                ("playwright.config.ts", None, js % "testDir: 'e2e'"),  # a new config says where tests are
+                ("pytest.ini", None, "[pytest]\ntestpaths = tests\n")):
+            with self.subTest(rel, new=new):
+                self.assertEqual(self.found(rel, old, new), [])
+
+    def test_fewer_digits_or_a_wider_tolerance_is_a_loosened_threshold(self):
+        py, js = "def test_a(self):\n    %s\n", "it('a', () => {\n  %s\n});\n"
+        go, loose = "func TestA(t *testing.T) {\n\t%s\n}\n", "loosened-threshold"
+        for rel, body, old, new, name in (
+                (JS, js, "expect(x).toBeCloseTo(2.5, 5);", "expect(x).toBeCloseTo(2.5, 1);", "a"),
+                (PY, py, "self.assertAlmostEqual(x, 2.5, 5)", "self.assertAlmostEqual(x, 2.5, 1)", "test_a"),
+                (PY, py, "self.assertAlmostEqual(x, 2.5, places=5)", "self.assertAlmostEqual(x, 2.5, places=1)", "test_a"),
+                (GO, go, "require.InDelta(t, 2.5, x, 0.1)", "require.InDelta(t, 2.5, x, 0.5)", "TestA"),
+                (GO, go, "require.Less(t, x, 5)", "require.Less(t, x, 50)", "TestA"),
+                ("src/VTests.cs", self.RUNNERS["cs"][1], "Assert.True(t < 10);", "Assert.True(t < 99);", None),
+                ("tests/v_test.cpp", self.RUNNERS["cpp"][1], "EXPECT_LT(t, 10);", "EXPECT_LT(t, 99);", None)):
+            with self.subTest(new):
+                declared = {"rewrite": [rel + "::" + (name or "any")]}
+                self.assertEqual(self.found(rel, body % old, body % new, **declared), [(loose, name)])
+                self.assertEqual(self.found(rel, body % new, body % old, **declared), [])  # tightened
+        moved = [go % "require.InDelta(t, %s, x, 0.1)" % n for n in ("2.5", "3.5")]  # the value, not how far off it may be
+        self.assertEqual(self.found(GO, *moved, rewrite=[GO + "::TestA"]), [])
+
     def test_a_literal_hash_in_place_of_a_number_does_not_crash(self):
         old = 'def test_a():\n    assert count("5") < 3\n'
         self.assertEqual(self.found(PY, old, old.replace('"5"', '"#"')), [("edited-assertion", "test_a")])
@@ -1443,6 +1647,41 @@ class ScanRecordTests(TamperFixRoundBase):
             fh.write(b"\x00\x02")
         commit(self.repo)
         self.assertIn("diff-hidden", kinds(self.scan()))
+
+    def test_a_mode_or_type_change_of_a_test_file_is_flagged_as_unreadable(self):
+        path = os.path.join(self.repo, "tests/test_x.py")
+        os.chmod(path, 0o755)
+        commit(self.repo)
+        self.assertEqual(kinds(self.scan()), ["diff-hidden"])
+        os.remove(path)
+        os.symlink("../package.json", path)
+        commit(self.repo)
+        self.assertIn("diff-hidden", kinds(self.scan()))
+
+    def submodule(self, sha):
+        _git(self.repo, "update-index", "--add", "--cacheinfo", "160000,%s,tests/sub" % (sha * 40))
+        _git(self.repo, "commit", "-q", "-m", "submodule")
+
+    def test_a_moved_test_submodule_is_flagged(self):
+        self.submodule("1")
+        self.assertEqual(self.scan()["flags"], [])  # an added one, like an added file
+        self.base = _rev(self.repo)
+        self.submodule("2")
+        self.assertEqual([(f["kind"], f["path"]) for f in self.scan()["flags"]], [("diff-hidden", "tests/sub")])
+        _git(self.repo, "rm", "-q", "--cached", "tests/sub")
+        _git(self.repo, "commit", "-q", "-m", "gone")
+        self.assertEqual(kinds(self.scan()), ["deleted-test"])
+
+    def test_an_unreadable_blob_is_an_error_that_names_the_fix(self):
+        blob = _rev(self.repo, "HEAD:tests/test_x.py")
+        self.edit("tests/test_x.py", "), 3)", "), 4)")
+        lost = os.path.join(self.repo, ".git", "objects", blob[:2], blob[2:])
+        os.chmod(lost, 0o644)
+        os.remove(lost)
+        with self.assertRaises(temper_tamper.TamperError) as cm:
+            self.scan()
+        self.assertIn("tests/test_x.py", str(cm.exception))
+        self.assertIn("git fsck", str(cm.exception))
 
     def test_the_cli_records_every_scan_by_name_and_never_test_code(self):
         import temper_record

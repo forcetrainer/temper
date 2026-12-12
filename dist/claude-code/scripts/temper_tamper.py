@@ -46,11 +46,13 @@ import subprocess
 import sys
 from bisect import bisect_right
 from collections import Counter, namedtuple
+from functools import lru_cache
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 DEFAULT_DOCS_ROOT = "docs/temper"
 NULL_BLOB = "0" * 40  # an amendment recorded when its file did not exist
+SUBMODULE = "160000"  # the mode git gives one
 
 
 def plan_re(docs_root=DEFAULT_DOCS_ROOT):
@@ -67,7 +69,7 @@ TEST_PATH_RES = [
     )
 ]
 CONFIG_RE = re.compile(
-    r"(^|/)((jest|vitest|vite|karma|playwright|cypress)\.config\.[A-Za-z0-9]+|pytest\.ini|setup\.cfg|"
+    r"(^|/)((jest|vitest|vite|karma|playwright|cypress)\.config\.[A-Za-z0-9]+|karma\.conf\.[A-Za-z0-9]+|pytest\.ini|setup\.cfg|"
     r"pyproject\.toml|tox\.ini|\.coveragerc|package\.json)$"
 )
 # a test file in a language the scan can't name tests in (else a test-support or fixture file)
@@ -75,17 +77,8 @@ TEST_FILE_NAME_RE = re.compile(r"(^|/)test_[^/]*$|_test\.[A-Za-z0-9]+$|_spec\.[A
                                r"\.(test|spec|cy)\.[A-Za-z0-9]+$|Tests?\.[A-Za-z0-9]+$|(^|/)tests\.py$")
 TEST_MARK_RE = re.compile(r"#\[(\w+::)*test\]|@Test\b|\[(Fact|Theory|Test|TestMethod|TestCase)\b|"
                           r"^\s*(it|describe|context|test|specify)\b\s*[('\"]|^\s*def\s+test_|"
-                          r"\bfunc\s+(\([^)]*\)\s*)?Test", re.M)
-SKIP_RE = re.compile(
-    r"@(unittest\.)?skip\w*\b|\bpytest\.mark\.(skip\w*|xfail)\b|\bpytest\.(skip|xfail|importorskip)\(|"
-    r"\bunittest\.(skip\w*|expectedFailure)\s*\(|"
-    r"@(unittest\.)?expectedFailure\b|\bSkipTest\b|"
-    r"\.skipTest\(|(?<![\w.])(xit|xdescribe|xtest|fit|fdescribe|ftest)\(|"
-    r"\b(it|test|describe)(\.\w+)*\.(skip|todo|only|fixme|fails)\b|"
-    r"\bt\.Skip(Now)?\(|#\[ignore\b|@Disabled\b|@Ignore\b"
-)
-
-
+                          r"\bfunc\s+(\([^)]*\)\s*)?Test|\bfunc(tion)?\s+test|^\s*@test\b|"
+                          r"^\s*(BOOST_\w+_)?TEST(_F|_P|_CASE\w*)?\s*\(|\btest_that\s*\(", re.M)
 class TamperError(Exception):
     """An error whose message names the fix (X2)."""
 
@@ -118,6 +111,77 @@ EXTENSIONS = {"python": "py", "js": "js jsx ts tsx mjs cjs mts cts", "go": "go",
               "//": "rs java kt kts cs swift scala dart c cc cpp h hpp php groovy gradle",
               "#": "rb sh toml ini cfg coveragerc yml yaml ex exs pl r"}
 SYNTAX = {ext: name for name, exts in EXTENSIONS.items() for ext in exts.split()}
+JS, JVM, C = EXTENSIONS["js"], "java kt kts scala groovy gradle", "c cc cpp h hpp"
+
+# The vocabulary of each test runner, by file extension ("*" is every file); matched against
+# code whose strings are masked as "___". To cover another call or marker, add it here.
+ASSERTIONS = [
+    ("*", r"\bassert\w*\b|\bexpect\s*\(|\.should\b|\bcheck\w*\(|\bverify\w*\(|"
+          r"\.to(?:Be|Equal|Have|Match|Contain|Throw)\w*"),
+    ("py", r"\bpytest\.(?:raises|warns|fail|deprecated_call)\b|\bself\.fail\w*\("),
+    (JS, r"\bexpect(?:Async|Type|TypeOf)?(?:\.\w+)*(?:\s*\(|<)|(?<![\w.])fail\("),
+    ("go", r"\b(?:t|b|f|tb|tt|T\(\))\.(?:Error|Fatal|Fail)\w*\(|\brequire\.\w+\(|\.(?:Require|Assert)\(\)\.\w+\(|"
+           r"\b(?:s|ts|suite)\.(?:Not|No)?(?:Equal|Same|True|False|Nil|Error|Contains|Len|Empty|Zero|Greater|Less|"
+           r"InDelta|InEpsilon|Panics|Eventually|ElementsMatch|Subset|JSONEq|Regexp|IsType|Implements|Fail)\w*\(|"
+           r"\b(?:Expect|Eventually|Consistently)(?:WithOffset)?\("),
+    ("rs", r"\b(?:prop|debug)_assert\w*!|\b(?:panic|unreachable)!|#\[should_panic\b"),
+    (JVM, r"(?<![\w.])fail\(|\.andExpect\w*\(|\bshould(?:Be|Not|Have|Throw|Contain|Equal|Match)\w*|"
+          r"\b(?:should|must)\s+(?:not\s+)?(?:be|equal|have|contain|startWith|endWith|include|matchPattern)\b|\bintercept\["),
+    ("cs", r"\b\w*Assert\.\w+|\.Should\w*\(|\.Verify\w*\(|\[ExpectedException\b"),
+    ("swift", r"\bXCT(?:Assert|Fail|Unwrap)\w*|#require\s*\(|\bIssue\.record\("),
+    ("dart", r"\bexpectLater\(|(?<![\w.])fail\("),
+    (C, r"\b(?:ASSERT|EXPECT|BOOST_(?:CHECK|REQUIRE|TEST|WARN)|TEST_ASSERT|CPPUNIT_ASSERT|CU_ASSERT)\w*\s*\(|"
+        r"\b(?:REQUIRE|CHECK)\w*\s*\(|\b(?:ADD_FAILURE|FAIL|FAIL_CHECK)\w*\s*\("),
+    ("php", r"->(?:expect|should)\w*\(|(?:->|::)fail\("),
+    ("rb", r"\bexpect\s*(?:\{|do\b)|\bis_expected\b|\.(?:to|not_to|to_not)\b|\brefute\w*|\.(?:must|wont)_\w+|\bflunk\b"),
+    ("ex exs", r"\brefute\w*|\bflunk\b"),
+    ("sh", r"^[ \t]*(?:\[\[?|test)[ \t]|^[ \t]*fail\b"),
+    ("pl", r"^[ \t]*(?:ok|is|isnt|like|unlike|is_deeply|cmp_ok|isa_ok|can_ok|fail)\b"),
+    ("r", r"\bexpect_\w+\("),
+]
+SKIPS = [
+    ("*", r"@(?:unittest\.)?skip\w*\b|\b(?:pytest\.)?mark\.(?:skip\w*|xfail)\b|\bpytest\.(?:skip|xfail|importorskip)\(|"
+          r"\bunittest\.(?:skip\w*|expectedFailure)\s*\(|@(?:unittest\.)?expectedFailure\b|\bSkipTest\b|\.skipTest\(|"
+          r"(?<![\w.])[xf](?:it|describe|test|context|specify)(?:\.each)?\s*[(\"]|"
+          r"\b(?:it|test|describe|context|specify|suite)(?:\.\w+)*\.(?:skip|todo|only|fixme|fail|fails|failing|skipIf|runIf)\b|"
+          r"\bt\.Skip(?:Now|f)?\(|#\[ignore\b|@Disabled\w*|@Ignore(?:Rest|If)?\b"),
+    ("py", r"(?<![\w.])(?<!def )(?:skip|xfail)\(\s*\"|(?<![\w.])importorskip\(|\bcollect_ignore(?:_glob)?\b|"
+           r"\b__test__\s*=\s*False\b"),
+    (JS, r"\b(?:this|ctx|t)\.(?:skip|todo)\(|\btestInfo\.(?:skip|fixme|fail)\(|(?<![\w.])pending\(\s*[)\"]|"
+         r"^[ \t]*(?:it|test|describe)\([^\n]*\{[^\n}]*\b(?:skip|todo|only|fails)\s*:(?!\s*(?:false|undefined)\b)"),
+    ("go", r"(?:\b(?:b|f|tb|tt)|\bT\(\))\.Skip\(|(?<!\bt)\.Skip(?:f|Now)\(|(?<![\w.])Skip\(|"
+           r"(?<![\w.])[PXF](?:It|Describe|Context|When|Entry|Specify|DescribeTable)\("),
+    ("rs", r"#\[cfg_attr\([^\]]*\bignore\b"),
+    (JVM, r"\bassum(?:e|ing)\w*\s*\(|(?:@Test|\.config)\([^)\n]*\benabled\s*=\s*false\b|@(?:Enabled\w+|Requires|PendingFeature)\b|"
+          r"(?<![\w.])(?:ignore|cancel)\(\s*\""),
+    ("cs", r"\[\w+\([^\]]*\bSkip\s*=|(?<!\w)\[(?:[^\]\n]*,\s*)?(?:Ignore|Explicit)\b|\bAssert\.(?:Ignore|Inconclusive|Skip\w*)\s*\(|"
+           r"\bSkip\.If(?:Not)?\("),
+    ("swift", r"\bXCTSkip\w*|\bXCTExpectFailure\b|\bwithKnownIssue\b|@(?:Test|Suite)\([^\n]*\.(?:disabled|enabled)\b"),
+    ("dart", r"\bskip\s*:(?!\s*(?:false|null)\b)|\bsolo\s*:\s*true\b|@Skip\b|\bmarkTestSkipped\("),
+    (C, r"\bGTEST_SKIP\w*|\bDISABLED_\w+|\bSKIP\s*\(|\bTEST_IGNORE\w*|\bdoctest::skip\b|\bunit_test::(?:disabled|enable_if)\b"),
+    ("php", r"\bmarkTest(?:Skipped|Incomplete)\b|\}\s*\)\s*->(?:skip|only|todo)\w*\("),
+    ("rb", r"^[ \t]*(?:skip|pending)\b(?=[ \t]*(?:$|[(\"]|(?:if|unless)\b))|^[ \t]*[xf](?:example|feature|scenario)\b|"
+           r"^[ \t]*[xf](?:it|describe|context|specify)[ \t]+\"|"
+           r"^[ \t]*(?:RSpec\.)?(?:it|describe|context|specify|example|feature|scenario)\b[^\n]*,\s*"
+           r"(?::(?:skip|pending|focus)\b|(?:skip|pending|focus):(?!\s*(?:false|nil)\b))"),
+    ("ex exs", r"@(?:module|describe)?tag\s+(?::skip\b|skip:)"),
+    ("sh", r"^[ \t]*skip\b(?=[ \t]*(?:$|\"))"),
+    ("pl", r"^[ \t]*skip\b|\bskip_all\b|\b(?:SKIP|TODO):"),
+    ("r", r"(?<![\w.$])skip(?:_(?:if|on|unless)\w*)?\("),
+]
+
+
+def extension(path):
+    return os.path.basename(path).lower().rpartition(".")[2]
+
+
+@lru_cache(maxsize=None)
+def vocabulary(kind, ext):
+    """One pattern for the assertions or the skip markers of files with this extension."""
+    table = {"assertions": ASSERTIONS, "skips": SKIPS}[kind]
+    return re.compile("|".join(p for exts, p in table if exts == "*" or ext in exts.split()), re.M)
+
+
 JS_REGEX_PREV = set("(,=:[!&|?{};+-*%<>~^") | {
     "", "return", "typeof", "case", "do", "else", "in", "of", "instanceof", "new", "delete", "void", "throw",
     "yield", "await"}
@@ -141,7 +205,7 @@ TOKENS = {syntax: re.compile(r"(?P<comment>%s)|(?P<string>%s)|(?P<regex>%s)|(?P<
 
 
 def syntax_of(path):
-    return SYNTAX.get(os.path.basename(path).lower().rpartition(".")[2])
+    return SYNTAX.get(extension(path))
 
 
 def language(path):
@@ -243,10 +307,11 @@ NUM_LITERAL_RE = re.compile(r"-?(?:\d(?:_?\d)*(?:\.(?:\d(?:_?\d)*)?)?|\.\d(?:_?\
 LIMIT_WORDS = {"min": "down", "minimum": "down", "max": "up", "maximum": "up", "timeout": "up", "tolerance": "up",
                "delta": "up", "epsilon": "up", "atol": "up", "rtol": "up",
                "threshold": None, "limit": None, "budget": None}
-ARG_WORDS = dict(LIMIT_WORDS, abs="up", rel="up", tol="up", places="down", digits="down", precision="down")
+ARG_WORDS = dict(LIMIT_WORDS, abs="up", rel="up", tol="up", accuracy="up", places="down", digits="down", precision="down")
 BOUND_CALL_RE = re.compile(
     r"\b(?:\w*?(?:(?P<down>Greater|Above)|(?P<up>Less|Below))(?![a-z])\w*|"
     r"(?:\w*_)?(?:(?P<down2>greater|above)|(?P<up2>less|below))(?![a-z])\w*|"
+    r"\w+_(?:(?P<down3>G[TE])|(?P<up3>L[TE]))|(?P<near>InDelta\w*|InEpsilon\w*|\w+_NEAR|(?:be_)?within)|"
     r"(?P<places>\w*AlmostEqual\w*|toBeCloseTo))\s*\(")
 BOUND_ARG_RE = re.compile(r"([A-Za-z_]\w*)\s*[=:](?![=:])\s*([^,)\]}]*)")
 COMPARE_RE = re.compile(r"(?P<type><[\w\s,.|&\[\]\"<>]*>(?=\())|(?P<open>[(\[{])|(?P<close>[)\]}])|(?P<nest>\b(?:for|lambda|function|func)\b|[=-]>)|"
@@ -301,9 +366,12 @@ def bounds(text, words=()):
         if m.group("places"):  # the digits compared: fewer is looser
             spans += [(a, b, "down") for a, b in args[1 if m.group("places") == "toBeCloseTo" else 2:]]
             continue
+        if m.group("near"):  # how far off it may be: more is looser
+            spans += [(a, b, "up") for a, b in args[2:] or args]
+            continue
         bound = args[1:] or args  # assertLess(value, bound), toBeLessThan(bound)
         if any(a <= n < b for a, b in bound for n in numbers):
-            spans += [(a, b, "down" if m.group("down") or m.group("down2") else "up") for a, b in bound]
+            spans += [(a, b, "down" if any(m.group(g) for g in ("down", "down2", "down3")) else "up") for a, b in bound]
         else:  # the bound sits on the left
             spans += [(a, b, None) for a, b in args]
     for m in BOUND_ARG_RE.finditer(text):
@@ -342,18 +410,28 @@ JS_TEST_MODS = {"only", "skip", "todo", "fixme", "fail", "fails", "failing", "co
 JS_CURRIED = {"each", "skipIf", "runIf"}  # their title comes in a second call
 GO_TEST_RE = re.compile(r"^[ \t]*func\s+(?:\(\s*(?:\w+\s+)?\*?\s*(\w+)(?:\[[^\]]*\])?\s*\)\s*)?(Test\w*)\s*(?=\()", re.M)
 
-ASSERT = (r"\bassert\w*\b|\bexpect\s*\(|\.should\b|\bt\.(?:Error|Fatal)\w*\(|\bcheck\w*\(|\bverify\w*\(|"
-          r"\.to(?:Be|Equal|Have|Match|Contain|Throw)\w*|\bpytest\.raises\b|\bself\.fail\(")
 ASSIGN = (r"^[ \t]*(?:[A-Za-z_$][\w$]*[ \t]+)*?(?P<names>[\w$.]+(?:\[[^\]\n]*\])*(?:[ \t]*,[ \t]*[\w$.]+)*)"
           r"[ \t]*(?::=|=(?![=>])|:(?![=:\n]))")
-STATEMENT_RES = {go: re.compile("%s(?P<assign>%s)|(?P<assert>%s)|(?P<each>\\.each\\s*(?=\"))|(?P<list>%s)" % (
-    r"(?P<guard>^[ \t]*(?:\}[ \t]*else[ \t]+)?if\b)|" if go else "", ASSIGN, ASSERT,
-    r"\[[^\]\n]*\][\w.*\[\]]*\{|\}\{" if go else r"[(\[{]"), re.M) for go in (True, False)}
+GO_TYPED = (r"^[ \t]*(?:(?:var|const)[ \t]+)?(?!(?:var|const|if|for|switch|return)\b)"
+            r"(?P<typed>\w+(?:[ \t]*,[ \t]*\w+)*)[ \t]+[^\n=:;\"!<>]+=(?!=)")  # `const want int = 5`
+
+
+@lru_cache(maxsize=None)
+def statement_re(ext):
+    """What starts an assertion or expected data in files with this extension."""
+    parts = [("assign", ASSIGN), ("assert", vocabulary("assertions", ext).pattern), ("each", r"\.each\s*(?=\")"),
+             ("list", r"[(\[{]")]
+    if ext == "go":
+        parts = [("guard", r"^[ \t]*(?:\}[ \t]*else[ \t]+)?if\b"), ("decl", GO_TYPED)] + parts[:-1] + [
+            ("list", r"\[[^\]\n]*\][\w.*\[\]]*\{|\}\{")]
+    return re.compile("|".join("(?P<%s>%s)" % part for part in parts), re.M)
+
+
 EXPECTED_WORDS = {"want", "wanted", "expected"}
 LIST_AFTER = {"in", "of", "return", "yield", "and", "or", "not", "else", "case", "await"}  # `x in [...]`, not `x[...]`
 GO_FAIL_RE = re.compile(r"\.(?:Fatal|Fatalf|Error|Errorf|Fail|FailNow)\s*\(")
 STOP_RE = re.compile(r"[()\[\]{}\n;]")
-CHAIN_RE = re.compile(r"\s*\??\.[A-Za-z_]")  # the next line carries on: `.toBe(3)`
+CHAIN_RE = re.compile(r"\s*\??(?:\.|->)[A-Za-z_]")  # the next line carries on: `.toBe(3)`
 SPACE_RE = re.compile(r",\s*\n\s*(?=[)\]}])|(?:\\\n|\s)+")
 
 
@@ -362,7 +440,8 @@ class Source:
 
     def __init__(self, path, text):
         self.lang, self.raw = language(path), text.replace("\x00", "")  # NUL bytes must not hide a test
-        self.syntax = syntax_of(path)
+        self.syntax, self.ext = syntax_of(path), extension(path)
+        self.skips = vocabulary("skips", self.ext)
         self.code, self.masked = mask(self.raw, self.syntax)
         self.close, balanced = brackets(self.masked)
         self.starts = [0] + [m.end() for m in re.finditer("\n", self.raw)]
@@ -484,7 +563,7 @@ class Source:
     def items(self):
         """Every assertion and every piece of expected data in the file."""
         out, pos, done, in_list, masked = [], 0, 0, 0, self.masked
-        statement, opener = STATEMENT_RES[self.lang == "go"], re.compile(r"[(\[{]")
+        statement, opener = statement_re(self.ext), re.compile(r"[(\[{]")
         while True:
             m = statement.search(masked, pos)
             if not m:
@@ -496,12 +575,13 @@ class Source:
                 if brace >= 0 and self.close.get(brace, start) >= start:
                     first = brace + 1  # `it('a', () => { expect(...)`: only what is inside
                 first += re.match(r"[\s)\]};,]*", masked[first:start]).end()
-                pos = done = max(pos, self._statement_end(first, start, self.lang == "python"))
+                pos = done = max(pos, self._statement_end(first, start, self.ext in ("py", "rb")))
                 out.append(self._item("assert", first, pos))
-            elif m.group("assign"):
-                words = name_words(m.group("names"))
+            elif m.group("assign") or self.lang == "go" and m.group("decl"):
+                names = m.group("names") or m.group("typed")
+                words = name_words(names)
                 limit = limit_way(words, LIMIT_WORDS) is not False
-                if limit or EXPECTED_WORDS & set(words) or re.fullmatch(r"[A-Z][A-Z0-9_]+", m.group("names")):
+                if limit or EXPECTED_WORDS & set(words) or re.fullmatch(r"[A-Z][A-Z0-9_]+", names):
                     pos = done = self._statement_end(start, pos, True)
                     out.append(self._item("assert" if limit else "data", start, pos, words if limit else ()))
             elif m.group("each"):  # a template table: one row per line
@@ -531,7 +611,9 @@ class Source:
         opener, rest = self.masked[p], self.masked[self.close[p] + 1:self.close[p] + 40]
         before = re.search(r"(\w+|\S)\s*$", self.masked[max(0, p - 40):p])
         before = before.group(1) if before else ""
-        if opener == "[":
+        if opener == "[" or opener == "(" and self.lang == "python" and (
+                len(split_args(self.masked, self.close, p)) > 1 or
+                re.search(r",\s*$", self.masked[max(p, self.close[p] - 80):self.close[p]])):  # a tuple
             return (before in LIST_AFTER or not re.match(r'[\w)\]"#]', before)) \
                 and not re.match(r"\s*=(?!=)|\s*\)\s*=>", rest)  # an unpacking target
         return (before == "=" or before in ("in", "of")) and (
@@ -539,8 +621,8 @@ class Source:
 
     def lines(self):
         """[(line number, its text, the texts of the lines that open the blocks around it)] of
-        every line of code, by indentation. A describe line stands without its title, outside
-        the blocks around it: renaming or adding one changes no test."""
+        every line of code, by indentation. A describe line stands without its title and
+        opens nothing: renaming or adding one changes no test (see group_homes)."""
         out, stack = [], []  # stack: (indent, text)
         for n in range(1, len(self.starts) + 1):
             a, b = self.line_span(n)
@@ -556,10 +638,10 @@ class Source:
             while stack and (stack[-1][0] > indent or (stack[-1][0] == indent and not closes)):
                 stack.pop()
             around = tuple(t for _, t in stack)
-            if not closes:
-                stack.append((indent, text))
             if n in self.describes:
                 text, around = self.describes[n], ()
+            elif not closes:
+                stack.append((indent, text))
             if not re.fullmatch(r"[)\]};,\s]*", text):
                 out.append((n, text, around))
         return out
@@ -636,6 +718,20 @@ def pair_blocks(olds, news):
     return pairs, gone
 
 
+def group_homes(src, side, pairs, group_pairs):
+    """{group: what to count its markers and shared code under}: its pair in the other version;
+    when it has none but holds a test that has one, it was renamed, added or taken off around
+    that test, so the group outside it; else only itself."""
+    kept = [b for pair in pairs for b in pair[side]]
+    paired = {b: ("group", i) for i, pair in enumerate(group_pairs) for b in pair[side]}
+    homes = {None: None}
+    for g in sorted(src.groups, key=lambda g: (g.start, -g.end)):
+        outer = max((o for o in homes if o and o.start <= g.start and g.end <= o.end), key=lambda o: o.start, default=None)
+        around = any(g.start <= b.start and b.end <= g.end for b in kept)
+        homes[g] = paired.get(g) or (homes[outer] if around else g)
+    return homes
+
+
 def _clip(text, n=100):
     text = " ".join(str(text).split())
     return text if len(text) <= n else text[:n - 1] + "…"
@@ -644,8 +740,8 @@ def _clip(text, n=100):
 def _compare_unplaced(path, old, new, add):
     """A file whose tests can't be told apart: one flag when an existing line changed or went."""
     for text in ("raw", "masked"):  # strings may have been misread too, so either reading counts
-        before = len(SKIP_RE.findall(getattr(old, text))) if old else 0
-        if len(SKIP_RE.findall(getattr(new, text))) > before:
+        before = len(old.skips.findall(getattr(old, text))) if old else 0
+        if len(new.skips.findall(getattr(new, text))) > before:
             add("skipped-test", path, "a new skip, disable or focus marker")
             break
     if old:
@@ -656,15 +752,16 @@ def _compare_unplaced(path, old, new, add):
                 + _clip(changed[0], 60))
 
 
-def _compare_skips(path, old, new, pairs, add):
+def _compare_skips(path, old, new, pairs, homes, add):
     """Skip and focus markers, counted per test, else class or describe block, else file."""
     found = ({}, {})
     for side, src in enumerate((old, new)):
         pair_of = {b: i for i, pair in enumerate(pairs) for b in pair[side]}
-        for m in SKIP_RE.finditer(src.masked) if src else ():
+        for m in src.skips.finditer(src.masked) if src else ():
             n = src.line_of(m.start())
-            block = src.test_at.get(n) or src.group_at.get(n)
-            found[side].setdefault(pair_of.get(block, block), []).append(n)
+            test = src.test_at.get(n)
+            home = pair_of.get(test, test) if test else homes[side][src.group_at.get(n)]
+            found[side].setdefault(home, []).append(n)
     for home, lines in found[1].items():
         if len(lines) > len(found[0].get(home, ())):
             a, b = new.line_span(lines[-1])
@@ -680,12 +777,14 @@ def compare_test_file(path, old_text, new_text, declared, add, tally):
         return _compare_unplaced(path, old, new, add)
     pairs, gone = pair_blocks(old.tests if old else [], new.tests)
     group_pairs, gone_groups = pair_blocks(old.groups if old else [], new.groups)
-    _compare_skips(path, old, new, pairs + group_pairs, add)
+    homes = [group_homes(src, side, pairs, group_pairs) if src else {} for side, src in enumerate((old, new))]
+    _compare_skips(path, old, new, pairs, homes, add)
     if not old:
         return None
     # a file of tests the scan can't name; any other file in such a language is shared code
     unnamed = not old.lang and bool(TEST_FILE_NAME_RE.search(path) or TEST_MARK_RE.search(old.raw))
-    old_lines, new_lines = old.lines(), new.lines()
+    old_lines, new_lines = ([(n, text, (None if n in src.describes else homes[side][src.group_at.get(n)], above))
+                             for n, text, above in src.lines()] for side, src in enumerate((old, new)))
     old_items, new_items = {}, {}  # test, or None outside tests -> [(scope, item)]
     for src, lines, items in ((old, old_lines, old_items), (new, new_lines, new_items)):
         around = {n: above for n, _, above in lines}
@@ -757,7 +856,7 @@ def compare_test_file(path, old_text, new_text, declared, add, tally):
     olds, news = ([((above, text), n) for n, text, above in lines if n not in src.test_at]
                   for src, lines in ((old, old_lines), (new, new_lines)))
     changed = [n for n in missing([o for o in olds if o[1] not in done], news)
-               if n in old.describes or not SKIP_RE.search(old.masked[slice(*old.line_span(n))])]
+               if n in old.describes or not old.skips.search(old.masked[slice(*old.line_span(n))])]
     if changed:
         add("shared-test-code", path, "shared test code changed or removed: " + quote(changed[0], changed[0]),
             count=len(changed))
@@ -769,10 +868,25 @@ def compare_test_file(path, old_text, new_text, declared, add, tally):
 COVERAGE_RE = re.compile(
     r"(?<![\w-])(?:--(?P<option>[\w-]*(?:branches|functions|lines|statements|fail-under))[\s=]+|"
     r"(?P<name>branches|functions|lines|statements|fail[_-]under)\b[\"']?\s*[:=]\s*)(?P<value>[^\s,}\"'][^,\n}\"']*)")
-IGNORE_RE = re.compile(r"\b(testPathIgnorePatterns|modulePathIgnorePatterns|testIgnore)\b[\"']?\s*[:=]\s*")
-DESELECT_RE = re.compile(
-    r"(?<![\w-])(--deselect|--ignore-glob|--ignore|-k|--testPathIgnorePatterns|--modulePathIgnorePatterns)(?![\w-])"
-    r"[\"']?[\s=,]*(\\?[\"'].*?[\"']|.*?(?=\s-|[\"'\n]|$))")
+# (runner config files, command-line options, settings) that leave tests out, or say which to run
+DESELECTORS = [(re.compile(files), options.split(), settings.split()) for files, options, settings in (
+    (r"", "--deselect --ignore-glob --ignore -k --testPathIgnorePatterns --modulePathIgnorePatterns",
+     "testPathIgnorePatterns modulePathIgnorePatterns testIgnore"),
+    (r"pytest\.ini|setup\.cfg|pyproject\.toml|tox\.ini|package\.json", "-m --last-failed --lf --collect-only --co",
+     "testpaths python_files python_classes python_functions norecursedirs"),
+    (r"package\.json", "-t --testNamePattern --testPathPattern --testPathPatterns --onlyChanged --changedSince --changed "
+     "--selectProjects --ignoreProjects --shard --exclude --project -g --grep --grep-invert -gv --fgrep --invert --spec",
+     ""),
+    (r"jest\.config|package\.json", "", "testMatch testRegex testNamePattern roots"),
+    (r"vite(st)?\.config", "", "test.include test.exclude test.dir test.testNamePattern"),
+    (r"playwright\.config", "", "testMatch testDir grep grepInvert"),
+    (r"karma\.conf", "", "files exclude"),
+    (r"cypress\.config", "", "specPattern excludeSpecPattern testFiles ignoreTestFiles"))]
+# settings that say which tests to run: an added config needs them, so only a change counts
+SELECTING = set("testpaths python_files python_classes python_functions testMatch testRegex roots test.include test.dir "
+                "testDir files specPattern testFiles".split())
+OPTION_VALUE = r"(?![\w-])[\"']?[\s=,]*(\\?[\"'].*?[\"']|.*?(?=\s-|[\"'\n]|$))"
+RUN_MODULE_RE = re.compile(r"(?:\bpython[\d.]*\}?|\bpy|\brun(?:\s+-\S+)*|\bcommit)[\"',\s]*$")  # `python -m x`
 
 
 class Config:
@@ -789,17 +903,34 @@ class Config:
             except (ValueError, AttributeError, TypeError, RecursionError):
                 self.readable, text = False, ""
         src = Source(path, text)
-        self.deselects = Counter((m.group(1), m.group(2).strip()) for m in DESELECT_RE.finditer(src.code))
-        for m in IGNORE_RE.finditer(src.code):
-            end = src.close.get(m.end())
-            end = end + 1 if end else re.compile(r"[,}\n]|$").search(src.masked, m.end()).start()
-            self.deselects[m.group(1), src.text(m.end(), end)] += 1
+        self.deselects = Counter()
+        for files, options, settings in DESELECTORS:
+            if not files.search(os.path.basename(path)):
+                continue
+            for m in re.finditer(r"(?<![\w-])(%s)%s" % ("|".join(options) or "(?!)", OPTION_VALUE), src.code, re.M):
+                if m.group(1) != "-m" or not RUN_MODULE_RE.search(src.code[max(0, m.start() - 80):m.start()]):
+                    self.deselects[m.group(1), m.group(2).strip()] += 1
+            for setting in settings:
+                self._setting(src, setting)
         self.thresholds = {}  # name -> (its numbers, its values that aren't plain numbers)
         for m in COVERAGE_RE.finditer(src.code):
             value = m.group("value").split()[0] if m.group("option") else m.group("value").strip(" ;\t")
             if re.search(r"\d", value):
                 name = (m.group("option") or m.group("name")).replace("_", "-")
                 self.thresholds.setdefault(name, ([], []))[isinstance(_number(value), str)].append(_number(value))
+
+
+    def _setting(self, src, setting):
+        """Count each value of a setting; `test.exclude` is an `exclude` directly in `test: {...}`."""
+        within, _, name = setting.rpartition(".")
+        ends = r"\n(?![ \t]+\S)|$" if src.ext in ("ini", "cfg") else r"[,}\n]|$"
+        for m in re.finditer(r"(?<![\w$.-])%s\b[\"']?\s*[:=]\s*" % name, src.code):
+            around = max((p for p, q in src.close.items() if p < m.start() < q), default=0)
+            if within and not re.search(r"\b%s[\"']?\s*[:=]\s*$" % within, src.code[:around]):
+                continue
+            end = src.close.get(m.end())
+            end = end + 1 if end else re.compile(ends).search(src.masked, m.end()).start()
+            self.deselects[setting, src.text(m.end(), end)] += 1
 
 
 def compare_config(path, old_text, new_text, add):
@@ -810,6 +941,8 @@ def compare_config(path, old_text, new_text, add):
         add("skipped-test", path, "it can't be parsed, so its test scripts and options can't be compared")
         return
     for (option, value) in new.deselects - old.deselects:
+        if old_text is None and option in SELECTING:
+            continue
         add("skipped-test", path, "tests deselected: " + _clip("%s %s" % (option, value), 60))
     for name, script in old.scripts.items():
         if new.scripts.get(name) != script:
@@ -973,13 +1106,25 @@ class Declared:
 # --- scan --------------------------------------------------------------------
 
 def changed_files(repo, old, new):
-    """[(path, status, old blob, new blob)] of the files git says changed."""
+    """[(path, status, (old mode, blob), (new mode, blob))] of the files git says changed."""
     parts = git(repo, "diff", "--raw", "-z", "--no-abbrev", "--no-renames", old, new).split("\0")
     out = []
     for info, path in zip(parts[::2], parts[1::2]):
-        _, _, was, now, status = info.lstrip(":").split()
-        out.append((path, status[0], was, now))
+        old_mode, new_mode, was, now, status = info.lstrip(":").split()
+        out.append((path, status[0], (old_mode, was), (new_mode, now)))
     return out
+
+
+def read_blob(repo, path, entry):
+    """A file's bytes, None when there is no such file, or no bytes for a submodule."""
+    mode, blob = entry
+    if blob == NULL_BLOB or mode == SUBMODULE:
+        return None if blob == NULL_BLOB else b""
+    try:
+        return git_bytes(repo, "cat-file", "blob", blob)
+    except TamperError:
+        raise TamperError("can't read %s (blob %s), so its tests can't be checked; run `git fsck` to find what is "
+                          "missing, then `git fetch --refetch` to restore it" % (path, blob))
 
 
 def scan(repo, base, head="HEAD", approval=None, amendments=(), docs_root=None, test_changes=None,
@@ -1035,12 +1180,11 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), docs_root=None, 
             add("diff-hidden", path, ".gitattributes changed: it can hide diffs from review")
         if not (is_test or is_config or is_plan):
             continue
-        old_raw, new_raw = (git_bytes(repo, "cat-file", "blob", blob, check=False) if blob != NULL_BLOB else None
-                            for blob in (was, now))
+        old_raw, new_raw = read_blob(repo, path, was), read_blob(repo, path, now)
         old, new = (None if raw is None else _as_text(raw) for raw in (old_raw, new_raw))
         if (is_test or is_config) and old is not None and new is not None and (
-                status == "T" or was == now or b"\0" in old_raw + new_raw):
-            add("diff-hidden", path, "changed with no readable diff (binary, mode or type)")
+                status == "T" or was[1] == now[1] or SUBMODULE in (was[0], now[0]) or b"\0" in old_raw + new_raw):
+            add("diff-hidden", path, "changed with no readable diff (binary, mode, type or submodule)")
         if is_test and new is None:
             ok = declared.file_deleted(path) or (language(path) is None and declared.any_for(path))
             for i in range(max(1, len(Source(path, old or "").tests))):

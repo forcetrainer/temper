@@ -323,6 +323,16 @@ class PRBodyTests(unittest.TestCase):
             self.scan_event(r, 1, [])
             self.assertEqual(self.tamper_lines(r), [])
 
+    def test_a_task_scan_after_the_final_scan_decides_whether_a_flag_is_open(self):
+        edit = {"kind": "edited-assertion", "path": "tests/test_a.py", "test": "test_x"}
+        with RunRepo() as r:
+            self.scan_event(r, 1, [edit], "the spec changed it")
+            self.scan_event(r, "final", [edit], "still right")
+            self.scan_event(r, 1, [edit])  # scanned again, not accepted again
+            lines = self.tamper_lines(r)
+            self.assertEqual(len(lines), 1, lines)
+            self.assertIn("(final review, task 1, open; accepted before: still right):**", lines[0])
+
     def test_entries_added_after_the_first_pin_are_listed_by_name(self):
         def amend(r, entries, why):
             text = PLAN.replace("- **Tier:**", "- **Test changes:**\n%s\n- **Subset:** the suite is slow\n- **Tier:**"
