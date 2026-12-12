@@ -47,11 +47,11 @@ If the code has no spec yet, temper first writes a short **"as built"** descript
 2. **A second agent looks for gaps.** Its only job is to find what your request leaves unclear. Agents tend to guess rather than ask ([evidence](evidence/clarifying-questions.md)), so this step catches the guesses before they're built.
 3. **It asks only what only you can decide.** You get one round of questions, each with a recommended answer you can simply accept. Anything it can look up, it looks up. Say **"grill me"** if your idea is still forming and you want to be interviewed properly.
 4. **It plays back what it understood,** with *what you decided* listed separately from *what it's assuming*. A wrong assumption costs you one sentence to fix here, and a rebuild later.
-5. **It writes the spec,** the agreed description of what "done" means, and another agent checks it for gaps: what happens if something fails, times out, or meets existing data? Anything that's your call goes on the list for the next step.
+5. **It writes the spec,** the agreed description of what "done" means. It ends with a short **finish line**, two lists: what the change **must do**, and what it **may miss**. Another agent checks it for gaps: what happens if something fails, times out, or meets existing data? Anything that's your call goes on the list for the next step.
 
 ## 4. ✋ You approve the spec
 
-This is your first decision point. You approve the reviewed spec, plus any open questions and any issues it proposes to close or file.
+This is your first decision point. You approve the reviewed spec and its finish line, plus any open questions and any issues it proposes to close or file.
 
 Don't want to read the whole spec? Ask **"explain this simply"** at any point.
 
@@ -66,7 +66,7 @@ Temper does the building on its own branch, named `temper/pr-<run id>`, so your 
 Then, for each task:
 - **One agent builds it** and writes tests that prove it works.
 - **A different agent reviews it.** It never reviews its own work ([evidence](evidence/independent-review.md)), and every problem it reports must point to the exact code and explain what goes wrong.
-- **Real problems are fixed.** Style and test-polish suggestions are saved for the PR instead of holding up the work.
+- **Problems that matter are fixed.** A problem matters when it breaks something the change must do, makes things worse than before, or could do real harm in normal use. Security problems always matter. The rest are listed on the PR, each with the reviewer's reason, instead of holding up the work.
 - **Tasks run one at a time,** in the run checkout. Only when two tasks are clearly independent (no dependency between them, no shared files) may a few build side by side, each in its own copy of the code ([evidence](evidence/parallel-execution.md)).
 
 ## 6. Final check
@@ -75,6 +75,8 @@ The whole change is checked once more, as one piece, because problems hide in th
 - a security review of anything sensitive ([evidence](evidence/security-pass.md));
 - the full test suite, and your project's CI commands if it has them;
 - a scan for tests that were weakened or skipped ([evidence](evidence/test-gaming.md)).
+
+What matters is fixed and checked again. After two rounds of this on a pull request, counted across all the work on it, temper stops if something that matters is still open. It shows you what is open and how much the code has grown since the first check, and recommends one of three choices: **ship it** (what is open leads the PR), **cut it down** (remove or simplify the part that keeps failing), or **rethink it** (change the spec). You can also ask for one more round of fixes.
 
 The spec is then updated with anything settled during the build. It's never rewritten to match what got built: if the two disagree, that's a problem reported to you.
 
@@ -89,14 +91,14 @@ This is your second decision point. Temper opens the pull request and never merg
 **It stops and waits for you only when:**
 1. something can't be undone, or reaches outside the project;
 2. there's a real choice between paths that changes what you'd see, and no test can settle it;
-3. it hits a limit, such as a problem it couldn't fix in two tries that blocks the next task;
+3. it hits a limit: something that matters is still open after two final checks, a problem it couldn't fix in two tries blocks every task left, or no separate reviewer can start;
 4. its environment is broken in a way it can't fix. It tells you the exact command to run.
 
 **It alerts you without stopping** when something needs a person *now*: a leaked password to change, say. The work carries on, and the alert leads the PR.
 
 **Security problems it finds are fixed,** including in older code, and shown at the top of the PR. A fix that would change how people use the product (tightening who can see what, for example) is your choice and comes to you as a real fork.
 
-**Nothing written during this work is left for later.** If it's a real problem in new code, it gets fixed ([evidence](evidence/deferrals.md)). The only things filed as issues are real problems in older code outside this change, and things only you can do.
+**Nothing written during this work is left for later.** If it's a problem that matters in new code, it gets fixed, unless you choose to ship with it open ([evidence](evidence/deferrals.md)). The only things filed as issues are problems that matter in older code outside this change, and things only you can do.
 
 **Changing your mind mid-build is fine.** Say so. Temper tells you whether it's treating what you said as a clarification (it logs it and carries on) or as a change to the spec (it pauses, shows you the amendment, and re-plans).
 
@@ -108,7 +110,7 @@ The PR is ordered so you can tell within seconds whether it needs a close look:
 2. **Needs your attention:** anything blocked, anything only you can do, security fixes outside the plan, changes to sensitive areas, and anything it couldn't check. **If this section is empty, you know at a glance.**
 3. **Decisions made on your behalf,** each with its reason.
 4. **Spec changes since you approved it.**
-5. **Suggestions** (collapsed): style and test polish. Say "fix these" if you want them done.
+5. **Suggestions** (collapsed): problems the reviewers judged don't matter, each with the reason, and ones whose evidence didn't check out. Say "fix these" if you want them done.
 6. **Follow-up work filed as issues,** with links.
 7. **Run summary:** models used, time, cost, stops, and a link to the local run record.
 

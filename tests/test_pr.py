@@ -79,7 +79,8 @@ PLAN = """# Plan: fixture
 SPEC = "# alpha\n\n**Owns:** alpha. **Paths:** `one.txt`.\n\n## AL1. One\n\nOne is written.\n"
 
 VALID = {"findings": [{"location": "one.txt:1", "evidence": {"quote": "one", "trigger": "always"},
-                       "effect": "style", "severity": "low", "summary": "nit", "security": False,
+                       "effect": "style", "severity": "low", "summary": "nit", "matters": "no",
+                       "reason": "only wording", "security": False,
                        "human_action": False, "breaks_relied_behaviour": False}]}
 
 
@@ -363,6 +364,39 @@ class FollowUpBodyTests(unittest.TestCase):
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("kept the old flag name", proc.stdout)
+
+    def test_advisory_findings_show_the_reason_also_for_a_compacted_run(self):
+        with RunRepo() as r:
+            r.finish_one()
+            nit = VALID["findings"][0]
+            made_up = dict(nit, summary="made up", matters="must-do", reason="it crashes",
+                           evidence={"quote": "nowhere in this file", "trigger": "always"})
+            tr.dispose_review(r.repo, r.run, "final", {"findings": [nit, made_up]})
+            rows = ("- `one.txt:1`: nit (only wording)", "- `one.txt:1`: made up (unverified evidence)")
+            body = section(r.body({"advisory": [{"location": "s.md:1", "summary": "vague", "reason": "clear enough"}]}), 5)
+            for row in rows + ("- `s.md:1`: vague (clear enough)",):
+                self.assertIn(row, body)
+            tr.end_run(r.repo, r.run, "pr-open", pr=7)
+            temper_record.compact_run(r.run, cwd=r.repo)
+            follow = temper_record.new_run("fixture-follow", cwd=r.repo)
+            plan = os.path.join(r.repo, ".temper", "plan-%s.md" % follow)
+            write(plan, PLAN)
+            tr.init_run(r.repo, follow, plan, gear=2)
+            body = section(tp.render(follow, {}, r.repo, earlier=[r.run]), 5)
+            for row in rows:
+                self.assertIn(row, body)
+
+    def test_render_refuses_while_a_final_finding_needs_a_fix_unless_the_user_ships(self):
+        with RunRepo() as r:
+            r.finish_one()
+            bug = dict(VALID["findings"][0], summary="bug", matters="worse", reason="it worked before")
+            tr.dispose_review(r.repo, r.run, "final", {"findings": [bug]})
+            with self.assertRaises(tp.PRError) as cm:
+                r.body()
+            self.assertIn("bug (one.txt:1)", str(cm.exception))
+            self.assertIn("final-round %s" % r.run, str(cm.exception))
+            tr.final_round(r.repo, r.run, answer="ship", recommended="ship")
+            self.assertIn("**Blocker:** bug (one.txt:1)", section(r.body(), 2).replace("\\", ""))
 
     def test_earlier_runs_are_ordered_missing_ones_noted_and_resolved_blockers_dropped(self):
         with RunRepo() as r:

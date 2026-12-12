@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Evidence gate and disposition for reviewer verdicts (review spec RV3, RV4).
 
-The reviewer's labels don't decide what happens to a finding; this script does.
+The reviewer judges whether a finding matters; this script decides what happens to it.
 For each finding in a verdict it:
 
 1. runs the evidence gate (RV3): the file exists, the line is in range, and the
@@ -9,9 +9,10 @@ For each finding in a verdict it:
    normalised);
 2. applies the disposition table (RV4), first match wins, in table order:
    evidence gate -> human_action (alert, then the rows below) -> security and
-   breaks_relied_behaviour (fork) -> security (fix) -> effect test-quality,
-   style or rule (advisory) -> effect behaviour by location (fix on the branch,
-   fix as a ruling in older code inside the plan's area, defer outside it);
+   breaks_relied_behaviour (fork) -> security (fix) -> doesn't matter
+   (advisory) -> matters, by location (fix on the branch, fix as a ruling in
+   older code inside the plan's area, defer outside it). Effect and severity
+   only describe a finding;
 3. tracks finding identity across review rounds (file plus a hash of the
    summary) in a round-state JSON file the caller passes. A finding is resolved
    only when a later review no longer reports it.
@@ -424,14 +425,13 @@ def _rows_after_alert(finding, where):
         if where == WHERE_OUTSIDE:
             return FIX, "security problem: fix; outside the plan, listed under security fixes outside the plan"
         return FIX, "security problem: fix"
-    if finding["effect"] in ("test-quality", "style", "rule"):
-        return ADVISORY, "effect %s without security: advisory" % finding["effect"]
-    # effect == behaviour
+    if finding["matters"] == "no":
+        return ADVISORY, "doesn't matter: advisory"
     if where == WHERE_BRANCH:
-        return FIX, "behaviour defect in a file created or changed on this branch: fix (never deferred)"
+        return FIX, "matters, in a file created or changed on this branch: fix (never deferred)"
     if where == WHERE_PLAN_AREA:
-        return FIX_RULING, "behaviour defect in older code inside the plan's area: fix, as a ruling"
-    return DEFER, "behaviour defect in older code outside the plan's area: defer, file an issue (FL12)"
+        return FIX_RULING, "matters, in older code inside the plan's area: fix, as a ruling"
+    return DEFER, "matters, in older code outside the plan's area: defer, file an issue (FL12)"
 
 
 def dispose_finding(view, finding, area):
@@ -453,6 +453,8 @@ def dispose_finding(view, finding, area):
         "summary": finding["summary"],
         "effect": finding["effect"],
         "severity": finding["severity"],
+        "matters": finding["matters"],
+        "reason": finding["reason"],
         "security": finding["security"],
         "human_action": finding["human_action"],
         "breaks_relied_behaviour": finding["breaks_relied_behaviour"],
@@ -741,7 +743,7 @@ def dispose(verdict, repo, base, area=(), state_path=None, defer=()):
             )
         if rec["outcome"] != DEFER:
             raise DisposeError(
-                "cannot defer %s: deferral is allowed only for behaviour defects in older code outside the "
+                "cannot defer %s: deferral is allowed only for defects that matter in older code outside the "
                 "plan's area, and this finding's outcome is %s (RV4); remove --defer %s" % (fid, rec["outcome"], fid)
             )
     resolved = _update_state(state, records)

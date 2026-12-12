@@ -46,13 +46,16 @@ NEW_TEXT = "def feature(items):\n    # new on the branch\n    return items[0]\n"
 
 
 def finding(location, quote, effect="behaviour", summary="something is wrong", severity="medium",
-            security=False, human_action=False, breaks=False, trigger="when called with 0"):
+            security=False, human_action=False, breaks=False, trigger="when called with 0",
+            matters="must-do", reason="the spec promises it"):
     return {
         "location": location,
         "evidence": {"quote": quote, "trigger": trigger},
         "effect": effect,
         "severity": severity,
         "summary": summary,
+        "matters": matters,
+        "reason": reason,
         "security": security,
         "human_action": human_action,
         "breaks_relied_behaviour": breaks,
@@ -141,7 +144,7 @@ class HumanActionTest(DisposeTestBase):
         self.assertEqual(out["alerts"], [d["id"]])
 
     def test_alert_then_advisory(self):
-        _, d = self.one(finding(OLD_OUTSIDE + ":1", "def run(x):", effect="style", human_action=True))
+        _, d = self.one(finding(OLD_OUTSIDE + ":1", "def run(x):", matters="no", human_action=True))
         self.assertEqual(d["disposition"], "alert")
         self.assertEqual(d["follow_on"], "advisory")
 
@@ -191,22 +194,51 @@ class SecurityFixTest(DisposeTestBase):
             self.run_dispose(f, defer=[fid])
 
 
-class AdvisoryEffectTest(DisposeTestBase):
-    """Row 5: test-quality, style, rule without security -> advisory."""
+EFFECTS = ("behaviour", "test-quality", "style", "rule")
 
-    def test_non_behaviour_effects_are_advisory_everywhere(self):
-        for effect in ("test-quality", "style", "rule"):
+
+class DoesntMatterTest(DisposeTestBase):
+    """Row 5: doesn't matter -> advisory, whatever the effect, severity or location."""
+
+    def test_no_is_advisory_everywhere(self):
+        for effect in EFFECTS:
             for loc, quote in ((BRANCH_FILE + ":3", "return items[0]"),
                                (OLD_IN_AREA + ":1", "def run(x):"),
                                (OLD_OUTSIDE + ":1", "def run(x):")):
                 with self.subTest(effect=effect, loc=loc):
-                    _, d = self.one(finding(loc, quote, effect=effect))
+                    _, d = self.one(finding(loc, quote, effect=effect, severity="high", matters="no",
+                                            reason="never reached in normal use"))
                     self.assertEqual(d["disposition"], "advisory")
                     self.assertFalse(d["unverified"])
+                    self.assertEqual((d["matters"], d["reason"]), ("no", "never reached in normal use"))
+
+    def test_security_is_fixed_even_when_marked_no(self):
+        _, d = self.one(finding(BRANCH_FILE + ":3", "return items[0]", matters="no", security=True))
+        self.assertEqual(d["disposition"], "fix")
+        _, d = self.one(finding(BRANCH_FILE + ":3", "return items[0]", matters="no", security=True, breaks=True))
+        self.assertEqual(d["disposition"], "fork")
+
+    def test_the_evidence_gate_comes_before_matters(self):
+        _, d = self.one(finding(BRANCH_FILE + ":3", "not in the file at all", matters="must-do"))
+        self.assertEqual((d["disposition"], d["unverified"]), ("advisory", True))
+
+
+class MattersByLocationTest(DisposeTestBase):
+    """Rows 6 to 8: what matters goes by location only, whatever the effect or severity."""
+
+    def test_every_effect_that_matters_goes_by_location(self):
+        for effect in EFFECTS:
+            for matters in ("must-do", "worse", "harm"):
+                for loc, quote, want in ((BRANCH_FILE + ":3", "return items[0]", "fix"),
+                                         (OLD_IN_AREA + ":1", "def run(x):", "fix-ruling"),
+                                         (OLD_OUTSIDE + ":1", "def run(x):", "defer")):
+                    with self.subTest(effect=effect, matters=matters, loc=loc):
+                        _, d = self.one(finding(loc, quote, effect=effect, severity="low", matters=matters))
+                        self.assertEqual(d["disposition"], want)
 
 
 class BehaviourOnBranchTest(DisposeTestBase):
-    """Row 6: behaviour in a file created or changed on the branch -> fix, never deferred."""
+    """Row 6: what matters in a file created or changed on the branch -> fix, never deferred."""
 
     def test_new_file_on_branch_is_fix(self):
         _, d = self.one(finding(BRANCH_FILE + ":3", "return items[0]"))
@@ -253,7 +285,7 @@ class BehaviourOnBranchTest(DisposeTestBase):
 
 
 class BehaviourOlderCodeTest(DisposeTestBase):
-    """Rows 7 and 8: older code inside the plan's area -> fix as ruling; outside -> defer."""
+    """Rows 7 and 8: what matters in older code inside the plan's area -> fix as ruling; outside -> defer."""
 
     def test_inside_area_is_fix_ruling(self):
         _, d = self.one(finding(OLD_IN_AREA + ":4", "total += i"))
@@ -376,7 +408,12 @@ class VerdictSchemaTest(DisposeTestBase):
             {"findings": [dict(finding("a.py:1", "x"), security="yes")]},
             {"findings": [dict(finding("a.py:1", "x"), evidence={"quote": "x"})]},
             {"findings": [dict(finding("a.py:1", "x"), disposition="defer")]},
-        ]
+            {"findings": [dict(finding("a.py:1", "x"), matters="maybe")]},
+            {"findings": [dict(finding("a.py:1", "x"), matters=True)]},
+            {"findings": [dict(finding("a.py:1", "x"), reason="")]},
+            {"findings": [dict(finding("a.py:1", "x"), reason="r" * 101)]},
+        ] + [{"findings": [{k: v for k, v in finding("a.py:1", "x").items() if k != gone}]}
+             for gone in ("matters", "reason")]
         for v in bad:
             with self.subTest(v=v):
                 self.assertNotEqual(td.validate_verdict(v), [])

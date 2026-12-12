@@ -768,7 +768,8 @@ class FixRound2Tests(unittest.TestCase):
 
 def _style(loc, quote, summary):
     return {"findings": [{"location": loc, "evidence": {"quote": quote, "trigger": "always"}, "effect": "style",
-                          "severity": "low", "summary": summary, "security": False, "human_action": False,
+                          "severity": "low", "summary": summary, "matters": "no", "reason": "cosmetic",
+                          "security": False, "human_action": False,
                           "breaks_relied_behaviour": False}]}
 
 
@@ -875,7 +876,7 @@ class MergeScopeTests(unittest.TestCase):
 
     def _behaviour(self, loc, quote, summary):
         v = _style(loc, quote, summary)
-        v["findings"][0]["effect"] = "behaviour"
+        v["findings"][0].update(effect="behaviour", matters="must-do", reason="the spec requires it")
         return v
 
     def test_refuses_past_landed_work(self):
@@ -1098,6 +1099,7 @@ class FinalReviewRound1Tests(unittest.TestCase):
             verdict = {"findings": [{"location": "earlier.py:2", "evidence": {"quote": "return None  # bug",
                                                                               "trigger": "always"},
                                      "effect": "behaviour", "severity": "medium", "summary": "f returns None",
+                                     "matters": "must-do", "reason": "the spec requires a value",
                                      "security": False, "human_action": False,
                                      "breaks_relied_behaviour": False}]}
             out = tr.dispose_review(repo, run, "final", verdict, reviewer="main")
@@ -1209,6 +1211,158 @@ class FinalReviewRound1Tests(unittest.TestCase):
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(g(r.repo, "log", "-1", "--format=%s").strip(), 'docs: fix "quoted" $(not run) summary')
+
+
+def _found(summary, loc="f1.txt:1", quote="one", **fields):
+    v = _style(loc, quote, summary)["findings"][0]
+    v.update(matters="must-do", reason="the spec requires it")
+    v.update(fields)
+    return v
+
+
+class FinalRoundTests(unittest.TestCase):
+    """RV7: final review rounds are counted per PR; after round 2 the user decides."""
+
+    def commit(self, r, text):
+        write(os.path.join(r.repo, "f1.txt"), text)
+        return tr.commit_task(r.repo, r.run, "final", "fix", "fix", ["f1.txt"])["sha"]
+
+    def review(self, r, *findings, reviewer="main", run=None):
+        return tr.dispose_review(r.repo, run or r.run, "final", {"findings": list(findings)}, reviewer=reviewer)
+
+    def show(self, r, **kw):
+        return tr.final_round(r.repo, r.run, **kw)
+
+    def two_rounds(self, r, *findings):
+        self.commit(r, "one\n")
+        self.review(r, _found("bug one"))
+        self.commit(r, "one\ntwo\n")
+        self.review(r, *findings)
+
+    def test_a_round_is_one_commit_however_many_reviewers_ran(self):
+        with Run([simple(1)]) as r:
+            self.assertEqual(self.show(r)["rounds"], 0)
+            self.commit(r, "one\n")
+            for reviewer in tr.FINAL_REVIEWERS:
+                self.review(r, _found("bug one"), reviewer=reviewer)
+            out = self.show(r)
+            self.assertEqual((out["rounds"], out["open"], out["stop"]), (1, ["bug one (f1.txt:1)"], None))
+            self.review(r, _found("bug one"))  # the same commit again is no new round
+            self.assertEqual(self.show(r)["rounds"], 1)
+            self.commit(r, "one\ntwo\n")  # after round 1 a fix needs nobody's yes
+            self.review(r)
+            self.assertEqual(self.show(r)["rounds"], 2)
+
+    def test_the_stop_waits_for_every_reviewer_and_asks_again_for_a_new_finding(self):
+        with Run([simple(1)]) as r:
+            self.commit(r, "one\n")
+            self.review(r, _found("bug one"))
+            self.review(r, reviewer="security")
+            self.commit(r, "one\ntwo\n")
+            self.review(r, _found("bug one"))
+            out = self.show(r)
+            self.assertEqual((out["rounds"], out["waiting"], out["stop"]), (2, ["security"], None))
+            with self.assertRaises(tr.RunError) as cm:
+                self.show(r, answer="ship", recommended="ship")
+            self.assertIn("security", str(cm.exception))
+            self.review(r, reviewer="security")
+            stop = self.show(r)["stop"]
+            self.assertEqual(stop["options"], ["ship", "cut", "rethink"])
+            self.assertIsNone(self.show(r, answer="ship", recommended="cut", wait=5)["stop"])
+            ev = events(r.repo, r.run, "stop")[-1]
+            self.assertEqual((ev["recommended"], ev["answer"], ev["matched"], ev["wait"]), ("cut", "ship", False, 5))
+            self.assertIn("2 round(s), 1 to fix", ev["condition"])
+            self.assertEqual([e["summary"] for e in events(r.repo, r.run, "blocker")], ["bug one (f1.txt:1)"])
+            self.review(r, reviewer="second-family")  # nothing new: the answer still holds
+            self.assertEqual(self.show(r)["answer"], "ship")
+            self.review(r, _found("bug two"), reviewer="second-family")
+            self.assertTrue(self.show(r)["stop"])
+
+    def test_what_is_deferred_or_advisory_never_stops(self):
+        with Run([simple(1)]) as r:
+            self.two_rounds(r, _found("old problem", "README.md:1", "# throwaway"), _found("nit", matters="no"),
+                            _found("made up", quote="nowhere in this file"))
+            out = self.show(r)
+            self.assertEqual((out["rounds"], out["open"], out["stop"]), (2, [], None))
+
+    def test_a_yes_covers_one_round(self):
+        for answer in ("round", "cut", "rethink"):
+            with self.subTest(answer=answer), Run([simple(1)]) as r:
+                self.two_rounds(r, _found("bug one"))
+                with self.assertRaises(tr.RunError) as cm:
+                    self.commit(r, "one\nthree\n")
+                self.assertIn("final-round %s" % r.run, str(cm.exception))
+                with self.assertRaises(tr.RunError):  # every answer names what was recommended
+                    self.show(r, answer=answer)
+                self.show(r, answer=answer, recommended="cut")
+                self.commit(r, "one\nthree\n")
+                self.review(r, _found("bug one"))
+                self.assertTrue(self.show(r)["stop"])
+                with self.assertRaises(tr.RunError):
+                    self.commit(r, "one\nfour\n")
+                self.show(r, answer="ship", recommended="ship")  # ship is not a yes to another fix
+                with self.assertRaises(tr.RunError):
+                    self.commit(r, "one\nfour\n")
+
+    def test_failed_checks_and_tamper_flags_go_through_the_same_stop(self):
+        with Run([simple(1)], files={"tests/test_a.py": "def test_a():\n    assert 1 == 1\n"}) as r:
+            self.two_rounds(r)
+            self.assertIsNone(self.show(r)["stop"])
+            self.assertEqual(self.show(r, failed=["suite", "audit"])["open"],
+                             ["the full test suite fails", "the dependency audit fails"])
+            self.assertTrue(self.show(r)["stop"])  # remembered until the checks pass or the code changes
+            self.assertIsNone(self.show(r, failed=["none"])["stop"])
+            self.show(r, failed=["ci"])
+            self.show(r, answer="round", recommended="cut")
+            write(os.path.join(r.repo, "tests/test_a.py"), "def test_a():\n    assert 1\n")
+            tr.commit_task(r.repo, r.run, "final", "fix", "weaken", ["tests/test_a.py"])
+            self.assertTrue(tr.tamper_check(r.repo, r.run, "final")["open"])
+            self.assertIsNone(self.show(r)["stop"])  # its review has not run yet
+            self.review(r)
+            out = self.show(r)
+            self.assertEqual((out["rounds"], out["open"]), (3, ["the final tamper scan has open flags"]))
+            self.assertTrue(out["stop"])
+            tr.tamper_ack(r.repo, r.run, "final", "the spec changed it")
+            self.assertIsNone(self.show(r)["stop"])
+
+    def test_the_count_covers_the_prs_other_runs(self):
+        with Run([simple(1)]) as r:
+            gone = "20200101-gone-abcd"
+            old = temper_record.new_run("old", cwd=r.repo)
+            for n, rid in enumerate((gone, old)):
+                write(os.path.join(r.repo, "e%d.txt" % n), "x\n")
+                g(r.repo, "add", "e%d.txt" % n)
+                g(r.repo, "commit", "-q", "-m", "earlier", "--trailer", "Temper-Run: %s" % rid)
+            head = g(r.repo, "rev-parse", "HEAD").strip()
+            # state as the previous temper wrote it: each reviewer's last commit and round, no list of commits
+            write(os.path.join(temper_record.run_dir(old, r.repo), "state.json"), json.dumps(
+                {"run": old, "final_reviews": {"main": {"head": head, "round": 3},
+                                               "security": {"head": head, "round": 1}}}))
+            out = self.show(r)
+            self.assertEqual((out["rounds"], out["uncounted"], out["stop"]), (3, [gone], None))
+            self.assertIsNone(out["growth"]["first_review"])  # its first commit was never recorded
+            write(os.path.join(r.repo, "f1.txt"), "one\n")
+            g(r.repo, "add", "f1.txt")
+            g(r.repo, "commit", "-q", "-m", "follow-up work")
+            self.review(r, _found("bug one"))  # this run's first review: no question asked
+            out = self.show(r)
+            self.assertEqual(out["rounds"], 4)
+            self.assertTrue(out["stop"])
+
+    def test_growth_is_measured_from_the_first_final_review_without_what_the_default_branch_brought(self):
+        with Run([simple(1)]) as r:
+            self.commit(r, "one\ntwo\n")
+            self.review(r, _found("bug one"))
+            g(r.repo, "switch", "-q", "-")
+            write(os.path.join(r.repo, "main.txt"), "from main\n" * 50)
+            g(r.repo, "add", "main.txt")
+            g(r.repo, "commit", "-q", "-m", "main moves on")
+            g(r.repo, "switch", "-q", "run-branch")
+            g(r.repo, "merge", "-q", "--no-edit", "-")
+            write(os.path.join(r.repo, "README.md"), "a\nb\nc\n")
+            tr.commit_task(r.repo, r.run, "final", "fix", "fix", ["README.md"])
+            self.assertEqual(self.show(r)["growth"], {"first_review": {"added": 2, "removed": 0},
+                                                      "now": {"added": 5, "removed": 1}})
 
 
 class FinalReviewRound2Tests(unittest.TestCase):
