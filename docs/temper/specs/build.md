@@ -12,7 +12,7 @@ If the project has no runnable tests, temper asks one question at gate 1 (or at 
 1. One plan per shippable change, at `docs/temper/plans/<date>-<slug>.md`, committed. The plan is **intent**; what happened lives in the run record.
 2. Each task has:
    - **Goal**;
-   - **Spec:** the sections it delivers (`[spec#section]`), which its reviewer checks against;
+   - **Spec:** the sections it delivers (`[spec#section]`), which its reviewer checks against, including the section that holds the finish line ([docs-model](docs-model.md) DM2.6);
    - **Files:** expected paths (informational, not enforced; used to judge whether tasks may run side by side, BU5);
    - **Tests:** behaviours to prove, with expected values from the spec (guidance, not contract items);
    - **Acceptance:** commands in a fenced block, one per line, exit code 0 = pass;

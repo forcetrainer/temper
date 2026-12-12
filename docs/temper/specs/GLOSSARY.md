@@ -1,17 +1,19 @@
 # Glossary
 
-- **Advisory:** a finding shown in the PR but not acted on: test quality, style, or a citation of a rule with no behaviour effect.
+- **Advisory:** a finding shown in the PR but not acted on, because it doesn't matter or its evidence couldn't be verified.
 - **Alert:** an urgent message to the user about something only a human can act on (rotate a leaked credential, say). The run keeps working.
 - **Approval class:** a kind of change the project wants flagged at the PR (e.g. migrations, CI files, new dependencies). Declared in the security file and read from the base branch.
 - **As built:** a spec section describing existing behaviour, taken from the code. It's descriptive, not approved: reviewers use it as context, not rules.
-- **Blocker:** a real defect still open at the review cap, or after a non-converging acceptance loop. It leads the PR.
-- **Deferral:** a real defect deliberately left for later and filed as an issue. Only allowed in older code outside the plan's area.
+- **Blocker:** a defect that matters, still open at a task's review cap, after a non-converging acceptance loop, or when the user chose to ship with it open. It leads the PR.
+- **Deferral:** a defect that matters, deliberately left for later and filed as an issue. Only allowed in older code outside the plan's area.
 - **Evidence (of a finding):** file, line, a snippet quoted from the file on disk, and the trigger (the input or situation that makes it go wrong).
+- **Finish line:** a change's two lists, Must do and May miss, approved at gate 1. Reviewers work from them.
 - **Fork (real):** a choice that passes the ADR bar (hard to reverse, surprising, a real trade-off), can't be settled by any run, and changes what the user would see at the PR.
 - **Gate:** a point where the run waits for the user's approval. Gate 1 is the spec; gate 2 is the PR.
 - **Gear:** the size of the work. 1 is trivial, 2 is a change inside a system that has a spec, 3 is new or architectural.
 - **Gap-finder:** a separate agent that lists what a request leaves unclear, before the user is asked anything.
 - **Live log:** the full per-event record of a running run. Local; deleted when the run ends.
+- **Matters (of a finding):** it breaks a Must do, makes things worse than before the change, or could cause real harm in normal use. Security findings always matter. Other specs also call it a real defect.
 - **Orchestrator:** the top-level session that drives a run. The only role that commits, pushes, or calls `gh`.
 - **Playback:** the statement at the end of design questions listing decisions and assumptions separately. It doesn't wait.
 - **Preflight:** the automatic quick environment check at the start of every build.

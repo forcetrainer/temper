@@ -1,6 +1,6 @@
 # docs-model
 
-**Owns:** living specs, ownership headers, the index, glossary, spec lint, doc-sync, constraints, security file, approval classes, adoption. **Paths:** `scripts/temper_lint.py`, `scripts/temper_memory.py`.
+**Owns:** living specs, finish line, ownership headers, the index, glossary, spec lint, doc-sync, constraints, security file, approval classes, adoption. **Paths:** `scripts/temper_lint.py`, `scripts/temper_memory.py`.
 **Links:** [flow](flow.md), [review](review.md) (security RV9), [harness](harness.md) (setup), [index](index.md) (X1–X5).
 
 ## DM1. Layout (in a user's repo)
@@ -20,6 +20,7 @@ Specs, plans and constraints are committed and tool-neutral: plain markdown abou
 3. Cross-cutting concerns (auth, errors, design tokens…) have their own spec. Other specs link to them and never restate their rules.
 4. Telegraphic style; no history, no plan language, no code beyond interfaces.
 5. **As built** sections are marked `<!-- as-built -->` … `<!-- /as-built -->`. Reviewers and briefs treat them as context, not requirements. An as-built rule becomes a requirement when an approved change edits it and removes the marker.
+6. **Finish line.** Every spec or amendment temper writes has two short lists, in the section that carries the change: **Must do** (the outcomes that make it done, each checkable) and **May miss** (gaps it accepts, or "none named"). Together they are the change's finish line. They are current rules like the rest of the spec: a later change to that behaviour edits them. After gate 1 of a run, its finish line changes only with the user's yes.
 
 ## DM3. Finding the specs for a change
 
