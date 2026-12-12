@@ -1299,6 +1299,56 @@ class FinalRoundTests(unittest.TestCase):
                 self.review(r, reviewer=name)
                 self.assertEqual(self.show(r, absent=[name])["absent"], [])  # it did report
 
+    def test_a_real_fork_is_open_until_it_is_resolved_or_shipped(self):
+        with Run([simple(1)]) as r:
+            self.two_rounds(r, _found("anyone can read it", security=True, breaks_relied_behaviour=True))
+            self.assertEqual(self.show(r)["open"], ["anyone can read it (f1.txt:1)"])
+            self.assertTrue(self.show(r)["stop"])
+            self.show(r, answer="ship", recommended="ship")
+            self.assertEqual([e["summary"] for e in events(r.repo, r.run, "blocker")],
+                             ["anyone can read it (f1.txt:1)"])
+
+    def test_a_ship_covers_one_commit_and_the_reviewers_absent_then(self):
+        with Run([simple(1)], gear=1) as r:
+            self.commit(r, "one\n")
+            self.review(r, _found("bug one", security=True), reviewer="security")
+            self.assertEqual(self.show(r, answer="ship", recommended="ship")["answer"], "ship")
+            write(os.path.join(r.repo, "docs/temper/x.md"), "x\n")
+            tr.commit_task(r.repo, r.run, "docs", "docs", "doc-sync", ["docs/temper/x.md"])
+            self.assertEqual(self.show(r)["answer"], "ship")  # doc-sync needs no final review
+            self.commit(r, "one\ntwo\n")
+            self.assertIsNone(self.show(r)["answer"])
+            self.assertIsNone(self.show(r, absent=["security"])["answer"])
+            self.show(r, answer="ship", recommended="ship")
+            self.assertIn("the security final reviewer could not run on the latest commit",
+                          [e["summary"] for e in events(r.repo, r.run, "blocker")])
+
+    def test_a_reviewer_absent_after_a_yes_asks_again(self):
+        with Run([simple(1)], gear=1) as r:
+            self.commit(r, "one\n")
+            self.review(r, _found("bug one"), reviewer="security")
+            self.commit(r, "one\ntwo\n")
+            self.review(r, _found("bug one"), reviewer="security")
+            self.show(r, answer="round", recommended="cut")
+            self.commit(r, "one\nthree\n")
+            self.assertEqual(self.show(r)["answer"], "round")  # the yes allows the fix commits of its round
+            self.assertTrue(self.show(r, absent=["security"])["stop"])
+            self.show(r, answer="round", recommended="cut")
+            self.commit(r, "one\nfour\n")
+            self.assertTrue(self.show(r, absent=["security"])["stop"])
+
+    def test_a_run_with_no_final_reviewer_can_record_an_answer_at_round_0(self):
+        with Run([simple(1)], gear=1) as r:
+            self.commit(r, "one\n")
+            out = self.show(r, failed=["ci"])
+            self.assertEqual((out["rounds"], out["waiting"], out["open"]), (0, [], ["a CI command fails"]))
+            self.assertEqual(out["growth"], {"now": {"added": 1, "removed": 0}, "first_review": None})
+            self.assertEqual(self.show(r, answer="round", recommended="cut")["answer"], "round")
+            self.commit(r, "one\ntwo\n")
+            self.show(r, failed=["ci"])
+            self.assertEqual(self.show(r, answer="ship", recommended="ship")["answer"], "ship")
+            self.assertEqual([e["summary"] for e in events(r.repo, r.run, "blocker")], ["a CI command fails"])
+
     def test_the_main_reviewer_cannot_be_absent(self):
         with Run([simple(1)]) as r:
             proc = subprocess.run([sys.executable, tr.__file__, "--repo", r.repo, "final-round", r.run, "--absent",

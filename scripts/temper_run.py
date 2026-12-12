@@ -1841,7 +1841,8 @@ def final_state(st):
     trailer on its commits: `heads` and `rounds`; `uncounted` runs (no record here);
     `waiting` final reviewers that have not covered the latest commit, and `absent` ones
     recorded as unable to run on it (never a pass: what they left open stays open); what is `open`
-    and needs a fix, as {key: text}; and the user's `answer`, if it covers all of that."""
+    and needs a fix or the user's decision, as {key: text}; and the user's `answer`, if it
+    covers all of that (its `keys`). A `ship` also covers only the `latest` commit."""
     co, root, run_id = st["checkout"], st["root"], st["run"]
     base = _merge_base(st)
     heads, uncounted = [], [] if base else ["any earlier run (no default branch to compare with)"]
@@ -1874,7 +1875,7 @@ def final_state(st):
             elif state or (name == "main" and st.get("gear") != 1):
                 waiting.append(name)
         open_.update({fid: "%s (%s)" % (e["summary"], e["location"]) for fid, e in state.get("findings", {}).items()
-                      if e["status"] == "open" and e.get("outcome") in ("fix", "fix-ruling")})
+                      if e["status"] == "open" and e.get("outcome") in MERGE_BLOCKING})
     for check, head in (st.get("final_failed") or {}).items():
         if head == latest:
             open_["%s%s@%s" % (CHECK_KEY, check, head)] = "%s fails" % FINAL_CHECKS[check]
@@ -1882,9 +1883,11 @@ def final_state(st):
     if tamper.get("open") and _is_ancestor(co, latest, tamper["head"]):
         open_["%stamper@%s" % (CHECK_KEY, latest)] = "the final tamper scan has open flags"
     said = st.get("final_answer") or {}
-    covers = said.get("rounds") == len(heads) and set(open_) <= set(said.get("open", []))
+    keys = [*open_, *("absent:%s@%s" % (name, latest) for name in absent)]
+    covers = (said.get("rounds") == len(heads) and set(keys) <= set(said.get("open", []))
+              and (said["answer"] != "ship" or said.get("commit") == latest))
     return {"heads": heads, "rounds": len(heads), "uncounted": uncounted, "waiting": waiting, "absent": absent,
-            "open": open_, "answer": said["answer"] if covers else None}
+            "latest": latest, "keys": keys, "open": open_, "answer": said["answer"] if covers else None}
 
 
 def _pr_lines(st, head):
@@ -1935,7 +1938,7 @@ def final_round(cwd, run_id, failed=(), answer=None, recommended=None, wait=None
             event = {"ev": "stop", "condition": condition, "recommended": recommended, "answer": answer,
                      "matched": answer == recommended}
             _ev(st, event if wait is None else dict(event, wait=wait), now)
-            st["final_answer"] = {"answer": answer, "rounds": rounds, "open": sorted(open_)}
+            st["final_answer"] = {"answer": answer, "rounds": rounds, "commit": final["latest"], "open": final["keys"]}
             final["answer"] = answer
         stop = None
         if open_ and rounds >= MAX_FINAL_ROUNDS and not final["waiting"] and not final["answer"]:

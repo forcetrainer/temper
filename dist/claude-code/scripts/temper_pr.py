@@ -359,7 +359,7 @@ def _open_behind_blocker(run, task):
     st = _dispose_states(run).get("dispose-%s.json" % task, {})
     return {e.get("base_id") for e in st.get("findings", {}).values()
             if isinstance(e, dict) and e.get("status") == "open" and e.get("base_id")
-            and e.get("outcome") in ("fix", "fix-ruling")}
+            and e.get("outcome") in temper_run.MERGE_BLOCKING}
 
 
 def _attention(run, inp, resolved_later=None, security=()):

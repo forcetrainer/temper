@@ -248,7 +248,7 @@ class MainSkillTest(unittest.TestCase):
         build = read(SRC, "skills", "temper", "build.md")
         final = build[build.index("## 5. Final review"):build.index("## 6. Doc-sync")]
         for phrase in ("final-round <run>", "**ship it** (`ship`)", "**cut it down** (`cut`)",
-                       "**rethink it** (`rethink`)", "show the growth", "Every yes covers one round"):
+                       "**rethink it** (`rethink`)", "show the growth", "Every yes covers one round", "When a check still fails after two, ask the user"):
             self.assertIn(phrase, final)
         self.assertNotIn("at most 2 rounds", final)
 

@@ -391,6 +391,24 @@ class FollowUpBodyTests(unittest.TestCase):
             for row in rows:
                 self.assertIn(row, body)
 
+    def test_an_earlier_blocker_stays_while_a_real_fork_behind_it_is_open(self):
+        with RunRepo() as r:
+            tr.start_task(r.repo, r.run, 1)
+            tr.block_task(r.repo, r.run, 1, "review cap")
+            follow = temper_record.new_run("fixture-follow", cwd=r.repo)
+            plan = os.path.join(r.repo, ".temper", "plan-%s.md" % follow)
+            write(plan, PLAN)
+            tr.init_run(r.repo, follow, plan, gear=2)
+
+            def state(run, name, status, *ids):
+                write(os.path.join(temper_record.run_dir(run, r.repo), name), json.dumps({"findings": {
+                    i: {"base_id": i, "status": status, "outcome": i} for i in ids}}))
+            state(r.run, "dispose-1.json", "open", "fix", "fork")
+            state(follow, "dispose-final-main.json", "resolved", "fix")
+            self.assertIn("Blocker (task 1)", section(tp.render(follow, {}, r.repo, earlier=[r.run]), 2))
+            state(follow, "dispose-final-main.json", "resolved", "fix", "fork")
+            self.assertNotIn("Blocker (task 1)", section(tp.render(follow, {}, r.repo, earlier=[r.run]), 2))
+
     def test_render_refuses_while_a_final_finding_needs_a_fix_unless_the_user_ships(self):
         with RunRepo() as r:
             r.finish_one()
@@ -649,6 +667,19 @@ class FinalCoverageTests(unittest.TestCase):
             with self.assertRaises(tp.PRError) as cm:
                 r.body()
             self.assertIn("security final reviewer", str(cm.exception))
+
+    def test_an_unresolved_real_fork_is_refused_then_leads_the_pr_when_shipped(self):
+        with GatedRunRepo() as r:
+            r.finish_one()
+            self.final_review(r)
+            fork = dict(VALID["findings"][0], summary="anyone can read it", matters="harm", security=True,
+                        breaks_relied_behaviour=True)
+            tr.dispose_review(r.repo, r.run, "final", {"findings": [fork]}, reviewer="security")
+            with self.assertRaises(tp.PRError) as cm:
+                r.body()
+            self.assertIn("anyone can read it", str(cm.exception))
+            tr.final_round(r.repo, r.run, answer="ship", recommended="ship")
+            self.assertIn("**Blocker:** anyone can read it", section(r.body(), 2))
 
     def test_shipping_without_a_reviewer_that_could_not_run_renders_and_names_it(self):
         with GatedRunRepo() as r:
