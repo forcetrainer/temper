@@ -109,12 +109,12 @@ No spec, no gates, no reviewer. A branch named `spike/<run id>`, marked not for 
 
 The orchestrator pushes and opens the PR; it never merges (X3). The "explain in plain terms?" offer applies here too (FL6.2). Body, in order:
 1. **What changed, and how to try it,** in plain terms.
-2. **Needs your attention:** blockers; alerts; tamper flags left open, undeclared or on a precise check, and Test changes and **Subset:** lines added mid-run ([review](review.md) RV8.4); security fixes outside the plan; approval-class and sensitive-path flags; the unverified checklist. When empty, it says "Nothing needs your attention."
+2. **Needs your attention:** blockers; alerts; tamper flags, open or accepted, and Test changes and **Subset:** lines added mid-run ([review](review.md) RV8.5); security fixes outside the plan; approval-class and sensitive-path flags; the unverified checklist. When empty, it says "Nothing needs your attention."
 3. **Decisions** (rulings).
 4. **Spec changes** since approval.
 5. **Advisory findings** (collapsed).
 6. **Deferred work:** issues filed or staged.
-7. **Run summary:** gear, tiers and resolved models, wall and machine time, tokens, stops, the tamper summary line (RV8.4), and the local run-record path.
+7. **Run summary:** gear, tiers and resolved models, wall and machine time, tokens, stops, the tamper summary line (RV8.5), and the local run-record path.
 
 If the push or PR creation can't be done, the run ends with the branch committed locally and the exact commands to push and open the PR, with the body saved to a file.
 

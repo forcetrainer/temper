@@ -22,7 +22,7 @@
 - **Side-by-side worker:** an optional worker that builds a task in its own throwaway worktree while another task is in progress; its result still goes through the task loop one task at a time ([build](build.md) BU5).
 - **Spike:** an experiment with no spec or gates, on a branch marked not for merge.
 - **Stop:** the run waiting on the user. Only for the four conditions on the stop list.
-- **Tamper scan:** the script that flags test changes that could hide a problem. Its precise checks (spec or acceptance edits, skips, loosened thresholds, hidden diffs, changes to shared test code) always flag; deleted and rewritten tests flag only when the plan didn't declare them.
+- **Tamper scan:** the script that flags test changes that could hide a problem. Its precise checks (spec or acceptance edits, skips, loosened thresholds, hidden diffs, changed test scripts, changes to shared test code, test files it can't read) always flag; deleted and rewritten tests flag only when the plan didn't declare them.
 - **Test changes:** a plan task's list of existing tests it expects to delete or rewrite. Changes outside it are tamper flags.
 - **Tier:** a task's model strength: trivial, standard or complex.
 - **Worker:** the subagent that builds a task. It never commits or touches git.
