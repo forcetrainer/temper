@@ -449,6 +449,7 @@ class RunStartTests(unittest.TestCase):
 def _verdict(location, quote, effect="behaviour", human=False, security=False, breaks=False, summary=None):
     return {"findings": [{"location": location, "evidence": {"quote": quote, "trigger": "any call"},
                           "effect": effect, "severity": "high", "summary": summary or "returns the wrong value",
+                          "matters": "must-do", "reason": "the spec requires it",
                           "security": security, "human_action": human, "breaks_relied_behaviour": breaks}]}
 
 

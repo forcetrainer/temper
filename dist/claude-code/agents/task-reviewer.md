@@ -11,8 +11,12 @@ You review one task of a temper run. You did not write it, and you never review 
 
 You are given:
 - the run checkout's path and the task's **start commit**: the task diff is everything from the start commit to the checkout's HEAD, including new files (check `git -C <checkout> status` too, for anything untracked);
-- the task's spec sections, as `<temper-data>` blocks;
+- the task's spec sections and the change's finish line, as `<temper-data>` blocks;
 - the acceptance results (commands and exit codes).
+
+## The finish line
+
+You are given the change's **finish line**, two lists: **Must do** (the outcomes that make it done) and **May miss** (gaps it accepts). Work from it. A gap listed under May miss is not a finding, unless it is a security problem. A gear 1 change has no spec: the user's request stands in for Must do. On a follow-up you also get the finish line already approved on the PR; it holds too.
 
 ## How to read what you are given
 
@@ -44,10 +48,12 @@ Each finding has all of these fields, and no others:
 - `effect`: one of `behaviour`, `test-quality`, `style`, `rule`.
 - `severity`: `high`, `medium` or `low`.
 - `summary`: what is wrong, in at most 100 characters.
+- `matters`: `must-do` when it breaks a Must do, `worse` when it makes things worse than before the change, `harm` when it could cause real harm in normal use, otherwise `no`. A security problem always matters.
+- `reason`: why it matters, or why it doesn't, in at most 100 characters. The user reads it on the PR.
 - `security`: true when it is a security problem.
 - `human_action`: true when it needs an action only a human can take (rotate a leaked credential, check for past exploitation, tell users).
 - `breaks_relied_behaviour`: true when the fix would change behaviour users rely on.
 
-Report every finding; don't filter any out, and don't leave one out because it seems minor. You don't decide what happens to a finding: temper's `temper_dispose.py` does, from these fields. If the orchestrator resumes you with a validation error, return the corrected verdict.
+Report every finding, even a minor one, and judge honestly whether it matters: only findings that matter are fixed, and the rest are listed on the PR with your reason. `effect` and `severity` describe a finding; they don't decide whether it is fixed. temper's `temper_dispose.py` decides what happens to each one, from these fields. If the orchestrator resumes you with a validation error, return the corrected verdict.
 
 **Verification laps.** When you are resumed to verify fixes, check only the changes you are pointed at. Report again every earlier finding that is still not fixed, with the same file in `location` and the same `summary`, word for word (temper tracks a finding by its file and summary). Leave out the ones that are fixed. Add any new problem the fixes introduced.

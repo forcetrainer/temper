@@ -43,6 +43,11 @@ CLI (run from inside the run checkout; every command prints JSON):
                                               accept open tamper flags (a ruling); else they block finish
   temper_run.py dispose <run> <task|final|merge> --verdict FILE [--area GLOB ...] [--defer ID ...]
                 [--reviewer main|security|second-family] [--merge SHA]
+  temper_run.py final-round <run> [--failed suite|ci|audit|none ...] [--absent security|second-family ...]
+                [--answer ship|cut|rethink|round --recommended ship|cut|rethink [--wait SECS]]
+                                              the PR's final review rounds, what is open, how much the
+                                              PR has grown, and the stop after round 2 (RV7); with
+                                              --answer, records what the user chose for one round
   temper_run.py amend-plan <run> --plan P --ruling TEXT [--summary TEXT]
                                               re-pin the run's plan (the copy accept, next and
                                               start read) and record plan.amend and the ruling
@@ -89,7 +94,8 @@ try:
 except ImportError:  # Windows: single orchestrator assumed
     fcntl = None
 
-MAX_REVIEW_ROUNDS = 2          # BU4.1
+MAX_REVIEW_ROUNDS = 2          # BU4.1, per task
+MAX_FINAL_ROUNDS = 2           # RV7, per PR: after these the user decides
 MAX_DISPATCH_FAILURES = 2      # BU4.4: one fresh retry, then a blocker
 DEFAULT_TIMEOUT = 30 * 60      # BU4.4
 
@@ -833,6 +839,11 @@ def commit_task(cwd, run_id, task, kind, subject, paths, round_=None, fixes_run=
         else:
             _check_checkout(st)
             where = st["checkout"]
+        if tag == "final":  # RV7: after round 2, each further round needs the user's yes
+            final = final_state(st)
+            if final["rounds"] >= MAX_FINAL_ROUNDS and final["answer"] in (None, "ship"):
+                raise RunError("the PR has had %d final review rounds, so another fix needs the user's yes; %s, "
+                               "then commit" % (final["rounds"], ASK_FIX % run_id))
         paths = _check_paths(where, paths)
         if tag == "docs" and st.get("tamper_gate"):
             # Doc-sync lands after final review: docs only, under the approved docs_root. On for
@@ -1297,8 +1308,8 @@ def status(cwd, run_id):
             }
 
 
-def _merge_base(st, remote=None):
-    """merge-base(<remote>/<default branch>, HEAD) in the run checkout: the remote's
+def _merge_base(st, remote=None, commit="HEAD"):
+    """merge-base(<remote>/<default branch>, commit) in the run checkout: the remote's
     default (its HEAD, else main or master), else a local default branch. None when
     there is no default branch to meet."""
     co = st["checkout"]
@@ -1314,7 +1325,7 @@ def _merge_base(st, remote=None):
     refs += ["refs/heads/%s" % n for n in sorted(_default_branches(co)) if n != st["branch"]]
     for ref in refs:
         if _git(co, "rev-parse", "--verify", "-q", ref + "^{commit}", check=False).returncode == 0:
-            mb = _out(co, "merge-base", ref, "HEAD", check=False)
+            mb = _out(co, "merge-base", ref, commit, check=False)
             if mb:
                 return mb
     return None
@@ -1772,6 +1783,7 @@ def dispose_review(cwd, run_id, task, verdict, area=None, defer=(), now=None, re
             fh.write(json.dumps({"task": tag, "reviewer": reviewer or ("main" if tag == "final" else None),
                                  "round": out["round"], "id": r["id"], "location": r["location"],
                                  "summary": _clip(r["summary"]), "effect": r["effect"], "severity": r["severity"],
+                                 "matters": r["matters"], "reason": _clip(r["reason"]),
                                  "outcome": r["outcome"], "alert": r["disposition"] == temper_dispose.ALERT,
                                  "unverified": r["unverified"], "security": r["security"],
                                  "security_outside_plan": r["security_outside_plan"]}, sort_keys=True) + "\n")
@@ -1792,12 +1804,148 @@ def dispose_review(cwd, run_id, task, verdict, area=None, defer=(), now=None, re
                       **task_field), now)
     if tag == "final":  # the HEAD this reviewer's verdict covers; render checks it (FL13)
         with _locked(cwd, run_id) as st:
+            st["final_heads"] = _final_heads(st) + [head]
             st.setdefault("final_reviews", {})[reviewer or "main"] = {"head": head, "round": out["round"]}
     fix = [r for r in out["dispositions"] if r["outcome"] in (temper_dispose.FIX, temper_dispose.FIX_RULING)]
     out["fix_list"] = [{"id": r["id"], "location": r["location"], "summary": r["summary"]} for r in fix]
     out["open"] = len(fix)
     out["stop"] = stop
     return out
+
+
+# --- final review rounds, counted per PR (RV7) --------------------------------
+
+ASK_FIX = ("show the user what `temper_run.py final-round %s` reports, and record what they choose with "
+           "`--answer ship|cut|rethink|round --recommended <choice>`")
+FINAL_CHECKS = {"suite": "the full test suite", "ci": "a CI command", "audit": "the dependency audit"}
+CHECK_KEY = "check:"  # open items that are not findings
+
+
+def _final_heads(st):
+    """The commits a run's final reviewers covered, oldest first: a round each, once repeats
+    are dropped. State from before `final_heads` has only the last one; a stand-in is added for each earlier round."""
+    if "final_heads" in st:
+        return st["final_heads"]
+    last = max((st.get("final_reviews") or {}).values(), key=lambda r: r["round"], default=None)
+    return ["%s round %d" % (st["run"], n) for n in range(1, last["round"])] + [last["head"]] if last else []
+
+
+def _to_review(st):
+    """The newest commit that needs a final review: doc-sync's `docs` commits don't."""
+    return _out(st["checkout"], "-c", "log.showSignature=false", "log", "-1", "--format=%H", "--invert-grep",
+                "--grep=^Temper-Task: docs$")
+
+
+def final_state(st):
+    """The PR's final review so far, over this run and every run named by a Temper-Run
+    trailer on its commits: `heads` and `rounds`; `uncounted` runs (no record here);
+    `waiting` final reviewers that have not covered the latest commit, and `absent` ones
+    recorded as unable to run on it (never a pass: what they left open stays open); what is `open`
+    and needs a fix or the user's decision, as {key: text}; and the user's `answer`, if it
+    covers all of that (its `keys`). A `ship` also covers only the `latest` commit."""
+    co, root, run_id = st["checkout"], st["root"], st["run"]
+    base = _merge_base(st)
+    heads, uncounted = [], [] if base else ["any earlier run (no default branch to compare with)"]
+    trailers = _out(co, "-c", "log.showSignature=false", "log", "--reverse",
+                    "--format=%(trailers:key=Temper-Run,valueonly)", "%s..HEAD" % (base or _config_base(st)))
+    for rid in dict.fromkeys(trailers.split() + [run_id]):
+        try:
+            other = st
+            if rid != run_id:
+                with open(os.path.join(temper_record.run_dir(rid, root), "state.json"), encoding="utf-8") as fh:
+                    other = json.load(fh)
+            heads += _final_heads(other)
+        except (temper_record.RecordError, OSError, ValueError):
+            uncounted.append(rid)
+    heads = list(dict.fromkeys(heads))
+    latest, waiting, absent, open_ = _to_review(st), [], [], {}
+    for name in FINAL_REVIEWERS:
+        path = os.path.join(_run_dir(root, run_id), "dispose-final-%s.json" % name)
+        state = {}
+        if os.path.exists(path):
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    state = json.load(fh)
+            except (OSError, ValueError) as exc:
+                raise RunError("cannot read %s (%s); delete it and dispose that reviewer's verdict again" % (path, exc))
+        covered = ((st.get("final_reviews") or {}).get(name) or {}).get("head")
+        if not (covered and _is_ancestor(co, latest, covered)):
+            if (st.get("final_absent") or {}).get(name) == latest:
+                absent.append(name)
+            elif state or (name == "main" and st.get("gear") != 1):
+                waiting.append(name)
+        open_.update({fid: "%s (%s)" % (e["summary"], e["location"]) for fid, e in state.get("findings", {}).items()
+                      if e["status"] == "open" and e.get("outcome") in MERGE_BLOCKING})
+    for check, head in (st.get("final_failed") or {}).items():
+        if head == latest:
+            open_["%s%s@%s" % (CHECK_KEY, check, head)] = "%s fails" % FINAL_CHECKS[check]
+    tamper = (st.get("tamper_final") or {}).get("tamper") or {}
+    if tamper.get("open") and _is_ancestor(co, latest, tamper["head"]):
+        open_["%stamper@%s" % (CHECK_KEY, latest)] = "the final tamper scan has open flags"
+    said = st.get("final_answer") or {}
+    keys = [*open_, *("absent:%s@%s" % (name, latest) for name in absent)]
+    covers = (said.get("rounds") == len(heads) and set(keys) <= set(said.get("open", []))
+              and (said["answer"] != "ship" or said.get("commit") == latest))
+    return {"heads": heads, "rounds": len(heads), "uncounted": uncounted, "waiting": waiting, "absent": absent,
+            "latest": latest, "keys": keys, "open": open_, "answer": said["answer"] if covers else None}
+
+
+def _pr_lines(st, head):
+    """Lines the PR adds and removes at `head`, against the default branch it had merged by
+    then; None when that commit isn't known here."""
+    co = st["checkout"]
+    if _git(co, "rev-parse", "-q", "--verify", "%s^{commit}" % head, check=False).returncode != 0:
+        return None
+    rows = [line.split("\t") for line in
+            _out(co, "diff", "--numstat", "-M", *DIFF_FLAGS, _merge_base(st, commit=head) or _config_base(st),
+                 head).splitlines()]
+    return {"added": sum(int(r[0]) for r in rows if r[0] != "-"),
+            "removed": sum(int(r[1]) for r in rows if r[1] != "-")}
+
+
+def final_round(cwd, run_id, failed=(), answer=None, recommended=None, wait=None, now=None, absent=()):
+    """Report RV7's round limit for the PR, or record the user's answer to its stop.
+
+    failed: final checks that failed on this commit (`none`: they pass now); the tamper
+    scan's flags are read from the run. absent: reviewers that can't run on this commit, so
+    the stop doesn't wait for them. An answer covers what is open now and the current
+    round count, so the next review's findings ask again. `ship` makes what is open blockers."""
+    with _locked(cwd, run_id) as st:
+        _check_checkout(st)
+        if failed:
+            st["final_failed"] = {c: _to_review(st) for c in failed if c != "none"}
+        if absent:
+            st["final_absent"] = dict(st.get("final_absent") or {}, **{name: _to_review(st) for name in absent})
+        final = final_state(st)
+        rounds, open_ = final["rounds"], final["open"]
+        now_lines, first = _pr_lines(st, "HEAD"), _pr_lines(st, final["heads"][0]) if rounds else None
+        show = lambda g: "+%(added)d -%(removed)d" % g if g else "not known"  # noqa: E731
+        condition = _clip("final review: %d round(s), %d to fix; PR lines %s, at first review %s"
+                          % (rounds, len(open_), show(now_lines), show(first)))
+        if answer:
+            if final["waiting"]:
+                raise RunError("the %s final reviewer(s) have not reported on the latest commit; dispose their "
+                               "verdicts (`temper_run.py dispose %s final --reviewer ...`), or name one that can't run "
+                               "with --absent, then ask the user"
+                               % (", ".join(final["waiting"]), run_id))
+            if not recommended:
+                raise RunError("--answer needs --recommended ship|cut|rethink: the choice you recommended")
+            if not open_ and rounds < MAX_FINAL_ROUNDS:
+                raise RunError("there is nothing to ask: nothing needs a fix after %d round(s); drop --answer" % rounds)
+            missing = ["the %s final reviewer could not run on the latest commit" % name for name in final["absent"]]
+            for text in [*open_.values(), *missing] if answer == "ship" else ():
+                _ev(st, {"ev": "blocker", "summary": _clip(text)}, now)
+            event = {"ev": "stop", "condition": condition, "recommended": recommended, "answer": answer,
+                     "matched": answer == recommended}
+            _ev(st, event if wait is None else dict(event, wait=wait), now)
+            st["final_answer"] = {"answer": answer, "rounds": rounds, "commit": final["latest"], "open": final["keys"]}
+            final["answer"] = answer
+        stop = None
+        if open_ and rounds >= MAX_FINAL_ROUNDS and not final["waiting"] and not final["answer"]:
+            stop = {"condition": condition, "options": ["ship", "cut", "rethink"]}
+        return {"rounds": rounds, "open": list(open_.values()), "waiting": final["waiting"], "absent": final["absent"],
+                "uncounted": final["uncounted"], "growth": {"now": now_lines, "first_review": first},
+                "answer": final["answer"], "stop": stop}
 
 
 MERGE_BLOCKING = ("fix", "fix-ruling", "fork")  # open findings that keep the merge unreviewed
@@ -2441,6 +2589,14 @@ def main(argv=None):
     p.add_argument("--reviewer", default=None, choices=FINAL_REVIEWERS,
                    help="final review only: whose verdict this is (default main); each keeps its own state")
     p.add_argument("--merge", default=None, help="task merge only: the merge commit (default HEAD)")
+    p = sub.add_parser("final-round")
+    p.add_argument("run")
+    p.add_argument("--failed", action="append", default=[], choices=(*FINAL_CHECKS, "none"),
+                   help="a final check that failed on this commit (repeatable); none: they all pass now")
+    p.add_argument("--absent", action="append", default=[], choices=FINAL_REVIEWERS[1:])
+    p.add_argument("--answer", default=None, choices=("ship", "cut", "rethink", "round"))
+    p.add_argument("--recommended", default=None, choices=("ship", "cut", "rethink"))
+    p.add_argument("--wait", type=float, default=None)
     p = sub.add_parser("amend-plan")
     p.add_argument("run")
     p.add_argument("--plan", required=True)
@@ -2521,6 +2677,8 @@ def main(argv=None):
         elif c == "dispose":
             r = dispose_review(cwd, a.run, a.task, _read_verdict(a.verdict), a.area, a.defer,
                                reviewer=a.reviewer, merge=a.merge)
+        elif c == "final-round":
+            r = final_round(cwd, a.run, a.failed, a.answer, a.recommended, a.wait, absent=a.absent)
         elif c == "merge-scope":
             r = merge_scope(cwd, a.run, a.merge)
         elif c == "cleanup":
@@ -2539,7 +2697,7 @@ def main(argv=None):
         return 1
     if c == "tamper" and r.get("open"):
         return 1
-    if c == "next" and r.get("stop"):
+    if c in ("next", "final-round") and r.get("stop"):
         return 1
     return 0
 

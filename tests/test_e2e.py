@@ -87,9 +87,10 @@ def read(path):
         return fh.read()
 
 
-def finding(location, quote, summary, effect="behaviour", severity="medium", trigger="called as the spec says"):
+def finding(location, quote, summary, effect="behaviour", severity="medium", trigger="called as the spec says",
+            matters="must-do", reason="the spec requires it"):
     return {"location": location, "evidence": {"quote": quote, "trigger": trigger}, "effect": effect,
-            "severity": severity, "summary": summary, "security": False, "human_action": False,
+            "severity": severity, "summary": summary, "matters": matters, "reason": reason, "security": False, "human_action": False,
             "breaks_relied_behaviour": False}
 
 
@@ -542,7 +543,8 @@ class EndToEndRun(unittest.TestCase):
         o.tamper(2)
         # Task 2's review: an advisory finding and one in older code outside the plan (a deferral).
         r["dispose2"], r["reviewed2"] = o.review(2, 1, [
-            finding("calc/mul.py:1", "def mul(a, b):", "mul has no docstring", effect="style", severity="low"),
+            finding("calc/mul.py:1", "def mul(a, b):", "mul has no docstring", effect="style", severity="low",
+                    matters="no", reason="the name says it"),
             finding("calc/legacy.py:4", "total = total + v", "old_total fails on None values")])
         r["finish2"] = o.finish(2)
 
@@ -600,7 +602,7 @@ class EndToEndRun(unittest.TestCase):
         main_path = os.path.join(o.run_dir, "verdict-final-main-1.json")
         write(main_path, json.dumps({"findings": [
             finding("calc/stats.py:7", "total = 0", "mean could start from the first value",
-                    effect="style", severity="low")]}))
+                    effect="style", severity="low", matters="no", reason="same result either way")]}))
         o.dispatch(None, "reviewer")
         r["dispose_main"] = o.run("dispose", o.run_id, "final", "--reviewer", "main", "--verdict", main_path)
         r["second_family"] = sf = o.run("second-family", o.run_id)
@@ -902,6 +904,128 @@ class EndToEndRun(unittest.TestCase):
         self.assertIn(["api", "user"], calls)
         self.assertTrue([c for c in calls if c[:2] == ["issue", "create"]])
         self.assertEqual(len([c for c in calls if c[:2] == ["pr", "create"]]), 1)
+
+
+PLAN_ONE = """# Plan: %(title)s
+
+## Task 1: %(title)s
+
+- **Goal:** %(title)s
+- **Spec:** %(spec)s
+- **Files:** `calc/half.py`
+- **Tests:** half(4) is 2
+- **Acceptance:**
+  ```
+  %(py)s -c "from calc.half import half; assert half(4) == 2"
+  ```
+- **Tier:** standard (small)
+- **Depends:** none
+
+## Decisions made while planning
+
+- none
+"""
+
+
+class FinalRoundLimit(unittest.TestCase):
+    """RV7, replaying PR #17: the PR's final review rounds are counted over its runs, and after
+    round 2 temper stops and asks while something that matters is open."""
+
+    def start_run(self, o, slug, klass):
+        o.run_id = o.record("new", slug).strip()
+        if o.checkout is None:
+            o.checkout = os.path.join(o.root, ".claude", "worktrees", o.run_id)
+            o.git("worktree", "add", "-b", "temper/pr-%s" % o.run_id, o.checkout, "origin/main")
+        o.models = o.run("run-start", o.run_id, "--gear", "2", "--class", klass, "--harness", "claude-code",
+                         "--source", "halve numbers")["models"]
+        o.plan = os.path.join(o.checkout, ".temper", "plan-%s.md" % o.run_id)
+        write(o.plan, PLAN_ONE % {"title": slug, "spec": "[arith#AR1]", "py": shlex.quote(PY)})
+        o.run("init", o.run_id, "--plan", o.plan, "--gear", "2")
+
+    def build(self, o, text):
+        o.run("start", o.run_id, "1")
+        write(os.path.join(o.checkout, "calc/half.py"), text)
+        o.accept(1)
+        o.commit(1, "feat", "halve", ["calc/half.py"])
+        o.tamper(1)
+        o.review(1, 1, [])
+        o.finish(1)
+
+    def final_review(self, o, *findings):
+        o.tamper("final")
+        path = os.path.join(o.run_dir, "verdict-final.json")
+        write(path, json.dumps({"findings": list(findings)}))
+        o.run("dispose", o.run_id, "final", "--reviewer", "main", "--verdict", path)
+        return o.run("final-round", o.run_id, ok=(0, 1))
+
+    def fix(self, o, text, ok=0):
+        write(os.path.join(o.checkout, "calc/half.py"), text)
+        return o.sh(RUN_CMD + ["--repo", o.checkout, "commit", o.run_id, "final", "--type", "fix", "--subject",
+                               "fix half", "--path", "calc/half.py"], o.root, ok=(ok,))
+
+    def render(self, o, *extra, ok=0):
+        return o.sh(PR_CMD + ["render", o.run_id, "--repo", o.checkout, *extra], o.root, ok=(ok,))
+
+    def test_two_rounds_then_the_user_decides_and_a_follow_up_does_not_reset_the_count(self):
+        tmp = tempfile.mkdtemp(prefix="temper-e2e-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with temp_git_repo() as repo:
+            o = Orchestrator(tmp)
+            o.root = os.path.realpath(repo)
+            o.git("branch", "-M", "main")
+            write(os.path.join(o.root, ".gitignore"), ".temper/\n.claude/worktrees/\n__pycache__/\n")
+            write(os.path.join(o.root, "calc/__init__.py"), "")
+            o.git("add", "--", ".gitignore", "calc/__init__.py")
+            o.git("commit", "-q", "-m", "project")
+            bare = os.path.join(tmp, "origin.git")
+            o.git("init", "-q", "--bare", bare)
+            o.git("remote", "add", "origin", bare)
+            o.git("push", "-q", "-u", "origin", "main")
+            bug = finding("calc/half.py:2", "return x // 2", "half drops the remainder")
+            nit = finding("calc/half.py:1", "def half(x):", "x is a short name", effect="style", matters="no",
+                          reason="clear in a one-line function")
+
+            # run 1: round 1 finds something that matters, and it is fixed without asking
+            self.start_run(o, "halve", "feature")
+            first = o.run_id
+            self.build(o, "def half(x):\n    return x // 2\n")
+            res = self.final_review(o, bug, nit)
+            self.assertEqual((res["rounds"], len(res["open"]), res["stop"]), (1, 1, None))
+            self.assertIn("still has 1 finding(s) to fix", self.render(o, ok=2).stderr)
+            self.fix(o, "def half(x):\n    return x // 2\n\n\n# halves x\n")
+            # round 2: still open, so temper stops and holds the next fix and the PR body
+            res = self.final_review(o, bug, nit)
+            self.assertEqual(res["rounds"], 2)
+            self.assertEqual(res["stop"]["options"], ["ship", "cut", "rethink"])
+            self.assertEqual(res["growth"], {"first_review": {"added": 2, "removed": 0},
+                                             "now": {"added": 5, "removed": 0}})
+            self.assertIn("needs the user's yes", self.fix(o, "def half(x):\n    return x / 2\n", ok=2).stderr)
+            o.git("-C", o.checkout, "checkout", "-q", "--", "calc/half.py")
+            self.assertIn("final-round", self.render(o, ok=2).stderr)
+            # the user ships: what is open leads the PR
+            o.run("final-round", o.run_id, "--answer", "ship", "--recommended", "cut", "--wait", "60")
+            body = self.render(o).stdout
+            self.assertIn("**Blocker:** half drops the remainder", body)
+            self.assertIn("x is a short name (clear in a one-line function)", body)
+            o.run("end", o.run_id, "--outcome", "pr-open", "--pr", "7")
+            o.record("compact", o.run_id)
+
+            # a follow-up on the same branch: its first final review runs unasked, then it stops at once
+            self.start_run(o, "halve-again", "follow-up")
+            self.build(o, "def half(x):\n    # exact\n    return x // 2\n")
+            res = self.final_review(o, dict(bug, location="calc/half.py:3"))
+            self.assertEqual((res["rounds"], res["uncounted"], res["waiting"]), (3, [], []))
+            self.assertEqual(res["growth"]["first_review"], {"added": 2, "removed": 0})
+            self.assertTrue(res["stop"])
+            fixed = "def half(x):\n    return x / 2\n"
+            self.fix(o, fixed, ok=2)
+            o.git("-C", o.checkout, "checkout", "-q", "--", "calc/half.py")
+            self.assertEqual(o.run("final-round", o.run_id, "--answer", "cut", "--recommended", "cut")["answer"], "cut")
+            self.fix(o, fixed)
+            res = self.final_review(o)
+            self.assertEqual((res["rounds"], res["open"], res["stop"]), (4, [], None))
+            body = self.render(o, "--run", first).stdout
+            self.assertIn("x is a short name (clear in a one-line function)", body)
 
 
 if __name__ == "__main__":

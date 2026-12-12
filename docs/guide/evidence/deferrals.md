@@ -19,9 +19,10 @@
 ## What the tool does
 
 - **The disposition script refuses** to defer any finding located in a file created or changed on the branch. A reviewer's label can't get around it.
-- Real defects are fixed. Advisory items (test polish, style) are listed in the PR, and you can ask for them to be fixed.
-- Anything still open when the review limit is hit is a **blocker** at the top of the PR, not a deferral.
-- The only automatic deferral is a real defect in **older code outside the plan's area**, filed as an issue. New ideas go to you at the spec gate, not into the backlog.
+- Defects that matter are fixed: ones that break something the change must do, make things worse than before, or could do real harm in normal use. Security problems always are. The reviewer makes that call and gives a reason; the script decides the rest.
+- Findings that don't matter are listed in the PR with that reason, so a wrong call is easy to spot, and you can ask for them to be fixed.
+- A defect that matters and is still open after a task's review limit is a **blocker** at the top of the PR, not a deferral. After two final review rounds, temper asks you: ship with it as a blocker, cut the part that keeps failing, or rethink the spec.
+- The only automatic deferral is a defect that matters in **older code outside the plan's area**, filed as an issue. New ideas go to you at the spec gate, not into the backlog.
 - Every run records how many findings were deferred, so if deferrals creep back, it shows.
 
 ## What would change this

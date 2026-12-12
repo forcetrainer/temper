@@ -17,6 +17,8 @@
           "effect",
           "severity",
           "summary",
+          "matters",
+          "reason",
           "security",
           "human_action",
           "breaks_relied_behaviour"
@@ -54,6 +56,17 @@
             "enum": ["high", "medium", "low"]
           },
           "summary": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "matters": {
+            "description": "Whether it matters (RV4): it breaks a Must do, makes things worse than before the change, or could cause real harm in normal use; else no.",
+            "type": "string",
+            "enum": ["must-do", "worse", "harm", "no"]
+          },
+          "reason": {
+            "description": "Why it matters, or why it doesn't. Shown on the PR.",
             "type": "string",
             "minLength": 1,
             "maxLength": 100

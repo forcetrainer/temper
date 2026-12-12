@@ -8,7 +8,7 @@ The body has seven sections, in this order:
                              unverified checklist; else "Nothing needs your attention.")
   3. Decisions              (the run's rulings)
   4. Spec changes           (spec.change and plan.amend events since approval)
-  5. Advisory findings      (collapsed)
+  5. Advisory findings      (collapsed), each with the reviewer's reason
   6. Deferred work          (issues filed or staged)
   7. Run summary            (gear, tiers and models, wall and machine time,
                              tokens, stops, second-family reviewer,
@@ -20,7 +20,7 @@ input JSON file (--input), every key optional:
   what (text), how_to_try (text or list), closes (issue numbers),
   blockers, alerts, security_fixes_outside_plan, flags, tamper, unverified
   (lists of text), deferred (list of {issue, summary} or {command, summary}),
-  advisory (list of {location, summary}), spec_changes (list of text).
+  advisory (list of {location, summary, reason or unverified}), spec_changes (list of text).
 
 CLI:
   temper_pr.py render <run> [--run EARLIER ...] [--input FILE] [--out FILE] [--title T | --title-file F]
@@ -30,8 +30,8 @@ CLI:
     is a new run, and the PR body is updated): their attention items, rulings,
     spec changes, findings and deferrals are listed before <run>'s. Render
     dedupes the ids, drops <run> itself, and orders them oldest first (by run
-    start). An earlier run may be compacted (run.jsonl): its event lines and
-    findings are read back from the compact record. An earlier run with no
+    start). An earlier run may be compacted (run.jsonl): its event lines are read
+    back from the compact record, its findings from findings.jsonl beside it. An earlier run with no
     local record is skipped, and the run summary says so. An earlier run's open
     blocker is left out when a later run's dispose state resolved every open
     finding behind it. The run summary and the push and PR commands are <run>'s.
@@ -56,7 +56,9 @@ For a run started with `temper_run.py run-start` (the tamper gate on), render
 refuses unless the final tamper scan and every final reviewer's disposition
 cover the current HEAD, or every commit after them is a `docs` commit of this
 run touching only docs_root (as of the run's approved base). Gears 2 and 3 also
-need the main final reviewer's disposition.
+need the main final reviewer's disposition. Render also refuses while a final
+finding that needs a fix is open, unless the user chose to ship it
+(`temper_run.py final-round`).
 
 Record text is quoted, not trusted: it is flattened to one line, HTML is
 escaped and @-mentions are defused. Python 3 standard library only.
@@ -227,6 +229,7 @@ def load_run(run_id, cwd=None, allow_compact=False):
                 state = json.load(fh)
         except (OSError, ValueError):
             state = None
+        findings = _read_jsonl(os.path.join(d, "findings.jsonl")) or findings  # it has the reasons
         return {"root": root, "dir": d, "events": events, "state": state, "findings": findings,
                 "compact": True}
     if not os.path.exists(live):
@@ -356,7 +359,7 @@ def _open_behind_blocker(run, task):
     st = _dispose_states(run).get("dispose-%s.json" % task, {})
     return {e.get("base_id") for e in st.get("findings", {}).values()
             if isinstance(e, dict) and e.get("status") == "open" and e.get("base_id")
-            and e.get("outcome") in ("fix", "fix-ruling")}
+            and e.get("outcome") in temper_run.MERGE_BLOCKING}
 
 
 def _attention(run, inp, resolved_later=None, security=()):
@@ -559,9 +562,26 @@ def _commit_info(co, rng):
     return out
 
 
-def check_final_coverage(run, run_id):
+def check_nothing_to_fix(run, run_id):
+    """Refuse (naming the fix) while a final finding needs a fix and the user hasn't chosen to ship (RV7.5).
+    Returns the final reviewers that could not run, when the user shipped without them."""
+    st = run["state"]
+    if not st or not os.path.isdir(st.get("checkout", "")):
+        return []
+    try:
+        final = temper_run.final_state(st)
+    except temper_run.RunError as exc:
+        raise PRError(str(exc))
+    left = [text for key, text in final["open"].items() if not key.startswith(temper_run.CHECK_KEY)]
+    if left and final["answer"] != "ship":
+        raise PRError("the final review still has %d finding(s) to fix (%s); fix them and review again, or %s, "
+                      "then render again" % (len(left), "; ".join(left[:3]), temper_run.ASK_FIX % run_id))
+    return final["absent"] if final["answer"] == "ship" else []
+
+
+def check_final_coverage(run, run_id, absent=()):
     """Refuse (naming the fix) unless the final tamper scan and every final reviewer's
-    disposition cover HEAD, or only docs-only `docs` commits of this run follow them."""
+    disposition (but the `absent` ones') cover HEAD, or only docs-only `docs` commits of this run follow them."""
     st = run["state"]
     if not st or not st.get("tamper_gate") or not os.path.isdir(st.get("checkout", "")):
         return None
@@ -582,7 +602,7 @@ def check_final_coverage(run, run_id):
                       "again" % (st.get("gear"), run_id))
     for name in sorted(states):
         m = re.fullmatch(r"dispose-final-(.+)\.json", name)
-        if m:
+        if m and m.group(1) not in absent:
             h = (reviews.get(m.group(1)) or {}).get("head")
             if not h:
                 raise PRError("the %s final reviewer's disposition records no HEAD; dispose its verdict again "
@@ -639,15 +659,13 @@ def _spec_changes(run, inp):
 
 def _advisory(run, inp):
     rows = []
-    for f in _latest_findings(run["findings"]):
-        if f.get("outcome") == "advisory":
-            note = " (unverified evidence)" if f.get("unverified") else ""
-            rows.append("- %s: %s%s" % (_code(f.get("location", "")), clean(f.get("summary", "")), note))
-    for a in _list(inp, "advisory"):
-        if isinstance(a, dict):
-            rows.append("- %s: %s" % (_code(a.get("location", "")), clean(a.get("summary", ""))))
+    found = [f for f in _latest_findings(run["findings"]) if f.get("outcome") == "advisory"]
+    for f in found + _list(inp, "advisory"):
+        if isinstance(f, dict):
+            note = "unverified evidence" if f.get("unverified") else clean(f.get("reason") or "no reason recorded")
+            rows.append("- %s: %s (%s)" % (_code(f.get("location", "")), clean(f.get("summary", "")), note))
         else:
-            rows.append("- %s" % clean(a))
+            rows.append("- %s" % clean(f))
     if not rows:
         return ["None."]
     return ["<details><summary>%d advisory finding%s</summary>" % (len(rows), "" if len(rows) == 1 else "s"),
@@ -724,6 +742,20 @@ def _merge(sections_per_run, empty):
     return out or [empty]
 
 
+def _read_input(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError) as exc:
+        raise PRError("cannot read --input %s (%s); pass a JSON object file" % (path, exc))
+
+
+def _kept_input(run):
+    """An earlier run's spec and plan review findings, kept only in its pr-input.json."""
+    path = os.path.join(run["dir"], "pr-input.json")
+    return {"advisory": _read_input(path).get("advisory")} if os.path.exists(path) else {}
+
+
 def render(run_id, inp=None, cwd=None, earlier=(), remote="origin"):
     """The PR body, as markdown. `earlier`: earlier run ids on the same PR (oldest first)."""
     inp = inp or {}
@@ -733,7 +765,7 @@ def render(run_id, inp=None, cwd=None, earlier=(), remote="origin"):
     if unknown:
         raise PRError("unknown input key(s) %s; use only %s" % (", ".join(unknown), ", ".join(INPUT_KEYS)))
     run = load_run(run_id, cwd)
-    check_final_coverage(run, run_id)
+    check_final_coverage(run, run_id, check_nothing_to_fix(run, run_id))
     security = security_flags(run, remote)
     olds, missing = [], []
     for rid in dict.fromkeys(r for r in earlier if r != run_id):
@@ -746,7 +778,7 @@ def render(run_id, inp=None, cwd=None, earlier=(), remote="origin"):
     olds = [o for _, o in olds]
     if earlier or missing:
         runs = olds + [run]
-        inps = [{}] * len(olds) + [inp]
+        inps = [_kept_input(o) for o in olds] + [inp]
         later_resolved = []
         for k in range(len(runs)):
             ids = set()
@@ -844,11 +876,7 @@ def main(argv=None):
     try:
         inp = {}
         if a.input:
-            try:
-                with open(a.input, encoding="utf-8") as fh:
-                    inp = json.load(fh)
-            except (OSError, ValueError) as exc:
-                raise PRError("cannot read --input %s (%s); pass a JSON object file" % (a.input, exc))
+            inp = _read_input(a.input)
         body = render(a.run, inp, a.repo, earlier=a.earlier, remote=a.remote)
         if not a.out:
             sys.stdout.write(body)

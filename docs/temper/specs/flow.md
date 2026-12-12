@@ -59,7 +59,7 @@
 
 ## FL6. Gate 1
 
-1. The user sees: the reviewed spec or amendment, the "user's call" findings from spec review, and the issue reconciliation (issues this work addresses, makes obsolete, or discovers).
+1. The user sees: the reviewed spec or amendment, its finish line ([docs-model](docs-model.md) DM2.6) as two lists approved with it, the "user's call" findings from spec review, and the issue reconciliation (issues this work addresses, makes obsolete, or discovers).
 2. One-line offer: "want this explained in plain terms?" (setting `explain: ask | always | never`, default `ask`).
 3. Approval starts the build. Redirection returns to FL4 or FL3.
 
@@ -68,7 +68,7 @@
 The run waits on the user only when:
 1. an action is irreversible, or reaches outside the run's own branch, worktrees, PR and filed issues;
 2. a real fork comes up (glossary);
-3. a limit is hit: no independent reviewer can start, or every task left depends on an open blocker ([build](build.md) BU4);
+3. a limit is hit: two final review rounds on the PR leave something that matters open ([review](review.md) RV7), no independent reviewer can start, or every task left depends on an open blocker ([build](build.md) BU4);
 4. the environment is broken and temper can't fix it; the stop names the exact command.
 
 Each stop states the condition, the options, a recommended answer, and what happens meanwhile. Wait time and the answer are recorded.
@@ -99,7 +99,7 @@ No spec, no gates, no reviewer. A branch named `spike/<run id>`, marked not for 
 
 ## FL12. Issues
 
-1. GitHub only. Issues are filed only for: real defects in older code outside the plan's area ([review](review.md) RV4), human-only actions, and "discovered" scope the user accepted at gate 1.
+1. GitHub only. Issues are filed only for: defects that matter in older code outside the plan's area ([review](review.md) RV4), human-only actions, and "discovered" scope the user accepted at gate 1.
 2. Every filed issue carries a kind label (feature, defect, debt, risk), an origin label (human, agent), and `needs-human` or `agent-ready`.
 3. If `gh` is unavailable, issues are staged in the run record and listed in the PR handoff with the command to file them. Never lost.
 4. Programs and phases are an epic issue with sub-issues (optional).
@@ -111,7 +111,7 @@ The orchestrator pushes and opens the PR; it never merges (X3). The "explain in 
 2. **Needs your attention:** blockers; alerts; security fixes outside the plan; approval-class and sensitive-path flags; the unverified checklist. When empty, it says "Nothing needs your attention."
 3. **Decisions** (rulings).
 4. **Spec changes** since approval.
-5. **Advisory findings** (collapsed).
+5. **Advisory findings** (collapsed), each with the reviewer's reason for saying it doesn't matter, or marked "unverified evidence".
 6. **Deferred work:** issues filed or staged.
 7. **Run summary:** gear, tiers and resolved models, wall and machine time, tokens, stops, and the local run-record path.
 

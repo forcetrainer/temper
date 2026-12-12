@@ -79,7 +79,8 @@ PLAN = """# Plan: fixture
 SPEC = "# alpha\n\n**Owns:** alpha. **Paths:** `one.txt`.\n\n## AL1. One\n\nOne is written.\n"
 
 VALID = {"findings": [{"location": "one.txt:1", "evidence": {"quote": "one", "trigger": "always"},
-                       "effect": "style", "severity": "low", "summary": "nit", "security": False,
+                       "effect": "style", "severity": "low", "summary": "nit", "matters": "no",
+                       "reason": "only wording", "security": False,
                        "human_action": False, "breaks_relied_behaviour": False}]}
 
 
@@ -364,6 +365,62 @@ class FollowUpBodyTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("kept the old flag name", proc.stdout)
 
+    def test_advisory_findings_show_the_reason_also_for_a_compacted_run(self):
+        with RunRepo() as r:
+            r.finish_one()
+            nit = VALID["findings"][0]
+            made_up = dict(nit, summary="made up", matters="must-do", reason="it crashes",
+                           evidence={"quote": "nowhere in this file", "trigger": "always"})
+            tr.dispose_review(r.repo, r.run, "final", {"findings": [nit, made_up]})
+            rows = ("- `one.txt:1`: nit (only wording)", "- `one.txt:1`: made up (unverified evidence)",
+                    "- `s.md:1`: vague (clear enough)")  # the last: a spec review finding, only in the run's input
+            inp = {"what": "Run one.", "advisory": [{"location": "s.md:1", "summary": "vague", "reason": "clear enough"}]}
+            write(os.path.join(temper_record.run_dir(r.run, r.repo), "pr-input.json"), json.dumps(inp))
+            body = section(r.body(inp), 5)
+            for row in rows:
+                self.assertIn(row, body)
+            tr.end_run(r.repo, r.run, "pr-open", pr=7)
+            temper_record.compact_run(r.run, cwd=r.repo)
+            follow = temper_record.new_run("fixture-follow", cwd=r.repo)
+            plan = os.path.join(r.repo, ".temper", "plan-%s.md" % follow)
+            write(plan, PLAN)
+            tr.init_run(r.repo, follow, plan, gear=2)
+            body = tp.render(follow, {}, r.repo, earlier=[r.run])
+            self.assertNotIn("Run one.", body)
+            body = section(body, 5)
+            for row in rows:
+                self.assertIn(row, body)
+
+    def test_an_earlier_blocker_stays_while_a_real_fork_behind_it_is_open(self):
+        with RunRepo() as r:
+            tr.start_task(r.repo, r.run, 1)
+            tr.block_task(r.repo, r.run, 1, "review cap")
+            follow = temper_record.new_run("fixture-follow", cwd=r.repo)
+            plan = os.path.join(r.repo, ".temper", "plan-%s.md" % follow)
+            write(plan, PLAN)
+            tr.init_run(r.repo, follow, plan, gear=2)
+
+            def state(run, name, status, *ids):
+                write(os.path.join(temper_record.run_dir(run, r.repo), name), json.dumps({"findings": {
+                    i: {"base_id": i, "status": status, "outcome": i} for i in ids}}))
+            state(r.run, "dispose-1.json", "open", "fix", "fork")
+            state(follow, "dispose-final-main.json", "resolved", "fix")
+            self.assertIn("Blocker (task 1)", section(tp.render(follow, {}, r.repo, earlier=[r.run]), 2))
+            state(follow, "dispose-final-main.json", "resolved", "fix", "fork")
+            self.assertNotIn("Blocker (task 1)", section(tp.render(follow, {}, r.repo, earlier=[r.run]), 2))
+
+    def test_render_refuses_while_a_final_finding_needs_a_fix_unless_the_user_ships(self):
+        with RunRepo() as r:
+            r.finish_one()
+            bug = dict(VALID["findings"][0], summary="bug", matters="worse", reason="it worked before")
+            tr.dispose_review(r.repo, r.run, "final", {"findings": [bug]})
+            with self.assertRaises(tp.PRError) as cm:
+                r.body()
+            self.assertIn("bug (one.txt:1)", str(cm.exception))
+            self.assertIn("final-round %s" % r.run, str(cm.exception))
+            tr.final_round(r.repo, r.run, answer="ship", recommended="ship")
+            self.assertIn("**Blocker:** bug (one.txt:1)", section(r.body(), 2).replace("\\", ""))
+
     def test_earlier_runs_are_ordered_missing_ones_noted_and_resolved_blockers_dropped(self):
         with RunRepo() as r:
             first = r.run
@@ -610,6 +667,37 @@ class FinalCoverageTests(unittest.TestCase):
             with self.assertRaises(tp.PRError) as cm:
                 r.body()
             self.assertIn("security final reviewer", str(cm.exception))
+
+    def test_an_unresolved_real_fork_is_refused_then_leads_the_pr_when_shipped(self):
+        with GatedRunRepo() as r:
+            r.finish_one()
+            self.final_review(r)
+            fork = dict(VALID["findings"][0], summary="anyone can read it", matters="harm", security=True,
+                        breaks_relied_behaviour=True)
+            tr.dispose_review(r.repo, r.run, "final", {"findings": [fork]}, reviewer="security")
+            with self.assertRaises(tp.PRError) as cm:
+                r.body()
+            self.assertIn("anyone can read it", str(cm.exception))
+            tr.final_round(r.repo, r.run, answer="ship", recommended="ship")
+            self.assertIn("**Blocker:** anyone can read it", section(r.body(), 2))
+
+    def test_shipping_without_a_reviewer_that_could_not_run_renders_and_names_it(self):
+        with GatedRunRepo() as r:
+            r.finish_one()
+            bug = dict(VALID["findings"][0], summary="bug", matters="worse", reason="it worked before")
+            tr.dispose_review(r.repo, r.run, "final", {"findings": [bug]}, reviewer="second-family")
+            self.final_review(r)
+            write(os.path.join(r.repo, "one.txt"), "one\ntwo\n")
+            tr.commit_task(r.repo, r.run, "final", "fix", "fix", ["one.txt"])
+            self.final_review(r)
+            self.assertTrue(tr.final_round(r.repo, r.run, absent=["second-family"])["stop"])
+            with self.assertRaises(tp.PRError) as cm:
+                r.body()
+            self.assertIn("final-round %s" % r.run, str(cm.exception))
+            tr.final_round(r.repo, r.run, answer="ship", recommended="ship")
+            att = section(r.body(), 2)
+            self.assertIn("**Blocker:** bug", att)
+            self.assertIn("**Blocker:** the second-family final reviewer could not run", att)
 
     def test_gears_2_and_3_need_the_main_final_reviewer(self):
         with GatedRunRepo() as r:  # gear 3
