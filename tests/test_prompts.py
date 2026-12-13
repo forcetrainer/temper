@@ -525,6 +525,17 @@ class Round2ContentTest(unittest.TestCase):
         self.assertIn("the later of the approval commit and the run's `base`", self.build)
         self.assertIn("There is no separate acceptance run for the merge", self.skill)
 
+    def test_reviewers_get_the_open_tamper_flags_and_judge_them(self):
+        # RV8.4: the scan comes before the reviewer it feeds, on a task and at final review
+        self.assertLess(self.build.index("tamper <run> <n>"), self.build.index("start a fresh `{{agent_prefix}}task-reviewer`"))
+        self.assertEqual(self.build.count("the scan's open `flags`"), 2)
+        self.assertIn("run the tamper scan (item 5) first", self.build)
+        for agent in ("task-reviewer", "final-reviewer"):
+            with self.subTest(agent=agent):
+                text = read(SRC, "agents", agent + ".md")
+                for part in ("**open flags**", "effect `behaviour` and `matters` `worse`", "quote only the removed line"):
+                    self.assertIn(part, text)
+
     def test_labels_are_never_created(self):
         for text in (self.skill, self.build):
             self.assertNotRegex(text, r"`gh label create")
@@ -602,7 +613,7 @@ class UntrustedTextTest(unittest.TestCase):
 
 
 class EnterWorktreeTest(unittest.TestCase):
-    """FL1.5-FL1.7, FL9.3, FL10, FL11.1, BU5.5: the run checkout on Claude Code."""
+    """FL1.5-FL1.7, FL9.3, FL10, FL11.1: the run checkout on Claude Code."""
 
     def setUp(self):
         self.skill = read(SRC, "skills", "temper", "SKILL.md")

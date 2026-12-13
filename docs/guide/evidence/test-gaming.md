@@ -18,8 +18,10 @@
 ## What the tool does about it
 
 - Every worker brief includes an anti-hard-coding paragraph.
-- Existing tests are protected during a task.
-- A scan flags deleted or skipped tests, relaxed thresholds and edited acceptance criteria. Anything it flags is shown at the PR.
+- Every brief tells the worker not to edit or delete existing tests, unless the spec changes what they check.
+- A scan flags deleted or skipped tests, changed expected values, relaxed thresholds and edited acceptance criteria.
+- The task's reviewer, not the agent that built it or the one running the build, checks each flagged edit against the spec. One the spec doesn't call for is undone before the task can finish.
+- Every flag left is shown at the top of the PR: open, or accepted with the reason. [What to do with them](../flow.md#how-your-tests-are-protected).
 
 ## What would change this
 

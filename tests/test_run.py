@@ -62,7 +62,7 @@ def plan_text(tasks):
         out += ["  ```",
                 "- **Tier:** %s (fixture)" % t.get("tier", "standard"),
                 "- **Depends:** %s" % (", ".join(map(str, t.get("depends", []))) or "none"), ""]
-    out += ["## Decisions made while planning", "", "- **Chain:** fixture", ""]
+    out += ["## Decisions made while planning", "", "- none", ""]
     return "\n".join(out)
 
 
@@ -1806,6 +1806,131 @@ class FinalReviewRound2Tests(unittest.TestCase):
             for out in (r.init, tr.status(r.repo, r.run), tr.start_task(r.repo, r.run, 1)):
                 self.assertNotIn("lanes", out)
                 self.assertNotIn("serial", out)
+
+
+class TamperAcceptanceTests(unittest.TestCase):
+    """RV8.4, RV8.5: who accepts a tamper flag, and how long that lasts."""
+    T = "tests/test_a.py"
+    OLD = "def test_a():\n    assert f(1) == 1\n\n\ndef test_b():\n    assert f(2) == 2\n"
+    NEW = OLD.replace("== 1", "== 5")
+
+    def repo(self, *tiers, **kw):
+        kw = dict({"tamper_gate": True, "review_gate": True}, **kw)
+        return Run([simple(n, tier=t) for n, t in enumerate(tiers, 1)], files={self.T: self.OLD}, **kw)
+
+    def build(self, r, n, files):
+        """Task n's builder and reviewer are recorded, its files committed and scanned; the scan's result."""
+        if tr.status(r.repo, r.run)["tasks"][str(n)]["status"] == "pending":
+            tr.start_task(r.repo, r.run, n)
+            r.dispatched(n, "builder")
+            r.dispatched(n, "reviewer")
+        r.do(n, files)
+        return self.scan(r, n)
+
+    def scan(self, r, task):
+        """(open, accepted) as [(kind, changed line)]."""
+        res = tr.tamper_check(r.repo, r.run, task)
+        self.assertEqual(res["open"], bool(res["flags"]))
+        return tuple([(f["kind"], f["detail"].split(": ", 1)[-1]) for f in res[k]] for k in ("flags", "accepted"))
+
+    A, B = ("edited-assertion", "assert f(1) == 1"), ("edited-assertion", "assert f(2) == 2")
+
+    def refused(self, why, call, *args, **kw):
+        with self.assertRaises(tr.RunError) as cm:
+            call(*args, **kw)
+        for text in why if isinstance(why, tuple) else (why,):
+            self.assertIn(text, str(cm.exception))
+
+    def test_a_review_with_nothing_open_accepts_the_flags_of_its_commit(self):
+        with self.repo("standard") as r:
+            self.assertEqual(self.build(r, 1, {self.T: self.NEW}), ([self.A], []))
+            fix = ("revert the edit", "temper_run.py dispose %s 1" % r.run, "temper_run.py reviewed %s 1" % r.run)
+            self.refused(fix, tr.tamper_ack, r.repo, r.run, 1, "it is fine")
+            self.refused(fix, tr.finish_task, r.repo, r.run, 1)
+            self.assertEqual(events(r.repo, r.run, "ruling"), [])
+            r.review(1, 1, 0)
+            ruling = events(r.repo, r.run, "ruling")
+            self.assertEqual([(e["task"], e["ruling"]) for e in ruling], [(1, "tamper ack: accepted by the task review")])
+            self.assertEqual(self.scan(r, 1), ([], [self.A]))
+            tr.finish_task(r.repo, r.run, 1)
+            self.assertEqual(self.scan(r, "final"), ([], [self.A]))
+            self.assertIn("(task 1, accepted by the task review)", "\n".join(
+                temper_pr._attention(temper_pr.load_run(r.run, r.repo), {})))
+
+    def test_a_verdict_on_an_unscanned_commit_is_refused(self):
+        with self.repo("standard") as r:
+            tr.start_task(r.repo, r.run, 1)
+            for text in ("one\n", "two\n"):  # never scanned, then scanned before the last commit
+                r.do(1, {"f1.txt": text})
+                self.refused(("temper_run.py tamper %s 1" % r.run, "resume the reviewer with the open flags"),
+                             r.review, 1, 1, 0)
+                self.scan(r, 1)
+            self.assertEqual(r.review(1, 1, 0)["open"], 0)
+        with self.repo("standard", tamper_gate=False) as r:
+            tr.start_task(r.repo, r.run, 1)
+            r.do(1, {"f1.txt": "one\n"})
+            self.assertEqual(r.review(1, 1, 0)["open"], 0)
+
+    def test_a_reported_edit_holds_the_task_until_it_is_reverted(self):
+        with self.repo("standard") as r:
+            tr.start_task(r.repo, r.run, 1)
+            r.dispatched(1, "builder")
+            r.dispatched(1, "reviewer")
+            os.remove(os.path.join(r.repo, self.T))
+            tr.commit_task(r.repo, r.run, 1, "feat", "drop the tests", [self.T])
+            self.assertEqual(self.scan(r, 1)[0], [("deleted-test", "test file deleted")])
+            gone = _found("deletes a test nobody asked to delete", self.T + ":2", "assert f(1) == 1", matters="worse")
+            out = tr.dispose_review(r.repo, r.run, 1, {"findings": [gone]})
+            self.assertEqual((out["dispositions"][0]["outcome"], out["open"]), ("fix", 1))
+            self.assertTrue(tr.reviewed(r.repo, r.run, 1, 1)["fix_round"])
+            self.assertEqual(events(r.repo, r.run, "ruling"), [])  # a review with something open accepts nothing
+            self.refused("open tamper flags", tr.finish_task, r.repo, r.run, 1)
+            self.assertEqual(self.build(r, 1, {self.T: self.OLD, "f1.txt": "one\n"}), ([], []))
+            r.review(1, 2, 0)
+            self.assertEqual(tr.finish_task(r.repo, r.run, 1)["status"], "finished")
+
+    def test_a_removed_line_counts_from_the_tasks_start_and_at_final_from_the_runs_base(self):
+        with self.repo("standard", "standard") as r:
+            self.build(r, 1, {self.T: self.NEW})
+            r.review(1, 1, 0)
+            tr.finish_task(r.repo, r.run, 1)
+            self.build(r, 2, {"f2.txt": "two\n"})
+            old = {"findings": [_found("wrong value", self.T + ":2", "assert f(1) == 1")]}
+            for task, ok in ((2, False), ("final", True)):
+                out = tr.dispose_review(r.repo, r.run, task, old)
+                self.assertEqual(out["dispositions"][0]["evidence_ok"], ok)
+
+    def test_an_acceptance_lasts_until_the_file_changes(self):
+        with self.repo("trivial", "trivial") as r:
+            self.build(r, 1, {self.T: self.NEW})
+            tr.tamper_ack(r.repo, r.run, 1, "the spec changed it")
+            self.assertEqual(self.build(r, 1, {"f1.txt": "one\n"}), ([], [self.A]))  # another file changed
+            self.assertEqual(self.build(r, 1, {self.T: self.NEW + "\n# more\n"}), ([self.A], []))
+            tr.tamper_ack(r.repo, r.run, 1, "the spec changed it")
+            tr.finish_task(r.repo, r.run, 1)
+            self.build(r, 2, {self.T: self.NEW.replace("== 2", "== 6")})
+            self.assertEqual(self.scan(r, "final"), ([self.A, self.B], []))
+            tr.tamper_ack(r.repo, r.run, "final", "both are in the spec")
+            self.assertEqual(self.scan(r, "final"), ([], [self.A, self.B]))
+
+    def test_a_flag_never_accepted_is_open_beside_accepted_ones_in_the_same_file(self):
+        same = self.OLD.replace("== 2", "== 1").replace("f(2)", "f(1)")  # two equal assertions
+        with Run([simple(1), simple(2, tier="trivial")], files={self.T: same}) as r:
+            self.build(r, 1, {self.T: same.replace("== 1", "== 5", 1)})
+            tr.block_task(r.repo, r.run, 1, "review cap")
+            self.assertEqual(self.build(r, 2, {self.T: same.replace("== 1", "== 5")}), ([self.A], []))
+            tr.tamper_ack(r.repo, r.run, 2, "the spec changed it")
+            self.assertEqual(self.scan(r, "final"), ([self.A], [self.A]))
+
+    def test_an_accepted_deleted_file_stays_accepted_until_it_exists_again(self):
+        with self.repo("trivial") as r:
+            tr.start_task(r.repo, r.run, 1)
+            os.remove(os.path.join(r.repo, self.T))
+            tr.commit_task(r.repo, r.run, 1, "feat", "drop", [self.T])
+            self.scan(r, 1)
+            tr.tamper_ack(r.repo, r.run, 1, "the spec removed it")
+            self.assertEqual(self.build(r, 1, {"f1.txt": "one\n"}), ([], [("deleted-test", "test file deleted")]))
+            self.assertEqual(self.build(r, 1, {self.T: self.NEW}), ([self.A], []))
 
 
 class FinalReviewRound3Tests(unittest.TestCase):

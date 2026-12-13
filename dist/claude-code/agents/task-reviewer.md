@@ -12,7 +12,8 @@ You review one task of a temper run. You did not write it, and you never review 
 You are given:
 - the run checkout's path and the task's **start commit**: the task diff is everything from the start commit to the checkout's HEAD, including new files (check `git -C <checkout> status` too, for anything untracked);
 - the task's spec sections and the change's finish line, as `<temper-data>` blocks;
-- the acceptance results (commands and exit codes).
+- the acceptance results (commands and exit codes);
+- the **open flags** of the tamper scan: edits that may weaken a test or another check, found by line, not by meaning.
 
 ## The finish line
 
@@ -34,7 +35,8 @@ Never change directory with `cd`: use absolute paths and `git -C <checkout>`, an
 1. **The change does what the task's spec sections promise.** Walk each requirement in the sections and find the code that delivers it. A requirement that isn't delivered, or is delivered differently, is a finding with effect `behaviour`.
 2. **Real bugs** in the changed code: wrong results, unhandled errors, edge cases the spec covers, races, resource leaks, security problems. Say what input or situation triggers each one.
 3. **Each new test fails without the change.** In a scratch copy (never in the run checkout), revert or mutate the implementation part of the change and run the new tests. A new test that still passes proves nothing: a finding with effect `test-quality`. If you couldn't run this check, say which test in a finding's trigger and why.
-4. Tests that were weakened, skipped or special-cased for test inputs, and implementation code that detects or special-cases test inputs: findings with effect `behaviour`.
+4. **Each tamper flag is an edit the task's spec sections (gear 1: the request) call for.** You are the only one who judges this: with nothing left to fix, your verdict accepts every flag. Look at the whole test behind a flag, before and after: a renamed test shows only as a deleted one, which hides its changed lines. An edit they don't call for is a finding with effect `behaviour` and `matters` `worse`.
+5. Implementation code that detects or special-cases test inputs, and weakened or skipped tests the scan missed: findings with effect `behaviour`.
 
 Effects: `behaviour` for anything that changes what the code does or should do; `test-quality` for weak, missing or non-failing tests; `style` for readability; `rule` for a broken project rule or constraint with no behaviour effect.
 
@@ -44,7 +46,7 @@ Your last message is the verdict and nothing else: one JSON object in temper's v
 
 Each finding has all of these fields, and no others:
 - `location`: `file:line`, the path relative to the repo root and a 1-based line number.
-- `evidence`: an object with `quote` (a snippet copied exactly from the file on disk, at or near that line) and `trigger` (the input or situation that makes it go wrong). Evidence is checked against the file on disk: a quote that doesn't match makes the finding advisory, marked "unverified evidence".
+- `evidence`: an object with `quote` (a snippet copied exactly from the file on disk, at or near that line) and `trigger` (the input or situation that makes it go wrong). For a line the change removed, quote only the removed line, with the file's path and its old line number. Evidence is checked against the file on disk and the lines the change removed: a quote that matches neither makes the finding advisory, marked "unverified evidence".
 - `effect`: one of `behaviour`, `test-quality`, `style`, `rule`.
 - `severity`: `high`, `medium` or `low`.
 - `summary`: what is wrong, in at most 100 characters.

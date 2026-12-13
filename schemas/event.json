@@ -439,6 +439,14 @@
             "$ref": "#/$defs/path"
           }
         },
+        "accepted": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 400,
+            "pattern": "^[^\\n\\r]*$"
+          }
+        },
         "kind": {
           "$ref": "#/$defs/short"
         }
