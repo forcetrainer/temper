@@ -82,7 +82,7 @@ Tests are how you know the work is right, and the easiest way to make a failing 
 
 Many of those edits are right: when you ask for different behaviour, its tests change too. The scan can't tell, so the task's reviewer compares each flagged edit with what the spec asks for. An edit the spec doesn't call for is undone before the task can finish. The agent running the build can't approve one itself when the task has a reviewer.
 
-**What you see.** Flagged edits lead **Needs your attention** in the pull request, one line for each task, with the files:
+**What you see.** Flagged edits lead **Needs your attention** in the pull request, with the files. There is one line each time flags were accepted, and one for any still open, so the same file can appear more than once. An accepted edit stays listed even if it was undone later:
 - *accepted by the task review*: the reviewer found that the spec calls for these edits.
 - *accepted*, with another reason: a small task had no reviewer, or the edit was flagged again at the final check.
 - *open*: nobody accepted it. Treat it as a problem until you've looked.
