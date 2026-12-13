@@ -14,8 +14,7 @@ under throwaway names and removed, and the push probe is a dry run. Probes
 never apply a fix and never touch harness settings (X3).
 
 There is no worktree probe: on Claude Code the run-checkout check runs at
-intake, when temper enters the run checkout (flow FL1.5), and a side-by-side
-worktree that can't be made means that task runs in the run checkout (BU5.5).
+intake, when temper enters the run checkout (flow FL1.5).
 On Claude Code (`--harness claude-code`) the `.claude/worktrees/` ignore rule
 is probed too; when it is missing that is noted with its fix, never a stop.
 

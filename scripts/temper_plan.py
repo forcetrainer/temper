@@ -17,8 +17,6 @@ TIERS = ("trivial", "standard", "complex")
 TASK_RE = re.compile(r"^##\s+Task\s+(\d+)\s*[:.\-]?\s*(.*)$")
 FIELD_RE = re.compile(r"^-\s+\*\*(Goal|Spec|Files|Tests|Acceptance|Tier|Depends):\*\*\s*(.*)$")
 SPEC_REF_RE = re.compile(r"\[([A-Za-z0-9_-]+#[A-Za-z0-9_.-]+)\]")
-DECISIONS_RE = re.compile(r"^##\s+Decisions made while planning\s*$", re.I)
-CHAIN_LINE_RE = re.compile(r"^-\s+\*\*Chain:\*\*\s*(\S.*)$")
 DEPENDS_RE = re.compile(r"^(none|\d+(?:\s*[,\s]\s*\d+)*)\s*\.?$", re.I)
 
 class PlanError(Exception):
@@ -164,18 +162,6 @@ def _claims(changed, ref):
     return changed == ref or changed.startswith(ref + ".")
 
 
-def _chain_reason(plan_text):
-    """True if the Decisions section has a '- **Chain:** <reason>' line."""
-    in_sec = False
-    for line in plan_text.split("\n"):
-        if line.startswith("## "):
-            in_sec = bool(DECISIONS_RE.match(line.rstrip()))
-            continue
-        if in_sec and CHAIN_LINE_RE.match(line.strip()):
-            return True
-    return False
-
-
 def lint(tasks, plan_text="", changed_sections=None):
     """Return (errors, warnings) as lists of strings."""
     errors, warnings = [], []
@@ -215,13 +201,6 @@ def lint(tasks, plan_text="", changed_sections=None):
     cyc = _find_cycle(tasks)
     if cyc:
         errors.append("Depends has a cycle (%s); remove one dependency" % " -> ".join(str(c) for c in cyc))
-    # pure chain
-    if len(tasks) >= 2:
-        chain = not tasks[0]["depends"] and all(
-            tasks[i]["depends"] == [tasks[i - 1]["id"]] for i in range(1, len(tasks)))
-        if chain and not _chain_reason(plan_text):
-            warnings.append("every task depends on exactly the previous one, so nothing can run in parallel; "
-                            "drop unneeded Depends, or state why with a line like 'Chain: <reason>'")
     if changed_sections:
         claimed = [r for t in tasks for r in t["spec_refs"]]
         for c in changed_sections:

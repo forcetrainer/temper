@@ -67,7 +67,7 @@ Then, for each task:
 - **One agent builds it** and writes tests that prove it works.
 - **A different agent reviews it.** It never reviews its own work ([evidence](evidence/independent-review.md)), and every problem it reports must point to the exact code and explain what goes wrong.
 - **Problems that matter are fixed.** A problem matters when it breaks something the change must do, makes things worse than before, or could do real harm in normal use. Security problems always matter. The rest are listed on the PR, each with the reviewer's reason, instead of holding up the work.
-- **Tasks run one at a time,** in the run checkout. Only when two tasks are clearly independent (no dependency between them, no shared files) may a few build side by side, each in its own copy of the code ([evidence](evidence/parallel-execution.md)).
+- **Tasks run one at a time,** in the run checkout ([evidence](evidence/parallel-execution.md)).
 
 ## 6. Final check
 

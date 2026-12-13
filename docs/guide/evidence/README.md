@@ -26,5 +26,5 @@ Our own data comes from forge's run records: 84 Codex runs and 239 tasks across 
 | Agents only know what is in front of them; documents are their memory | [context-limits](context-limits.md) | Moderate | 2026-12-10 |
 | Agents guess rather than ask; a separate gap-finder helps | [clarifying-questions](clarifying-questions.md) | Moderate | 2026-12-10 |
 | New code is fixed, not deferred | [deferrals](deferrals.md) | Moderate (own data) | 2026-12-10 |
-| Parallel tasks give a modest speed-up, done carefully | [parallel-execution](parallel-execution.md) | Moderate | 2026-12-10 |
+| One worker writes at a time; read-only work runs in parallel | [parallel-execution](parallel-execution.md) | Moderate | 2026-12-12 |
 | Long specs lose accuracy; split by ownership | [spec-ownership](spec-ownership.md) | Strong / moderate | 2026-12-10 |

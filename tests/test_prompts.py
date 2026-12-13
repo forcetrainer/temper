@@ -320,7 +320,7 @@ class ScriptCallsTest(unittest.TestCase):
                         with self.subTest(path=os.path.relpath(path, DIST)):
                             self.assertNotRegex(text, bad)
 
-    def test_generated_prompts_have_no_lane_words_and_state_side_by_side_limits(self):
+    def test_generated_prompts_have_no_lane_words_or_side_by_side_workers(self):
         lane = re.compile(r"\blanes?\b|lanes-on|--lanes|--no-worktrees|--hotspot", re.I)
         for tree in ("claude-code", "codex"):
             for sub in ("skills", "agents"):
@@ -331,10 +331,10 @@ class ScriptCallsTest(unittest.TestCase):
                             text = fh.read()
                         with self.subTest(path=os.path.relpath(path, DIST)):
                             self.assertNotRegex(text, lane)
+                            self.assertNotRegex(text, r"(?i)side.by.side")
         build = read(SRC, "skills", "temper", "build.md")
         self.assertIn("<checkout> finish <run> <n>`, the task's last step", build)
-        for phrase in ("at most 3 workers building at once, counting the one in the run checkout",
-                       "When in doubt, serial", "shared file", "detached", "ruling"):
+        for phrase in ("A run has one worker writing at a time", "Read-only work", "runs in parallel freely"):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, build)
 
@@ -706,7 +706,6 @@ class EnterWorktreeTest(unittest.TestCase):
         for name, text in (("SKILL.md", self.skill), ("build.md", self.build)):
             with self.subTest(file=name):
                 self.assertNotRegex(text, r"`serial|serial: true|\bwt\b|wt probe")
-        self.assertIn("When a side-by-side worktree can't be made", self.build)
 
     def test_never_cd_rule_stays(self):
         self.assertIn("**Never `cd`.**", self.skill)
