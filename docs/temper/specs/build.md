@@ -54,7 +54,7 @@ For each task, in turn (BU5):
 ## BU5. One worker at a time
 
 1. Tasks run one at a time, in the run checkout. `temper_run.py next` names the next task: the first in plan order whose Depends are finished, skipping tasks behind an open blocker; when only those remain, it returns a stop (BU4.3).
-2. A run has one worker writing at a time, whether it builds or fixes. Before any worker starts, an earlier one that hasn't reported (it timed out, stalled, or the run was stopped) is stopped first.
+2. A run has one worker writing at a time, whether it builds or fixes. Before any worker starts, an earlier one that hasn't reported (it timed out, stalled, or the run was stopped) is stopped first, and its uncommitted edits are saved as a patch and cleared (BU8.3).
 3. Read-only work (gap-finder, scouts, final reviewers, security pass) runs in parallel freely.
 
 **Must do:**
