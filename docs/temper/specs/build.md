@@ -1,6 +1,6 @@
 # build
 
-**Owns:** plan format, task loop, optional parallel workers, warm resume, commits and trailers. **Paths:** `scripts/temper_run.py`, `scripts/temper_plan.py`, `scripts/temper_brief.py`, `src/agents/worker*`.
+**Owns:** plan format, task loop, warm resume, commits and trailers. **Paths:** `scripts/temper_run.py`, `scripts/temper_plan.py`, `scripts/temper_brief.py`, `src/agents/worker*`.
 **Links:** [flow](flow.md) (stop list FL7, rulings FL8), [review](review.md), [records](records.md), [harness](harness.md) (tiers, preflight), [index](index.md) (X1–X5).
 
 ## BU0. No test harness
@@ -13,13 +13,13 @@ If the project has no runnable tests, temper asks one question at gate 1 (or at 
 2. Each task has:
    - **Goal**;
    - **Spec:** the sections it delivers (`[spec#section]`), which its reviewer checks against, including the section that holds the finish line ([docs-model](docs-model.md) DM2.6);
-   - **Files:** expected paths (informational, not enforced; used to judge whether tasks may run side by side, BU5);
+   - **Files:** expected paths (informational, not enforced);
    - **Tests:** behaviours to prove, with expected values from the spec (guidance, not contract items);
    - **Acceptance:** commands in a fenced block, one per line, exit code 0 = pass;
    - **Tier:** trivial, standard or complex, with a one-line reason; standard is the default, complex needs a stated reason;
    - **Depends:** task numbers that must finish first; only real dependencies.
 3. Plans carry contracts, not code. Decisions made while planning are listed at the end of the plan.
-4. `temper_plan.py lint` checks: required fields, fenced acceptance, valid Depends (no cycles, no unknown tasks), every changed spec section claimed by at least one task, and warns on a pure chain with no stated reason.
+4. `temper_plan.py lint` checks: required fields, fenced acceptance, valid Depends (no cycles, no unknown tasks) and every changed spec section claimed by at least one task.
 5. Plan review ([review](review.md) RV6), then the build starts. No gate.
 6. A plan amendment mid-run is committed and recorded as a ruling.
 
@@ -51,14 +51,18 @@ For each task, in turn (BU5):
 4. **Per-dispatch timeout** (default 30 min, configurable). A timed-out or stalled worker gets one fresh retry; a second failure is an open blocker. Stalls are recorded.
 5. **Reviewer can't start** (no agent available or every attempt fails): stop (FL7.3). "Unavailable" is never recorded as a pass.
 
-## BU5. Parallel workers (optional)
+## BU5. One worker at a time
 
-1. Tasks run one at a time by default, in the run checkout. `temper_run.py next` names the next task: the first in plan order whose Depends are finished, skipping tasks behind an open blocker; when only those remain, it returns a stop (BU4.3).
-2. The orchestrator may have up to 3 workers building at once, counting the one in the run checkout, when it judges that it helps, and only when all of these hold: the tasks don't depend on each other; their Files don't overlap; none touches a shared file (lockfiles, migrations, generated files such as `dist/**`). When in doubt, serial.
-3. Each side-by-side worker builds in its own git worktree, which the orchestrator creates detached from the run branch's current tip (never the harness's own worktree default) and removes afterwards. Two workers never share a checkout.
-4. Workers never commit, so a side-by-side result is a set of uncommitted changes. When its task's turn comes, in plan order, the orchestrator applies those changes to the run checkout, and the task goes through the normal loop from BU3.3 on the combined tree: acceptance, commit (with its trailers, BU7), tamper scan, review. Once its changes are applied, the side-by-side worktree is removed, and all later work on that task (acceptance fixes, review fixes) happens in the run checkout. Changes that don't apply cleanly are rolled back first, so the run checkout is clean, and are then rebuilt or resolved by a worker in the run checkout (the same worker resumed, or a fresh one with the task's brief), going through the same loop.
-5. This is the orchestrator's judgement, written in prose: no script schedules, tracks or measures side-by-side work. Each use is recorded as a ruling (which tasks, and why they were judged independent), so it shows in the PR's Decisions. No preflight probe checks for side-by-side worktrees ([harness](harness.md) HA5): when one can't be made, or its worker reports it can't write there, that task's side-by-side work is discarded, the worktree removed if it was made, and the task runs in the run checkout in its turn, recorded as a ruling.
-6. Read-only work (gap-finder, scouts, final reviewers, security pass) runs in parallel freely.
+1. Tasks run one at a time, in the run checkout. `temper_run.py next` names the next task: the first in plan order whose Depends are finished, skipping tasks behind an open blocker; when only those remain, it returns a stop (BU4.3).
+2. A run has one worker writing at a time, whether it builds or fixes. Before any worker starts, an earlier one that hasn't reported (it timed out, stalled, or the run was stopped) is stopped first, and its uncommitted edits are saved as a patch and cleared (BU8.3).
+3. Read-only work (gap-finder, scouts, final reviewers, security pass) runs in parallel freely.
+
+**Must do:**
+- no spec, skill or guide page lets two workers of a run write at once;
+- read-only work may still run in parallel.
+
+**May miss:**
+- worktrees left by side-by-side workers of an older temper: a resumed run doesn't remove them; `git worktree list` shows them.
 
 ## BU6. Finishing a task
 
@@ -91,6 +95,6 @@ For each task, in turn (BU5):
 1. A run that stops, crashes, or hits a quota resumes from the live log.
 2. Finished tasks are never redone. The current task resumes its worker or reviewer session if the harness still has it; otherwise a fresh agent gets the record of the task so far (brief, diff, findings, rulings).
 3. Uncommitted edits left by a crashed worker are saved as a patch under the run record, recorded, and discarded from the tree, so preflight's clean-tree check passes; the task restarts or resumes from its last commit.
-4. A task left unfinished resumes in the run checkout from its last commit; its commits stay on the run branch. Side-by-side worktrees (BU5) are not resumed: the orchestrator removes any left over, records a ruling naming the tasks whose work was discarded, and those tasks are built again in the run checkout.
+4. A task left unfinished resumes in the run checkout from its last commit; its commits stay on the run branch.
 5. The resume type (warm or cold) and what it resumed from are recorded.
 6. Run state written by a temper that built tasks in separate lane worktrees is read as finished only where its work is already on the run branch (a landed task, or a lane whose branch is an ancestor of the run HEAD). Anything else is refused, with the fix: finish that run with the older temper, or end it and start a new run.

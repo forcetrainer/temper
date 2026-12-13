@@ -1,10 +1,10 @@
-# Parallel tasks: a modest speed-up, done carefully
+# One worker writes at a time; read-only work runs in parallel
 
-**Claim:** Running independent tasks at the same time makes a typical feature about 1.2–1.4 times faster, not 2–3 times. It is safe only with declared file ownership, a single controller that lands one change at a time, and a check on the combined result.
+**Claim:** One worker writing at a time is the safer rule. Read-only work (reviews, scouting) can run in parallel. Letting several workers write at once gains little for the extra cost and risk.
 
-**Strength:** Moderate. Independent benchmarks agree on the risks and on what makes it safe. The speed estimate comes from our own plans and has not yet been measured in real runs.
+**Strength:** Moderate. Independent benchmarks agree on the risks; the reported gains from parallel agents are small and cost more.
 
-**Last checked:** 2026-12-10
+**Last checked:** 2026-12-12
 
 ## Sources
 
@@ -17,18 +17,16 @@
 | [Cognition, "Don't build multi-agents"](https://cognition.com/blog/dont-build-multi-agents) | Parallel agents make conflicting hidden decisions. | Vendor argument, no numbers |
 | [gstack parallel crews](https://github.com/garrytan/gstack/blob/main/docs/unattended.md) | File ownership, a single controller that merges, pinned landings, and re-review when a merge touches reviewed code. | Vendor mechanism; outcomes self-reported |
 | [Claude Code](https://code.claude.com/docs/en/agent-teams) and [Codex](https://learn.chatgpt.com/docs/agent-configuration/subagents) docs | Both advise against parallel agents editing the same files. | Vendor guidance |
+| [When Are Parallel Subagents Effective for Coding?](https://arxiv.org/abs/2611.33893) (2026) | On randomly drawn repository-construction tasks, parallel subagents raised hidden-test pass rates by about 1 to 5 percentage points, at up to 3.8 times the cost of a single agent; gains were larger on hard tasks. | Independent benchmark; full text not read |
 
 No source measures a speed-up for parallel tasks *within one plan*. The gains people report are more changes shipped, not one change finished faster.
 
 ## What the tool does
 
-- The planner declares only real dependencies between tasks.
-- Up to 3 tasks run at once, each in its own copy of the code (a git worktree). A task starts only when its dependencies are done and its files don't overlap a running task's or a shared file (lockfiles, migrations, generated files).
-- Only the controller lands tasks, one at a time, in plan order. If landing changed anything the reviewer saw, checks re-run and the changed lines are reviewed again.
-- Every run records its real speed-up. If it stays below 1.15×, parallel tasks switch off.
-
-**2026-12-10 note:** the rule above is replaced. Tasks now run one at a time in the run checkout. Side-by-side workers are an optional judgement by the orchestrator, used only when tasks are clearly independent and their files don't overlap. The sources and the research above still stand; the 3-at-once rule, the automatic 1.15× switch-off and the speed-up measurement were removed.
+- One worker writes at a time, in the run checkout, whether it builds or fixes. A worker that hasn't reported is stopped first, and its uncommitted edits are saved as a patch and cleared.
+- Read-only work (gap-finder, scouts, final reviewers, security pass) runs in parallel.
+- Every task is committed and reviewed in plan order, so each commit works on its own.
 
 ## What would change this
 
-Measured speed-ups from real runs, either well above or below the estimate, or a rise in defects found at final review in runs that used parallel tasks.
+Measured results from real runs showing that parallel writers finish a change faster at a similar cost, without more defects found at final review.

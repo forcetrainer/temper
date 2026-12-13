@@ -34,7 +34,7 @@ User-run, any time:
 
 ## HA5. Preflight (every build, the moment the user approves or says go)
 
-The run-checkout check (Claude Code) is not a preflight probe: it runs earlier, at intake, when temper enters the run checkout ([flow](flow.md) FL1.5), and is the only worktree check. There is no probe for side-by-side worktrees; a side-by-side worktree that can't be made means that task runs in the run checkout ([build](build.md) BU5).
+The run-checkout check (Claude Code) is not a preflight probe: it runs earlier, at intake, when temper enters the run checkout ([flow](flow.md) FL1.5), and is the only worktree check.
 
 Probes, each a few seconds, none touching real branches:
 - `.git` writable: write and delete a scratch object and ref;

@@ -88,19 +88,9 @@ class LintTests(unittest.TestCase):
         self.assertTrue(any("complex" in x for x in e))
         self.assertEqual(lint_text(task(1, tier="complex (risky)"))[0], [])
 
-    def test_pure_chain_warning(self):
-        chain = task(1) + task(2, depends="1") + task(3, depends="2")
-        e, w = lint_text(chain)
-        self.assertEqual(e, [])
-        self.assertEqual(len(w), 1)
-        reason = "## Decisions made while planning\n\n- **Chain:** each builds on the last.\n"
-        _, w = lint_text(chain + "\n" + reason)
-        self.assertEqual(w, [])
-        # a Chain line outside the Decisions section does not count
-        _, w = lint_text("- **Chain:** nope\n\n" + chain)
-        self.assertEqual(len(w), 1)
-        _, w = lint_text(chain + "\n## Decisions made while planning\n\n- **Chain:**\n")
-        self.assertEqual(len(w), 1)
+    def test_a_chain_of_dependencies_has_no_warning(self):
+        e, w = lint_text(task(1) + task(2, depends="1") + task(3, depends="2"))
+        self.assertEqual((e, w), ([], []))
 
     def test_empty_acceptance_and_unclosed_fence(self):
         e, _ = lint_text(task(1, acceptance="```\n```"))

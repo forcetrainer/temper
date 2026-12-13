@@ -356,6 +356,21 @@ class ResumeTests(unittest.TestCase):
             with open(os.path.join(r.repo, "f3.txt")) as fh:
                 self.assertEqual(fh.read(), "half done\n")
 
+    def test_resume_after_a_failed_dispatch_clears_the_stalled_workers_edits(self):
+        # BU5.2, BU8.3: the stopped worker's edits are saved as a patch and cleared,
+        # and the task stays running so a fresh worker can continue it
+        with Run([simple(1)]) as r:
+            tr.start_task(r.repo, r.run, 1)
+            write(os.path.join(r.repo, "f1.txt"), "half done\n")
+            self.assertEqual(tr.dispatch_failed(r.repo, r.run, 1, "timeout")["action"], "retry")
+            res = tr.resume(r.repo, r.run)
+            self.assertEqual(len(res["saved"]), 1)
+            with open(os.path.join(r.repo, res["saved"][0])) as fh:
+                self.assertIn("half done", fh.read())
+            self.assertEqual(g(r.repo, "status", "--porcelain"), "")
+            self.assertEqual(res["resume"], [1])
+            self.assertEqual(tr.next_tasks(r.repo, r.run)["running"], [1])
+
 class InitTests(unittest.TestCase):
     def test_init_refuses_a_dirty_tree_and_a_missing_ignore_rule(self):
         with temp_git_repo() as repo:

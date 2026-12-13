@@ -21,7 +21,6 @@
 - **Run:** one execution of the flow for one request, from approval (or go, for gear 1) to the PR.
 - **Run checkout:** the run's own worktree, on the run branch, where specs, plans and every task are built and committed.
 - **Run record (compact):** the small, permanent, local summary of a run, written at the end.
-- **Side-by-side worker:** an optional worker that builds a task in its own throwaway worktree while another task is in progress; its result still goes through the task loop one task at a time ([build](build.md) BU5).
 - **Spike:** an experiment with no spec or gates, on a branch marked not for merge.
 - **Stop:** the run waiting on the user. Only for the four conditions on the stop list.
 - **Tier:** a task's model strength: trivial, standard or complex.
