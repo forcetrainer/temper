@@ -9,15 +9,15 @@ No agent reviews work it wrote. Every reviewer is a fresh agent at the reviewed 
 
 ## RV2. Task reviewer
 
-1. Input: the task diff against its start commit, including new and untracked files; the task's spec sections; the acceptance results.
-2. Checks: the change does what the task's spec sections promise; real bugs; each new test fails without the change (by reverting or mutating the change in a scratch copy, never in the run checkout).
+1. Input: the task diff against its start commit, including new and untracked files; the task's spec sections; the acceptance results; the open flags of the tamper scan (RV8).
+2. Checks: the change does what the task's spec sections promise; real bugs; each new test fails without the change (by reverting or mutating the change in a scratch copy, never in the run checkout); each tamper flag is an edit the task's spec sections (gear 1: the request) call for; implementation code doesn't special-case test inputs. A flagged edit they don't call for is a `behaviour` finding that matters (`worse`).
 3. Output: a verdict in the schema `schemas/verdict.json`. Every finding is reported, none filtered. Each finding has: location, evidence (glossary), effect (`behaviour`, `test-quality`, `style`, `rule`), severity (high, medium, low), a summary of at most 100 characters, whether it matters (RV4: `must-do`, `worse`, `harm` or `no`) with the reason in at most 100 characters, and three flags: `security` (a security problem), `human_action` (needs an action only a human can take), `breaks_relied_behaviour` (the fix would change behaviour users rely on). The schema `schemas/verdict.json` is owned here.
 4. The reviewer writes nothing to the repo.
 5. An invalid verdict gets one retry, by resuming the reviewer with the validation error.
 
 ## RV3. Evidence gate
 
-`temper_dispose.py` checks each finding's evidence: the file exists, the line is in range, and the quoted snippet matches the file on disk. A finding that fails is advisory and marked "unverified evidence".
+`temper_dispose.py` checks each finding's evidence: the file exists, the line is in range, and the quoted snippet matches the file on disk. A quote that isn't on disk may instead match lines the change under review removed, so a removed assertion, threshold or test file can be reported. A finding that fails is advisory and marked "unverified evidence".
 
 ## RV4. Disposition
 
@@ -86,7 +86,27 @@ The limits on task, spec and plan reviews (BU4, RV5, RV6) are separate and uncha
 
 ## RV8. Tamper scan
 
-`temper_tamper.py` flags, in a diff: deleted, skipped or disabled tests; edits to existing tests outside the task's spec sections; loosened assertions or thresholds; edits to acceptance commands; special-casing of test inputs in implementation code (best effort). Edits that match a recorded `plan.amend` or `spec.change` event are not flags; they are listed in Spec changes. Other flags in the task loop are not disposition findings: they block finishing the task until a re-scan of the task is clean or a `tamper-ack` ruling accepts them ([build](build.md) BU6.2). Flags at final review lead the PR.
+1. `temper_tamper.py` flags, in a diff: deleted tests; skipped, disabled or deselected tests; edited or removed assertions and expected data in existing tests; loosened thresholds; edits to acceptance commands; edits to spec text since approval; test changes hidden from the diff. It reads lines, not meaning: whether an edit is justified is the reviewer's judgment (RV2).
+2. **A deleted test is one flag.** Changed lines inside its old body, up to the next test definition, aren't flagged as well. A renamed test class doesn't hide edits to the tests inside it.
+3. Edits that match a recorded `plan.amend` or `spec.change` event are not flags; they are listed in Spec changes. No other edit can be exempted before the scan.
+4. Flags are not disposition findings. On a task they block finishing ([build](build.md) BU6.2) until a re-scan has none open. An open flag closes when the edit is reverted or the flag is accepted:
+   - **a task with a reviewer:** the scan runs before the review, and the reviewer gets its open flags. A verdict on an unscanned commit is refused: scan, then resume the reviewer with the flags for a new verdict. Recording the review with nothing open accepts that commit's flags, with "accepted by the task review" as the reason. `tamper-ack` refuses on such a task.
+   - **a task without one** (trivial tier): the orchestrator accepts with a `tamper-ack` ruling.
+   - **final review:** the main final reviewer, when there is one, gets the open flags first. The orchestrator accepts the ones it doesn't report with `tamper-ack`.
+5. **An acceptance lasts until the file changes.** It is kept for the run with the flagged file's version. A later scan, of the task or the whole change, doesn't reopen that flag while the file is the same. Any edit to the file reopens it. A flag that was never accepted is open even when others on the same file were accepted.
+6. Flags lead the PR, open or accepted, an accepted one with its reason. A flag accepted on a task isn't listed again for final review.
+
+**Must do:**
+- the scan over `e30886f..ab270e4` gives about 88 flags, not 313, and every deleted test is still flagged;
+- an accepted flag isn't raised again while its file is unchanged, and is raised again after any edit to that file;
+- given a changed expected value, a loosened threshold, a removed assertion and a deleted test file that the spec doesn't call for, the task reviewer reports each one and the task can't finish with any of them in place;
+- on a task with a reviewer, the orchestrator can't accept a flag itself.
+
+**May miss:**
+- the scripts check that a scan came before the verdict, not that the reviewer was shown its flags; at final review they check neither before `tamper-ack`;
+- an edit to one part of a test file reopens the accepted flags on the rest of it;
+- a changed assertion inside a renamed test shows only as the old test being deleted;
+- acceptances don't carry over to a later run on the same PR.
 
 ## RV9. Security
 
