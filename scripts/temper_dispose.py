@@ -223,7 +223,10 @@ class RepoView:
                 "--base %s is not an ancestor of HEAD in %s; pass the branch's merge base "
                 "(git -C %s merge-base <default-branch> HEAD)" % (base, self.top, self.top)
             )
-        self.diff = _names(_git(self.top, "diff", "--no-color", "--no-ext-diff", "--no-relative", "--name-only", "--no-renames", "-z", base, "--"))
+        self.diff = set()  # changed since base, or since the start of the change under review
+        for start in {base, self.since}:
+            self.diff |= _names(_git(self.top, "diff", "--no-color", "--no-ext-diff", "--no-relative", "--name-only",
+                                     "--no-renames", "-z", start, "--"))
         self.untracked = _names(_git(self.top, "ls-files", "--others", "--exclude-standard", "-z"))
         self.at_base = _names(_git(self.top, "ls-tree", "-r", "--name-only", "-z", base))
         self.tracked = _names(_git(self.top, "ls-files", "-z"))

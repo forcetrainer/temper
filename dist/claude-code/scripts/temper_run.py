@@ -1136,7 +1136,8 @@ def block_task(cwd, run_id, task, summary, now=None):
 def reviewed(cwd, run_id, task, round_, now=None):
     """Record a review round; after round 2 an open real defect is a blocker (BU4.1). The
     open count is that of the verdict disposed for HEAD (BU6.2); repeating a call changes nothing.
-    With nothing open, that commit's open tamper flags are accepted (RV8.4)."""
+    With nothing open, that commit's open tamper flags are accepted (RV8.4), unless a finding
+    that matters has unverified evidence: it may be about one of them."""
     with _locked(cwd, run_id) as st:
         n = int(task)
         lane = _task(st, n)
@@ -1168,7 +1169,7 @@ def reviewed(cwd, run_id, task, round_, now=None):
                                     % (open_defects, round_), now)
         res["status"] = lane["status"]
         tam = lane.get("tamper") or {}
-        if not open_defects and tam.get("open") and tam["head"] == head:
+        if not open_defects and not disposed.get("unverified") and tam.get("open") and tam["head"] == head:
             _accept_flags(st, n, tam, "accepted by the task review", now)
         disposed["result"] = res
         return res
@@ -1736,7 +1737,8 @@ def _review_target(st, task):
 # How open flags close on a task with a reviewer (RV8.4); {0} is the run, {1} the task.
 _REVIEW_FLAGS = ("or have the task's reviewer judge it: give the reviewer the open flags, then `temper_run.py dispose "
                  "{0} {1} --verdict <file>` and `temper_run.py reviewed {0} {1} --round <r>` (with nothing open, it "
-                 "accepts them)")
+                 "accepts them, unless a finding that matters has unverified evidence: resume the reviewer for a "
+                 "corrected quote, then dispose and record that verdict)")
 
 
 def _split_accepted(st, where, head, flags):
@@ -1820,6 +1822,11 @@ def tamper_ack(cwd, run_id, task, ruling, now=None):
         raise RunError("tamper-ack needs --ruling <why the flagged edit is legitimate>")
     with _locked(cwd, run_id) as st:
         if str(task) == "final":
+            running = [k for k, v in st["tasks"].items() if v["status"] == RUNNING]
+            if running:  # its flags are its reviewer's to accept
+                raise RunError("task %s is still running; finish it (`temper_run.py finish %s %s`) or block it "
+                               "(`temper_run.py block %s %s --summary <why>`), scan `final` again, then accept"
+                               % (running[0], run_id, running[0], run_id, running[0]))
             holder, tag = st.setdefault("tamper_final", {}), "final"
         else:
             tag = int(task)
@@ -1984,7 +1991,8 @@ def dispose_review(cwd, run_id, task, verdict, area=None, defer=(), now=None, re
     if task_field:  # an open real fork holds the task too, until it is fixed or the user keeps it (`block`)
         out["open"] = sum(r["outcome"] in MERGE_BLOCKING for r in out["dispositions"])
         with _locked(cwd, run_id) as st:
-            _task(st, tag)["disposed"] = {"head": head, "open": out["open"]}
+            _task(st, tag)["disposed"] = {"head": head, "open": out["open"], "unverified": any(
+                r["unverified"] and r["matters"] != "no" for r in out["dispositions"])}
     return out
 
 

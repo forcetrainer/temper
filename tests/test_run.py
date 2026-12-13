@@ -1900,6 +1900,42 @@ class TamperAcceptanceTests(unittest.TestCase):
                 out = tr.dispose_review(r.repo, r.run, task, old)
                 self.assertEqual(out["dispositions"][0]["evidence_ok"], ok)
 
+    def test_an_objection_with_an_unverified_quote_accepts_no_flag(self):
+        with self.repo("standard") as r:
+            self.build(r, 1, {self.T: self.NEW})
+
+            def review(quote, loc=self.T + ":2", **fields):
+                out = tr.dispose_review(r.repo, r.run, 1, {"findings": [_found("a wrong value", loc, quote, **fields)]})
+                self.assertEqual(out["open"], 0)
+                tr.reviewed(r.repo, r.run, 1, 1)
+
+            review("assert f(1) is one, not five", matters="worse")
+            self.assertEqual(events(r.repo, r.run, "ruling"), [])
+            self.refused("corrected quote", tr.finish_task, r.repo, r.run, 1)
+            review("# Plan: fixture", loc="docs/plan.md:1", matters="worse")  # older code: a deferral, not an objection
+            self.assertEqual(tr.finish_task(r.repo, r.run, 1)["status"], "finished")
+
+    def test_an_edit_back_to_the_runs_base_is_still_this_tasks_change(self):
+        with self.repo("standard", "standard") as r:
+            self.build(r, 1, {self.T: self.NEW})
+            r.review(1, 1, 0)
+            tr.finish_task(r.repo, r.run, 1)
+            self.build(r, 2, {self.T: self.OLD})
+            out = tr.dispose_review(r.repo, r.run, 2, {"findings": [
+                _found("undoes task 1's value", self.T + ":2", "assert f(1) == 1", matters="worse")]})
+            self.assertEqual((out["dispositions"][0]["outcome"], out["open"]), ("fix", 1))
+
+    def test_final_flags_are_not_accepted_while_a_task_is_running(self):
+        with Run([simple(1), simple(2, depends=[1])], files={self.T: self.OLD}, tamper_gate=True,
+                 review_gate=True) as r:
+            self.build(r, 1, {self.T: self.NEW})
+            self.assertEqual(self.scan(r, "final"), ([self.A], []))
+            self.refused(("finish %s 1" % r.run, "block %s 1" % r.run), tr.tamper_ack, r.repo, r.run, "final", "fine")
+            self.assertEqual(self.scan(r, 1), ([self.A], []))
+            tr.block_task(r.repo, r.run, 1, "review cap")  # task 2 stays pending behind it
+            self.scan(r, "final")
+            tr.tamper_ack(r.repo, r.run, "final", "the spec changed it")
+
     def test_an_acceptance_lasts_until_the_file_changes(self):
         with self.repo("trivial", "trivial") as r:
             self.build(r, 1, {self.T: self.NEW})
@@ -1909,8 +1945,10 @@ class TamperAcceptanceTests(unittest.TestCase):
             tr.tamper_ack(r.repo, r.run, 1, "the spec changed it")
             tr.finish_task(r.repo, r.run, 1)
             self.build(r, 2, {self.T: self.NEW.replace("== 2", "== 6")})
-            self.assertEqual(self.scan(r, "final"), ([self.A, self.B], []))
-            tr.tamper_ack(r.repo, r.run, "final", "both are in the spec")
+            tr.tamper_ack(r.repo, r.run, 2, "the spec changed it")
+            tr.finish_task(r.repo, r.run, 2)
+            self.assertEqual(self.scan(r, "final"), ([self.A], [self.B]))  # task 2 edited task 1's file
+            tr.tamper_ack(r.repo, r.run, "final", "it is still in the spec")
             self.assertEqual(self.scan(r, "final"), ([], [self.A, self.B]))
 
     def test_a_flag_never_accepted_is_open_beside_accepted_ones_in_the_same_file(self):
