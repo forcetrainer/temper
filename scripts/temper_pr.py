@@ -46,8 +46,8 @@ CLI:
     --input is copied into the run record as pr-input.json: a later run on the PR reads
     its advisory and blockers from there.
 
-Tamper flags are read from the run log (`tamper` events, and `tamper ack`
-rulings) and lead Needs your attention, open or accepted. A run branch that
+Tamper flags are read from the run log (`tamper` events, and `tamper review`
+and `tamper ack` rulings) and lead Needs your attention, open or accepted. A run branch that
 edits temper.toml is flagged (the run used the base commit's version).
 Blocker events with no task, or whose task has no blocked lane, are listed too.
 
@@ -300,16 +300,12 @@ def _what(inp):
 
 def tamper_status(events):
     """[(task or "final", kinds, paths, "open" or how it was accepted)]: the open flags of each last
-    scan, then the accepted ones. An accepted file is dropped once a scan no longer lists it under
-    `accepted`: the edit was reverted, or is open again. Only `reviewed` writes `tamper review:`."""
+    scan, then every acceptance, also of an edit undone later. Only `reviewed` writes `tamper review:`."""
     open_, accepted = {}, []
     for e in events:
         key = e.get("task", "final")
         how, _, why = str(e.get("ruling", "")).partition(": ")
         if e.get("ev") == "tamper":
-            kept = e.get("accepted") or []
-            accepted = [(k, kinds, [p for p in paths if p in kept], s) for k, kinds, paths, s in accepted]
-            accepted = [a for a in accepted if a[2]]
             open_.pop(key, None)
             if e.get("kind", "clean") != "clean" or e.get("paths"):
                 open_[key] = (e.get("kind", ""), e.get("paths") or [])

@@ -1975,26 +1975,32 @@ class TamperAcceptanceTests(unittest.TestCase):
             tr.commit_task(r.repo, r.run, 1, "feat", "drop it again", [self.T])
             self.assertEqual(self.scan(r, 1), ([("deleted-test", "test file deleted")], []))
 
-    def test_an_accepted_edit_to_a_test_this_run_added_stays_in_the_pr(self):
-        new = "tests/test_new.py"
-        with self.repo("trivial", "trivial") as r:
-            self.build(r, 1, {new: self.OLD})
-            tr.finish_task(r.repo, r.run, 1)
-            self.build(r, 2, {new: self.NEW})
-            tr.tamper_ack(r.repo, r.run, 2, "the spec changed it")
-            tr.finish_task(r.repo, r.run, 2)
-            self.assertEqual(self.scan(r, "final"), ([], []))  # the run's base has no such file
-            self.assertEqual(temper_pr.tamper_status(events(r.repo, r.run)),
-                             [(2, "edited-assertion", [new], "accepted: the spec changed it")])
-
-    def test_a_restart_forgets_what_was_accepted(self):
+    def test_a_restarted_task_starts_with_nothing_accepted(self):
         with self.repo("standard") as r:
             self.build(r, 1, {self.T: self.NEW})
             tr.block_task(r.repo, r.run, 1, "review cap")
+            tr.restart_task(r.repo, r.run, 1)
             self.scan(r, "final")
             tr.tamper_ack(r.repo, r.run, "final", "the spec changed it")
-            tr.restart_task(r.repo, r.run, 1)
+            tr.start_task(r.repo, r.run, 1)
             self.assertEqual(self.scan(r, "final"), ([self.A], []))
+
+    def test_an_acceptance_ends_when_a_task_starts_on_another_version(self):
+        with self.repo("trivial", "trivial", "trivial") as r:
+            def drop(n):
+                tr.start_task(r.repo, r.run, n)
+                os.remove(os.path.join(r.repo, self.T))
+                tr.commit_task(r.repo, r.run, n, "feat", "drop", [self.T])
+                return self.scan(r, n)
+
+            gone = ("deleted-test", "test file deleted")
+            drop(1)
+            tr.tamper_ack(r.repo, r.run, 1, "the spec removed it")
+            tr.block_task(r.repo, r.run, 1, "stuck")
+            tr.start_task(r.repo, r.run, 2)
+            r.do(2, {self.T: self.OLD})  # puts it back, and is blocked before its scan
+            tr.block_task(r.repo, r.run, 2, "stuck")
+            self.assertEqual(drop(3), ([gone], []))
 
 
 class FinalReviewRound3Tests(unittest.TestCase):

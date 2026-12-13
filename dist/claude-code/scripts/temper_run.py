@@ -704,6 +704,9 @@ def start_task(cwd, run_id, task, now=None):
         if not _is_clean(co):
             raise RunError("the run checkout %s is not clean; run `temper_run.py resume %s` to save and clear it"
                            % (co, run_id))
+        if lane["attempt"] > 1:  # its scans won't cover the earlier attempts' commits: final review judges those
+            st["tamper_accepted"] = {}
+        _still_accepted(st, tip)
         lane.update(path=co, branch=st["branch"], start=tip)
         lane.update(status=RUNNING, t_start=now, t_end=None)
         return {"task": n, "path": lane["path"], "branch": lane["branch"], "base": tip, "note": None}
@@ -779,8 +782,6 @@ def restart_task(cwd, run_id, task, reset_limits=False, ruling=None, now=None):
         if cleared:
             new["cleared_blockers"] = cleared
         st["tasks"][str(n)] = new
-        if "tamper_accepted" in st:  # no later scan of this task covers its earlier commits: final review judges them
-            st["tamper_accepted"] = {}
         if reset_limits:
             _ev(st, {"ev": "ruling", "task": n, "ruling": "limits reset for task %d" % n,
                      "summary": _clip(ruling)}, now)
@@ -1743,23 +1744,14 @@ _REVIEW_FLAGS = ("or have the task's reviewer judge it: give the reviewer the op
                  "corrected quote, then dispose and record that verdict)")
 
 
-def _split_accepted(st, where, head, flags):
-    """(open flags, accepted flags). An acceptance whose file is no longer the version it was given
-    for is forgotten for good (RV8.5). Equal flags are counted, so one acceptance covers one flag."""
+def _still_accepted(st, commit):
+    """{path: flags accepted}. An acceptance whose file is at another version at `commit` is
+    forgotten for good (RV8.5)."""
     import temper_tamper
     memory = st.get("tamper_accepted", {})
-    for path in [p for p, a in memory.items() if a["blob"] != temper_tamper.blob_at(where, head, p)]:
+    for path in [p for p, a in memory.items() if a["blob"] != temper_tamper.blob_at(st["checkout"], commit, p)]:
         del memory[path]
-    left = {path: list(a["flags"]) for path, a in memory.items()}
-    open_, accepted = [], []
-    for f in flags:
-        known, flag = left.get(f["path"], []), [f["kind"], f["detail"]]
-        if flag in known:
-            known.remove(flag)
-            accepted.append(f)
-        else:
-            open_.append(f)
-    return open_, accepted
+    return {path: list(a["flags"]) for path, a in memory.items()}
 
 
 def _accept_flags(st, tag, tam, ruling, now=None):
@@ -1786,9 +1778,8 @@ def tamper_check(cwd, run_id, task, approval=None, now=None):
     finishing it until a re-scan has none open: the edit was reverted, or the
     flag accepted (RV8.4). `flags` holds the open ones, `accepted` those
     accepted before in a file unchanged since. Every scan of a task, and a final
-    scan with any flag to report or clear, is recorded as a `tamper` event (kind
-    `clean` when none is open; `accepted`: the files with an acceptance still kept,
-    whether or not this scan covers them)."""
+    scan with a flag to report or clear, is recorded as a `tamper` event (kind
+    `clean` when none is open)."""
     import temper_tamper
     with _locked(cwd, run_id) as st:
         tag, where, start, _base = _review_target(st, task)
@@ -1806,15 +1797,20 @@ def tamper_check(cwd, run_id, task, approval=None, now=None):
     except temper_tamper.TamperError as exc:
         raise RunError(str(exc))
     with _locked(cwd, run_id) as st:
-        flags, accepted = _split_accepted(st, where, head, res["flags"])
+        left, flags, accepted = _still_accepted(st, head), [], []
+        for f in res["flags"]:
+            known, flag = left.get(f["path"], []), [f["kind"], f["detail"]]
+            if flag in known:
+                known.remove(flag)  # one acceptance covers one of several equal flags
+                accepted.append(f)
+            else:
+                flags.append(f)
         holder = st.setdefault("tamper_final", {}) if tag == "final" else _task(st, tag)
         prior = holder.get("tamper") or {}
         holder["tamper"] = {"open": bool(flags), "head": head, "flags": flags}
-        if flags or (tag != "final") or prior.get("open") or "tamper_accepted" in st:
+        if flags or (tag != "final") or prior.get("open"):
             event = {"ev": "tamper", "kind": _clip(",".join(sorted({f["kind"] for f in flags})) or "clean"),
                      "paths": sorted({f["path"][:300] for f in flags})}
-            if st.get("tamper_accepted"):
-                event["accepted"] = sorted({path[:300] for path in st["tamper_accepted"]})
             if tag != "final":
                 event["task"] = tag
             _ev(st, event, now)

@@ -439,12 +439,6 @@
             "$ref": "#/$defs/path"
           }
         },
-        "accepted": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/path"
-          }
-        },
         "kind": {
           "$ref": "#/$defs/short"
         }
