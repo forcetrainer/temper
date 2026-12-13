@@ -4,7 +4,8 @@ A lighter agent workflow for Claude Code and Codex: from request to reviewed PR,
 
 You describe what you want. temper sizes the work, agrees a spec with you when one is needed (gate 1),
 then plans, builds and reviews it with separate agents and opens a pull request for you to check
-(gate 2). It never merges. The [user guide](docs/guide/README.md) explains how it works.
+(gate 2). It never merges. New here? Start with the
+[Quick start](docs/guide/quick-start.md). The [user guide](docs/guide/README.md) explains how it works.
 
 ## Install
 
