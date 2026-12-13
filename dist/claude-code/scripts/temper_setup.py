@@ -28,9 +28,8 @@ Modes (DM1, DM9):
   Existing files are never overwritten.
 
 On Claude Code, `check` (and `apply`) also print the run-checkout note (HA4.6):
-the check itself runs only when a run starts, and needs writes outside the
-session's working directory allowed and the main checkout root in the
-sandbox's write roots.
+the check itself runs only when a run starts, and needs the main checkout root
+in the sandbox's write roots.
 
 Config (`temper.toml`, repo root, committed): docs_root, test_command, ci.
 Per-tier model overrides live there too ([models.<harness>.<tier>]).
@@ -602,10 +601,9 @@ def run_checkout_note(repo):
     except temper_run.temper_record.RecordError:
         root = repo
     return ("the run-checkout check runs only when a run starts (temper enters the run checkout with "
-            "EnterWorktree and writes its first record from there). It needs writes outside the session's "
-            "working directory allowed (`permissions.blockWritesOutsideWorkingDirectories` must not be on) "
-            "and the main checkout root %s in the sandbox's write roots (`sandbox.filesystem.allowWrite`). "
-            "Setup changes neither; set them yourself if a run start stops on them." % root)
+            "EnterWorktree and writes its first record from there). It needs the main checkout root %s in the "
+            "sandbox's write roots (`sandbox.filesystem.allowWrite`). Setup never changes it; set it yourself if "
+            "a run start stops on it." % root)
 
 
 def _which_probe(name, found, fix):

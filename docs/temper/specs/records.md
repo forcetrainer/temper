@@ -13,6 +13,7 @@ Answer later, without transcripts: where time and tokens went, what stopped and 
 2. **Live log** `live.jsonl`: every event as it happens. Used for warm resume and crash recovery. Deleted when the run ends with a written compact record.
 3. **Compact record** `run.jsonl`: written when the run ends: a PR opened, a spike complete, unfinished (no PR could be opened), or abandoned by the user. A stop leaves the live log in place so the run can resume ([build](build.md) BU8); it is compacted only when the run ends. Kept permanently, with the run's finding list `findings.jsonl` beside it: each finding with the reviewer's reason, read when a later run on the same PR renders the body. It is local and never exported.
 4. Run id: `<yyyymmdd>-<slug>-<4 hex>`.
+5. **Input files.** What the orchestrator writes for a script to read (events, the request, verdicts, fix lists, commit subjects, PR input) goes in the run's input folder, `<checkout>/.temper/input/<run id>/`, never straight into the run record: on Claude Code the session's file tool can't write outside the run checkout. Only scripts write to `.temper/runs/`. Each run has its own folder, so a follow-up in the same checkout never reads an earlier run's verdict or request. The folder is gitignored and goes when the checkout does, so a script copies what a later run needs (the PR input) into the run record. A run with input files already in its record still reads them there.
 
 ## RC3. Writing
 

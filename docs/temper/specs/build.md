@@ -63,8 +63,19 @@ For each task, in turn (BU5):
 ## BU6. Finishing a task
 
 1. A task finishes when its review has no open real defect (or its tier skips review) and the run checkout is clean.
-2. **Finish gate:** `temper_run.py finish` refuses a task unless its latest commit has a clean tamper scan, or its flags were accepted with a `tamper-ack` ruling ([review](review.md) RV8). Acceptance is checked earlier, at commit: with the accept gate (on by default from the CLI), a task commit needs a passing acceptance run on exactly the tree being committed (BU3.3). With the review gate (also on by default from the CLI), `finish` also refuses a task whose tier needs review unless its last recorded review covered the current HEAD with no open real defect; a commit after that review needs a new review first.
-3. There is no landing step: tasks commit straight onto the run branch, so the commits that were reviewed are the branch's commits.
+2. **Finish gate:** `temper_run.py finish` refuses a task unless its latest commit has a clean tamper scan, or its flags were accepted with a `tamper-ack` ruling ([review](review.md) RV8). Acceptance is checked earlier, at commit: with the accept gate (on by default from the CLI), a task commit needs a passing acceptance run on exactly the tree being committed (BU3.3). With the review gate (also on by default from the CLI), `finish` also refuses a task whose tier needs review unless its last recorded review covered the current HEAD with no open real defect; a commit after that review needs a new review first. The open count comes from the disposition the script recorded for that HEAD ([review](review.md) RV4), never from the orchestrator: recording a review is refused when no verdict has been disposed for the current HEAD, or when that disposition already backs an earlier round. A real fork counts as open until a later review finds it fixed, or the user keeps the behaviour and the task is blocked, naming it.
+3. **Agent runs are recorded:** `finish` also refuses a task with no recorded `dispatch` of a builder that reported, or, when its tier needs review, none of a reviewer. The refusal names the event to record.
+4. There is no landing step: tasks commit straight onto the run branch, so the commits that were reviewed are the branch's commits.
+
+**Must do:**
+- no task finishes on a review whose verdict was invalid, missing, or for an earlier commit, or with a fix from that verdict still open;
+- no final-review fix is committed unless the full suite (BU7.6) passed on exactly that tree, or the user chose to commit it with the failing suite as a blocker on the PR;
+- no task finishes with its builder or reviewer missing from the record.
+
+**May miss:**
+- wrong durations or token counts in a recorded dispatch;
+- unrecorded fix rounds, spec and plan reviews, and final reviews;
+- the suite result reported at final review for a commit that isn't a fix.
 
 ## BU7. Commits
 
@@ -73,6 +84,7 @@ For each task, in turn (BU5):
 3. The orchestrator never edits implementation files itself; changes come from workers.
 4. The orchestrator stages explicit paths, never `git add -A`.
 5. The working tree must be clean at run start and after every commit (preflight checks it).
+6. **A final-review fix is committed only after the full suite passes on exactly the tree being committed.** `temper_run.py accept <run> final` runs the project's test command as the approved base sets it, or, when it sets none, every task's acceptance commands. It doesn't run the configured CI entries, which may be file paths; final review covers those ([review](review.md) RV7). The result is recorded like a task's. When the same command fails twice with the same failure, the script says so and the run stops for the user ([flow](flow.md) FL7.3), who chooses: **commit it anyway** (allowed only on a tree whose last suite run failed, with the user's decision recorded; the failing suite becomes a blocker on the PR), or **drop it** (the uncommitted fix is discarded and its finding stays open). temper recommends committing when the suite already failed without the fix. Spikes (no gates) and doc-sync commits (docs only) need no such run.
 
 ## BU8. Warm resume
 

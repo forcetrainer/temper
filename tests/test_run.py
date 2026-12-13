@@ -21,6 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "scripts"))
 sys.path.insert(0, HERE)
 
+import temper_pr  # noqa: E402
 import temper_record  # noqa: E402
 import temper_run as tr  # noqa: E402
 from helpers import temp_git_repo  # noqa: E402
@@ -113,6 +114,15 @@ class Run:
         for name, text in files.items():
             write(os.path.join(lane["path"], name), text)
         return tr.commit_task(self.repo, self.run, task, "feat", subject or "do task %d" % task, list(files))
+
+    # a scripted reviewer: a verdict with `bugs` defects that matter, disposed and recorded
+    def review(self, task, round_, bugs):
+        tr.dispose_review(self.repo, self.run, task, {"findings": [_found("bug %d" % n) for n in range(bugs)]})
+        return tr.reviewed(self.repo, self.run, task, round_)
+
+    def dispatched(self, task, role, outcome="ok"):
+        temper_record.append_event(self.run, {"ev": "dispatch", "task": task, "role": role, "outcome": outcome},
+                                   cwd=self.repo)
 
     def subjects(self):
         return g(self.repo, "log", "--reverse", "--format=%s", "%s..HEAD" % self.base).splitlines()
@@ -226,10 +236,10 @@ class LimitTests(unittest.TestCase):
         with Run([simple(1)]) as r:
             tr.start_task(r.repo, r.run, 1)
             r.do(1, {"f1.txt": "one\n"})
-            first = tr.reviewed(r.repo, r.run, 1, 1, 1)
+            first = r.review(1, 1, 1)
             self.assertTrue(first["fix_round"])
             self.assertIsNone(first["blocker"])
-            second = tr.reviewed(r.repo, r.run, 1, 2, 1)
+            second = r.review(1, 2, 1)
             self.assertIn("review cap", second["blocker"])
             self.assertEqual(tr.status(r.repo, r.run)["tasks"]["1"]["status"], "blocked")
             self.assertEqual([e["task"] for e in events(r.repo, r.run, "blocker")], [1])
@@ -238,7 +248,7 @@ class LimitTests(unittest.TestCase):
         with Run([simple(1)]) as r:
             tr.start_task(r.repo, r.run, 1)
             r.do(1, {"f1.txt": "one\n"})
-            self.assertIsNone(tr.reviewed(r.repo, r.run, 1, 2, 0)["blocker"])
+            self.assertIsNone(r.review(1, 2, 0)["blocker"])
 
     def test_acceptance_failing_twice_the_same_way_is_an_open_blocker(self):
         with Run([simple(1, acceptance=["python3 check.py"])]) as r:
@@ -267,8 +277,8 @@ class LimitTests(unittest.TestCase):
             self.assertEqual(tr.next_tasks(r.repo, r.run)["start"], [1])
             tr.start_task(r.repo, r.run, 1)
             r.do(1, {"f1.txt": "one\n"})
-            tr.reviewed(r.repo, r.run, 1, 1, 2)
-            tr.reviewed(r.repo, r.run, 1, 2, 2)  # open blocker
+            r.review(1, 1, 2)
+            r.review(1, 2, 2)  # open blocker
             nxt = tr.next_tasks(r.repo, r.run)
             self.assertEqual(nxt["start"], [3])
             self.assertIsNone(nxt["stop"])
@@ -541,7 +551,7 @@ class FixRoundTests(unittest.TestCase):
         with Run([simple(1), simple(2, depends=[1]), simple(3)]) as r:
             tr.start_task(r.repo, r.run, 1)
             sha = r.do(1, {"f1.txt": "one\n"})["sha"]
-            res = tr.reviewed(r.repo, r.run, 1, 2, 1)
+            res = r.review(1, 2, 1)
             self.assertIn(sha[:7], res["blocker"])
             self.assertIn("build on top", res["blocker"])
             self.assertIn(sha[:7], events(r.repo, r.run, "blocker")[-1]["summary"])
@@ -653,7 +663,7 @@ class FixRound2Tests(unittest.TestCase):
                              [{"ev": "finish", "task": 1}])
             self.assertEqual(lane_of(r, 1)["status"], "finished")
             for call in (lambda: tr.finish_task(r.repo, r.run, 1), lambda: tr.restart_task(r.repo, r.run, 1),
-                         lambda: tr.reviewed(r.repo, r.run, 1, 1, 0)):
+                         lambda: tr.reviewed(r.repo, r.run, 1, 1)):
                 with self.assertRaises(tr.RunError):
                     call()
             write(os.path.join(r.repo, "f1.txt"), "after finish\n")
@@ -722,7 +732,7 @@ class FixRound2Tests(unittest.TestCase):
         with Run([simple(1)]) as r:
             lane = tr.start_task(r.repo, r.run, 1)
             sha = r.do(1, {"f1.txt": "one\n"})["sha"]
-            tr.reviewed(r.repo, r.run, 1, 1, 1)
+            r.review(1, 1, 1)
             write(os.path.join(lane["path"], "f1.txt"), "unfinished fix\n")
             tr.block_task(r.repo, r.run, 1, "stuck")
             res = tr.restart_task(r.repo, r.run, 1)
@@ -1443,6 +1453,132 @@ class FinalRoundTests(unittest.TestCase):
                                                       "now": {"added": 5, "removed": 1}})
 
 
+class FinalSuiteTests(unittest.TestCase):
+    """BU7.6: a final-review fix is committed only after the full suite passes on exactly its tree."""
+
+    CHECK = "import sys\ntext = open('f1.txt').read()\nprint(text)\nsys.exit('bad' in text)\n"
+    CONFIG = 'test_command = "python3 check.py"\nci = [".github/workflows/ci.yml"]\n'
+
+    def env(self, config=CONFIG, tasks=None, **files):
+        return Run(tasks or [simple(1)], accept_gate=True,
+                   files=dict({"temper.toml": config, "check.py": self.CHECK, "f1.txt": "good\n"}, **files))
+
+    def edit(self, r, text):
+        write(os.path.join(r.repo, "f1.txt"), text)
+
+    def commit(self, r, **kw):
+        return tr.commit_task(r.repo, r.run, "final", "fix", "fix", ["f1.txt"], **kw)
+
+    def accept(self, r):
+        return tr.run_acceptance(r.repo, r.run, "final")
+
+    def refused(self, r, why, **kw):
+        with self.assertRaises(tr.RunError) as cm:
+            self.commit(r, **kw)
+        self.assertIn(why, str(cm.exception))
+        self.assertIn("temper_run.py accept %s final" % r.run, str(cm.exception))
+
+    def blocked(self, r):
+        return [line for line in temper_pr.render(r.run, {}, r.repo).splitlines() if "**Blocker" in line]
+
+    def test_a_fix_needs_the_suite_to_pass_on_exactly_its_tree(self):
+        with self.env() as r:
+            self.edit(r, "better\n")
+            self.refused(r, "no passing acceptance run")
+            # the approved base's command, whatever the branch's temper.toml says now; never the ci entries
+            write(os.path.join(r.repo, "temper.toml"), 'test_command = "false"\n')
+            res = self.accept(r)
+            self.assertEqual((res["task"], res["ok"], res["stop"]), ("final", True, None))
+            g(r.repo, "checkout", "--", "temper.toml")
+            self.refused(r, "changed since its last passing acceptance run")
+            self.assertTrue(self.accept(r)["ok"])
+            self.commit(r)
+            self.edit(r, "best\n")
+            self.refused(r, "changed since its last passing acceptance run")
+            acc = events(r.repo, r.run, "acceptance")
+            self.assertEqual([(e["exit"], "task" in e) for e in acc], [(0, False), (0, False)])
+
+    def test_without_a_test_command_every_tasks_acceptance_runs(self):
+        tasks = [simple(1, acceptance=["python3 check.py"]), simple(2, acceptance=["python3 check.py", "test -f two"])]
+        with self.env(config="", tasks=tasks) as r:
+            self.edit(r, "better\n")
+            self.assertEqual(self.accept(r)["command"], "test -f two")
+            write(os.path.join(r.repo, "two"), "")
+            self.assertTrue(self.accept(r)["ok"])
+
+    def test_spikes_and_docs_commits_need_no_suite(self):
+        with self.env() as r:
+            write(os.path.join(r.repo, "docs/x.md"), "x\n")
+            tr.commit_task(r.repo, r.run, "docs", "docs", "doc-sync", ["docs/x.md"])
+            run = temper_record.new_run("spike", cwd=r.repo)
+            temper_record.append_event(run, {"ev": "run.start", "gear": 1, "class": "spike", "harness": "claude"},
+                                       cwd=r.repo)
+            tr.init_run(r.repo, run, "docs/plan.md", accept_gate=True, review_gate=True)
+            self.edit(r, "bad\n")
+            tr.commit_task(r.repo, run, "final", "chore", "try it", ["f1.txt"])
+
+    def test_the_same_failure_twice_stops_and_the_user_may_commit_anyway(self):
+        with self.env() as r:
+            self.edit(r, "bad\n")
+            self.refused(r, "--anyway needs", anyway="ship it")  # it has not failed on this tree
+            self.assertIsNone(self.accept(r)["stop"])
+            stop = self.accept(r)["stop"]
+            self.assertEqual((stop["options"], stop["recommended"]), (["commit", "drop"], "drop"))
+            self.assertIn("python3 check.py", stop["condition"])
+            with self.assertRaises(tr.RunError):
+                self.commit(r, anyway=" ")
+            self.edit(r, "bad, and changed\n")
+            self.refused(r, "--anyway needs", anyway="the demo is today")
+            self.edit(r, "bad\n")
+            self.commit(r, anyway="the demo is today")
+            self.assertEqual(self.blocked(r), ["- **Blocker:** the full test suite fails: python3 check.py"])
+            self.assertEqual(events(r.repo, r.run, "ruling")[-1]["summary"], "the demo is today")
+            # the next fix has its own two tries; the suite already failed without it
+            self.edit(r, "bad again\n")
+            self.assertIsNone(self.accept(r)["stop"])
+            self.assertEqual(self.accept(r)["stop"]["recommended"], "commit")
+            self.edit(r, "good again\n")
+            self.assertTrue(self.accept(r)["ok"])
+            self.assertEqual(len(self.blocked(r)), 1)  # what is committed still fails
+            self.commit(r)
+            self.assertEqual(self.blocked(r), [])
+
+    def test_anyway_is_only_for_a_final_fix(self):
+        with self.env() as r:
+            tr.start_task(r.repo, r.run, 1)
+            self.edit(r, "bad\n")
+            with self.assertRaises(tr.RunError) as cm:
+                tr.commit_task(r.repo, r.run, 1, "fix", "fix", ["f1.txt"], anyway="why not")
+            self.assertIn("final --anyway", str(cm.exception))
+
+    def test_a_dropped_fix_is_saved_and_cleared(self):
+        with self.env() as r:
+            self.edit(r, "bad\n")
+            self.accept(r)
+            self.assertTrue(self.accept(r)["stop"])
+            res = tr.restart_task(r.repo, r.run, "final", ruling="not worth it")
+            with open(os.path.join(r.repo, res["saved"]), encoding="utf-8") as fh:
+                self.assertIn("+bad", fh.read())
+            self.assertEqual(g(r.repo, "status", "--porcelain"), "")
+            self.assertEqual(events(r.repo, r.run, "ruling")[-1]["summary"], "not worth it")
+            self.edit(r, "bad\n")
+            self.assertIsNone(self.accept(r)["stop"])
+
+    def test_the_cli_takes_final(self):
+        with self.env() as r:
+            self.edit(r, "bad\n")
+
+            def cli(*args):
+                return subprocess.run([sys.executable, tr.__file__, "--repo", r.repo, args[0], r.run, "final", *args[1:]],
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+            self.assertEqual(cli("accept").returncode, 1)
+            commit = ("commit", "--type", "fix", "--subject", "x", "--path", "f1.txt")
+            self.assertEqual(cli(*commit).returncode, 2)
+            proc = cli(*commit, "--anyway", "the demo is today")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(cli("restart").returncode, 0)
+
+
 class FinalReviewRound2Tests(unittest.TestCase):
     """Final-review fixes: the review gate on finish, older run state, no lane fields."""
 
@@ -1453,7 +1589,7 @@ class FinalReviewRound2Tests(unittest.TestCase):
             with self.assertRaises(tr.RunError) as cm:
                 tr.finish_task(r.repo, r.run, 1)
             self.assertIn("never reviewed", str(cm.exception))
-            self.assertTrue(tr.reviewed(r.repo, r.run, 1, 1, 1)["fix_round"])
+            self.assertTrue(r.review(1, 1, 1)["fix_round"])
             with self.assertRaises(tr.RunError) as cm:
                 tr.finish_task(r.repo, r.run, 1)
             self.assertIn("1 real defect(s) open", str(cm.exception))
@@ -1464,13 +1600,16 @@ class FinalReviewRound2Tests(unittest.TestCase):
             self.assertIn("commits after its last review", str(cm.exception))
             self.assertIn("temper_run.py reviewed %s 1 --round" % r.run, str(cm.exception))
             self.assertEqual(tr.status(r.repo, r.run)["tasks"]["1"]["status"], "running")
-            tr.reviewed(r.repo, r.run, 1, 2, 0)
+            r.review(1, 2, 0)
+            r.dispatched(1, "builder")
+            r.dispatched(1, "reviewer")
             self.assertEqual(tr.finish_task(r.repo, r.run, 1)["status"], "finished")
 
     def test_a_trivial_task_skips_review_and_finishes_without_one(self):
         with Run([simple(1, tier="trivial"), simple(2)], review_gate=True) as r:
             tr.start_task(r.repo, r.run, 1)
             r.do(1, {"f1.txt": "one\n"})
+            r.dispatched(1, "builder")
             self.assertEqual(tr.finish_task(r.repo, r.run, 1)["status"], "finished")
             tr.start_task(r.repo, r.run, 2)
             r.do(2, {"f2.txt": "two\n"})
@@ -1484,6 +1623,133 @@ class FinalReviewRound2Tests(unittest.TestCase):
             write(os.path.join(temper_record.run_dir(run, r.repo), "models.json"), "{}\n")
             tr.init_run(r.repo, run, "docs/plan.md")
             self.assertTrue(tr._load(r.repo, run)["review_gate"])
+
+    def test_reviewed_takes_the_open_count_from_the_verdict_disposed_for_head(self):
+        with Run([simple(1)], review_gate=True) as r:
+            tr.start_task(r.repo, r.run, 1)
+            r.do(1, {"f1.txt": "one\n"})
+
+            def refused(round_, why):
+                with self.assertRaises(tr.RunError) as cm:
+                    tr.reviewed(r.repo, r.run, 1, round_)
+                self.assertIn(why, str(cm.exception))
+                self.assertIn("temper_run.py dispose %s 1 --verdict" % r.run, str(cm.exception))
+
+            refused(1, "no valid verdict")
+            first = r.review(1, 1, 2)
+            self.assertEqual((first["open"], first["fix_round"]), (2, True))
+            self.assertEqual(tr.reviewed(r.repo, r.run, 1, 1), first)  # the same call again
+            refused(2, "already backs round 1")
+            with self.assertRaises(tr.RunError):
+                tr.dispose_review(r.repo, r.run, 1, {"findings": "none"})
+            refused(2, "no valid verdict")
+            tr.dispose_review(r.repo, r.run, 1, {"findings": []})
+            write(os.path.join(r.repo, "f1.txt"), "one\ntwo\n")
+            tr.commit_task(r.repo, r.run, 1, "fix", "fix round", ["f1.txt"])
+            refused(2, "not the current HEAD")
+            second = r.review(1, 2, 1)
+            self.assertIn("review cap", second["blocker"])
+            self.assertEqual(tr.reviewed(r.repo, r.run, 1, 2), second)
+            self.assertEqual(len(events(r.repo, r.run, "blocker")), 1)  # not blocked twice
+
+    def test_block_takes_its_summary_from_a_file(self):
+        text = "kept by the user: `id` and $(id) run"
+        with Run([simple(1)]) as r:
+            tr.start_task(r.repo, r.run, 1)
+            path = os.path.join(r.repo, ".temper", "input", "blocker.txt")
+            write(path, text + "\n")
+            proc = subprocess.run([sys.executable, tr.__file__, "--repo", r.repo, "block", r.run, "1",
+                                   "--summary-file", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  universal_newlines=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn(text, json.loads(proc.stdout)["blocker"])
+
+    def test_an_open_real_fork_holds_the_task_until_it_is_fixed_or_blocked(self):
+        fork = _found("anyone can read it", security=True, breaks_relied_behaviour=True)
+        for way_out in ("fix", "keep"):
+            with self.subTest(way_out=way_out), Run([simple(1)], review_gate=True) as r:
+                tr.start_task(r.repo, r.run, 1)
+                r.do(1, {"f1.txt": "one\n"})
+                r.dispatched(1, "builder")
+                r.dispatched(1, "reviewer")
+                for _ in range(2):  # a later verdict that repeats it counts it again
+                    out = tr.dispose_review(r.repo, r.run, 1, {"findings": [fork]})
+                    self.assertEqual((out["open"], out["fix_list"]), (1, []))  # no fix without the user's word
+                    self.assertIn("real fork", out["stop"]["condition"])
+                if way_out == "keep":
+                    tr.block_task(r.repo, r.run, 1, "kept by the user: anyone can read it")
+                    # The PR body clips a long blocker line, so match its start.
+                    self.assertRegex(temper_pr.render(r.run, {}, r.repo),
+                                     r"\*\*Blocker \(task 1\):\*\* .*kept by the user: anyone can")
+                    continue
+                res = tr.reviewed(r.repo, r.run, 1, 1)
+                self.assertEqual((res["open"], res["fix_round"]), (1, True))
+                with self.assertRaises(tr.RunError) as cm:
+                    tr.finish_task(r.repo, r.run, 1)
+                self.assertIn("1 real defect(s) open", str(cm.exception))
+                write(os.path.join(r.repo, "f1.txt"), "two\n")
+                tr.commit_task(r.repo, r.run, 1, "fix", "fix round", ["f1.txt"], round_=2)
+                self.assertEqual(r.review(1, 2, 0)["open"], 0)
+                self.assertEqual(tr.finish_task(r.repo, r.run, 1)["status"], "finished")
+
+    def test_a_verdict_file_that_is_not_json_leaves_no_disposition(self):
+        with Run([simple(1)]) as r:
+            tr.start_task(r.repo, r.run, 1)
+            r.do(1, {"f1.txt": "one\n"})
+            tr.dispose_review(r.repo, r.run, 1, {"findings": []})
+            bad = os.path.join(r.repo, ".temper", "verdict.json")
+            write(bad, "looks good to me")
+            proc = subprocess.run([sys.executable, tr.__file__, "--repo", r.repo, "dispose", r.run, "1", "--verdict",
+                                   bad], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("is not JSON", proc.stderr)
+            with self.assertRaises(tr.RunError):
+                tr.reviewed(r.repo, r.run, 1, 1)
+
+    def test_finish_refuses_while_a_later_verdict_is_not_recorded(self):
+        with Run([simple(1)], review_gate=True) as r:
+            tr.start_task(r.repo, r.run, 1)
+            r.do(1, {"f1.txt": "one\n"})
+            r.dispatched(1, "builder")
+            r.dispatched(1, "reviewer")
+            r.review(1, 1, 0)
+            tr.dispose_review(r.repo, r.run, 1, {"findings": [_found("late bug")]})
+            with self.assertRaises(tr.RunError) as cm:
+                tr.finish_task(r.repo, r.run, 1)
+            self.assertIn("later verdict", str(cm.exception))
+
+    def test_finish_needs_the_builder_and_the_reviewer_in_the_record(self):
+        with Run([simple(1)], review_gate=True) as r:
+            tr.start_task(r.repo, r.run, 1)
+            r.do(1, {"f1.txt": "one\n"})
+            r.review(1, 1, 0)
+
+            def refused(role):
+                with self.assertRaises(tr.RunError) as cm:
+                    tr.finish_task(r.repo, r.run, 1)
+                self.assertIn('"ev":"dispatch","task":1,"role":"%s"' % role, str(cm.exception))
+                self.assertIn("temper_record.py append %s" % r.run, str(cm.exception))
+
+            refused("builder")
+            tr.dispatch_failed(r.repo, r.run, 1, "timeout")  # it never reported
+            r.dispatched(2, "builder")                       # another task's
+            refused("builder")
+            r.dispatched(1, "builder")
+            refused("reviewer")
+            r.dispatched(1, "reviewer")
+            self.assertEqual(tr.finish_task(r.repo, r.run, 1)["status"], "finished")
+
+    def test_a_restarted_task_needs_its_own_builder_in_the_record(self):
+        with Run([simple(1, tier="trivial")], review_gate=True) as r:
+            tr.start_task(r.repo, r.run, 1)
+            r.dispatched(1, "builder")
+            tr.restart_task(r.repo, r.run, 1)
+            tr.start_task(r.repo, r.run, 1)
+            r.do(1, {"f1.txt": "one\n"})
+            with self.assertRaises(tr.RunError):
+                tr.finish_task(r.repo, r.run, 1)
+            r.dispatched(1, "builder")
+            tr.finish_task(r.repo, r.run, 1)
 
     def edit_state(self, r, task, **fields):
         path = os.path.join(temper_record.run_dir(r.run, r.repo), "state.json")
@@ -1972,6 +2238,53 @@ class CleanupTests(unittest.TestCase):
             self.assertFalse(os.path.exists(p1))
             self.assertNotIn(b1, e.local_branches())
             self.assertNotIn(b1, e.remote_heads())
+
+    def test_a_removal_git_could_not_finish_touches_nothing_and_lists_the_commands(self):
+        for where in ("entry", "worktrees", "config"):
+            with self.subTest(unwritable=where), CleanupEnv() as e:
+                run, path, branch, head = e.checkout()
+                e.merged(branch, head)
+                entries = os.path.join(e.root, ".git", "worktrees")
+                target = {"entry": os.path.join(entries, run), "worktrees": entries,
+                          "config": os.path.join(e.root, ".git", "config")}[where]
+                mode = stat.S_IMODE(os.stat(target).st_mode)
+                os.chmod(target, mode & ~0o222)
+                try:
+                    res = e.run()
+                finally:
+                    os.chmod(target, mode)
+                self.assertTrue(os.path.isfile(os.path.join(path, "work-%s.txt" % run)))
+                self.assertEqual(g(path, "status", "--porcelain"), "")
+                self.assertIn(branch, e.local_branches())
+                self.assertIn(branch, e.remote_heads())
+                self.assertEqual(entry(res, run)["removed"], [])
+                self.assertEqual([c["ran"] for c in entry(res, run)["commands"]], [False] * 3)
+                self.assertIn(target, res["failed"][0]["error"])
+                self.assertIn("harness's own approval", res["failed"][0]["error"])
+                for f in res["failed"]:
+                    subprocess.run(shlex.split(f["cmd"]), check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                self.assertFalse(os.path.exists(path))
+                self.assertNotIn(branch, e.local_branches())
+                self.assertNotIn(branch, e.remote_heads())
+
+    def test_config_is_checked_only_when_a_branch_goes_too(self):
+        with CleanupEnv() as e:
+            run, path, branch, head = e.checkout(branch="someone/feature")
+            e.merged(branch, head)
+            config = os.path.join(e.root, ".git", "config")
+            os.chmod(config, 0o444)
+            try:
+                e.run()
+            finally:
+                os.chmod(config, 0o644)
+            self.assertFalse(os.path.exists(path))
+
+    def test_a_dry_run_writes_nothing(self):
+        with CleanupEnv() as e:
+            _, _, branch, head = e.checkout()
+            e.merged(branch, head)
+            with mock.patch.object(tr, "_write_refused", side_effect=AssertionError("a dry run wrote")):
+                self.assertEqual(len(e.run(apply=False)["commands"]), 3)
 
     def test_a_failed_local_branch_delete_holds_back_the_remote_delete(self):
         with CleanupEnv() as e:

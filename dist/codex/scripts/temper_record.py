@@ -717,7 +717,7 @@ def compact_events(events, run_id, skipped=0):
     return _fit_budget(header, task_lines, findings, others)
 
 
-PROTECTED = ("ruling", "alert", "defer", "stop")
+PROTECTED = ("ruling", "alert", "defer", "stop", "blocker")  # blockers: a later run on the PR lists them again
 LOW_SEV = ("low", "minor", "info", "nit", "trivial", "note")
 HIGH_SEV = ("critical", "high", "blocker", "major", "severe")
 
@@ -729,7 +729,7 @@ def _sev_rank(line):
 
 def _fit_budget(header, task_lines, findings, others):
     """Hold the record under MAX_COMPACT_BYTES. Task rows, rulings, alerts,
-    deferrals and stops are kept as long as anything else can be shed; shed
+    deferrals, stops and blockers are kept as long as anything else can be shed; shed
     order: finding summaries, then low-severity findings, then other events;
     only if that is not enough are protected events, then task rows, cut from
     the end. Everything shed is counted in header["dropped"]."""

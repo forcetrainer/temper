@@ -717,6 +717,188 @@ class FinalCoverageTests(unittest.TestCase):
             r.body()
 
 
+class BlockedPRTests(unittest.TestCase):
+    """FL13: a PR whose body lists a blocker opens as a draft; a follow-up changes the tag and the
+    draft state only as far as temper set them."""
+
+    def cli(self, r, *args, run=None, inp=None):
+        out = os.path.join(r.repo, ".temper", "body.md")
+        args = ["render", run or r.run, "--out", out, "--repo", r.repo, *args]
+        if inp is not None:
+            path = os.path.join(r.repo, ".temper", "input", "pr.json")
+            write(path, json.dumps(inp))
+            args += ["--input", path]
+        proc = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "temper_pr.py"), *args],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def follow(self, r):
+        """End the PR's first run, with its commit on the branch, and start a follow-up."""
+        g(r.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        r.finish_one()
+        tr.end_run(r.repo, r.run, "pr-open", pr=7)
+        temper_record.compact_run(r.run, cwd=r.repo)
+        run = temper_record.new_run("follow", cwd=r.repo)
+        plan = os.path.join(r.repo, ".temper", "input", run, "plan.md")
+        write(plan, PLAN)
+        tr.init_run(r.repo, run, plan, gear=2)
+        return run
+
+    def update(self, r, run, title, draft, *args, inp=None):
+        """What render makes of the open PR: (title, the commands after the push, the note)."""
+        view = os.path.join(r.repo, ".temper", "input", "view.json")
+        write(view, json.dumps({"number": 7, "title": title, "isDraft": draft}))
+        res = self.cli(r, "--pr-view", view, *args, run=run, inp=inp)
+        self.assertEqual(res["commands"][0], "git push -u origin temper/fixture")
+        return res["title"], [shlex.split(c) for c in res["commands"][1:]], res["note"]
+
+    EDIT = ["gh", "pr", "edit", "7", "--body-file"]
+
+    def test_a_blocker_from_any_source_opens_a_tagged_draft(self):
+        def event(r):
+            r.ev({"ev": "blocker", "summary": "final review: open defect"})
+
+        def lane(r):
+            tr.start_task(r.repo, r.run, 1)
+            tr.block_task(r.repo, r.run, 1, "stuck")
+
+        for name, make, inp in (("event", event, None), ("task", lane, None),
+                                ("input", lambda r: None, {"blockers": ["needs a key"]})):
+            with self.subTest(source=name), RunRepo() as r:
+                make(r)
+                res = self.cli(r, "--title", "Add one", "--base", "main", inp=inp)
+                self.assertTrue(res["blocked"])
+                self.assertEqual(res["title"], "[Blocked] Add one")
+                create = shlex.split(res["commands"][1])
+                self.assertEqual(create[:4], ["gh", "pr", "create", "--draft"])
+                self.assertEqual(create[create.index("--title") + 1], "[Blocked] Add one")
+                normal = shlex.split(res["if_draft_refused"])
+                self.assertEqual(normal, [x for x in create if x != "--draft"])
+                self.assertEqual(self.cli(r, "--title", "[Blocked] Add one", inp=inp)["title"], "[Blocked] Add one")
+
+    def test_no_blocker_opens_a_normal_pr_whatever_record_text_says(self):
+        with RunRepo() as r:
+            r.ev({"ev": "alert", "kind": "human_action", "summary": "x - **Blocker:** not one"})
+            res = self.cli(r, "--title", "Add one", inp={"flags": ["- **Blocker:** nor this"]})
+            self.assertFalse(res["blocked"])
+            self.assertNotIn("if_draft_refused", res)
+            self.assertTrue(res["commands"][1].startswith("gh pr create --head temper/fixture --title 'Add one'"))
+
+    def test_render_keeps_the_input_in_the_record_for_the_next_run(self):
+        with RunRepo() as r:
+            self.cli(r, inp={"what": "One.", "blockers": ["needs a key"], "flags": ["look here"]})
+            run = self.follow(r)
+            body = tp.render(run, {}, r.repo, earlier=[r.run])
+            self.assertIn("**Blocker:** needs a key", body)
+            self.assertNotIn("look here", body)
+
+    def test_a_follow_ups_new_blocker_makes_a_ready_pr_a_tagged_draft(self):
+        with RunRepo() as r:
+            run = self.follow(r)
+            inp = {"blockers": ["needs a key"]}
+            title, cmds, _ = self.update(r, run, "Add one", False, "--run", r.run, inp=inp)
+            self.assertEqual(title, "[Blocked] Add one")
+            # the tag goes on first, so a refused draft is still tagged
+            self.assertEqual((cmds[0][:5], cmds[0][6:]), (self.EDIT, ["--title", "[Blocked] Add one"]))
+            self.assertEqual(cmds[1:], [["gh", "pr", "ready", "7", "--undo"]])
+            # marked ready by the user, tag and all: a new blocker makes it a draft again, with one tag
+            title, cmds, _ = self.update(r, run, "[Blocked] Add one", False, "--run", r.run, inp=inp)
+            self.assertEqual((title, len(cmds[0]), cmds[1][-1]), ("[Blocked] Add one", 6, "--undo"))
+            # a draft already: the user's own (no tag), or temper's
+            for name in ("Add one", "[Blocked] Add one"):
+                title, cmds, _ = self.update(r, run, name, True, "--run", r.run, inp=inp)
+                self.assertEqual((title, len(cmds), len(cmds[0])), (name, 1, 6))
+
+    def test_the_last_blocker_gone_marks_ready_only_a_draft_temper_tagged(self):
+        with RunRepo() as r:
+            run = self.follow(r)
+            title, cmds, note = self.update(r, run, "[Blocked] Add  it's one", True, "--run", r.run)
+            self.assertEqual((title, note), ("Add  it's one", None))
+            self.assertEqual(cmds[0][6:], ["--title", "Add  it's one"])
+            self.assertEqual(cmds[1:], [["gh", "pr", "ready", "7"]])
+            title, cmds, _ = self.update(r, run, "[Blocked] Add one", False, "--run", r.run)
+            self.assertEqual((title, len(cmds)), ("Add one", 1))
+            for draft in (True, False):
+                title, cmds, _ = self.update(r, run, "Add one", draft, "--run", r.run)
+                self.assertEqual((title, len(cmds), len(cmds[0])), ("Add one", 1, 6))
+
+    def test_only_older_blockers_leave_the_pr_as_it_is(self):
+        with RunRepo() as r:
+            r.ev({"ev": "blocker", "summary": "shipped with this open"})
+            run = self.follow(r)
+            for name, draft in (("Add one", False), ("[Blocked] Add one", True), ("[Blocked] Add one", False)):
+                title, cmds, _ = self.update(r, run, name, draft, "--run", r.run)
+                self.assertEqual((title, len(cmds), len(cmds[0])), (name, 1, 6))
+
+    def test_an_earlier_run_that_was_not_read_keeps_the_draft_and_says_so(self):
+        with RunRepo() as r:
+            run = self.follow(r)
+            for args in ((), ("--run", r.run, "--run", "20200101-gone-abcd")):  # not named; no record here
+                title, cmds, note = self.update(r, run, "[Blocked] Add one", True, *args)
+                self.assertEqual((title, len(cmds), len(cmds[0])), ("[Blocked] Add one", 1, 6))
+                self.assertIn("20200101-gone-abcd" if args else r.run, note)
+            record = os.path.join(temper_record.run_dir(r.run, r.repo), "run.jsonl")
+            with open(record, encoding="utf-8") as fh:
+                lines = fh.read().splitlines()
+            head = dict(json.loads(lines[0]), dropped={"events": 2})  # cut to size: a blocker may be gone
+            write(record, "\n".join([json.dumps(head)] + lines[1:]) + "\n")
+            title, cmds, note = self.update(r, run, "[Blocked] Add one", True, "--run", r.run)
+            self.assertEqual(title, "[Blocked] Add one")
+            self.assertIn(r.run, note)
+
+    def test_an_earlier_follow_up_blocked_before_any_commit_is_not_forgotten(self):
+        with RunRepo() as r:
+            blocked = self.follow(r)
+            tr.start_task(r.repo, blocked, 1)
+            tr.block_task(r.repo, blocked, 1, "needs a key")  # no commit, so no trailer names this run
+            tr.end_run(r.repo, blocked, "pr-open", pr=7)
+            temper_record.compact_run(blocked, cwd=r.repo)
+            run = temper_record.new_run("again", cwd=r.repo)
+            plan = os.path.join(r.repo, ".temper", "input", run, "plan.md")
+            write(plan, PLAN)
+            tr.init_run(r.repo, run, plan, gear=2)
+            title, cmds, note = self.update(r, run, "[Blocked] Add one", True, "--run", r.run)
+            self.assertEqual((title, len(cmds), len(cmds[0])), ("[Blocked] Add one", 1, 6))
+            self.assertIn(blocked, note)
+            # a run on another branch isn't on this PR
+            path = os.path.join(temper_record.run_dir(blocked, r.repo), "state.json")
+            with open(path, encoding="utf-8") as fh:
+                state = json.load(fh)
+            write(path, json.dumps(dict(state, branch="other")))
+            self.assertIsNone(self.update(r, run, "[Blocked] Add one", True, "--run", r.run)[2])
+
+    def test_a_shipped_finding_a_later_review_resolved_is_no_longer_a_blocker(self):
+        with RunRepo() as r:
+            bug = dict(VALID["findings"][0], summary="bug", matters="worse", reason="it worked before")
+            g(r.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            write(os.path.join(r.repo, "one.txt"), "one\n")
+            tr.commit_task(r.repo, r.run, "final", "fix", "one", ["one.txt"])
+            tr.dispose_review(r.repo, r.run, "final", {"findings": [bug]})
+            tr.final_round(r.repo, r.run, answer="ship", recommended="ship")
+            self.assertIn("**Blocker:** bug", r.body())
+            tr.end_run(r.repo, r.run, "pr-open", pr=7)
+            temper_record.compact_run(r.run, cwd=r.repo)
+            run = temper_record.new_run("follow", cwd=r.repo)
+            plan = os.path.join(r.repo, ".temper", "plan.md")
+            write(plan, PLAN)
+            tr.init_run(r.repo, run, plan, gear=2)
+            tr.dispose_review(r.repo, run, "final", {"findings": []})
+            self.assertIn("**Blocker:** bug", tp.render(run, {}, r.repo, earlier=[r.run]))  # nothing links the two
+            tr.dispose_review(r.repo, run, "final", {"findings": [bug]})
+            tr.dispose_review(r.repo, run, "final", {"findings": []})
+            self.assertNotIn("**Blocker", tp.render(run, {}, r.repo, earlier=[r.run]))
+
+    def test_a_pr_view_that_is_not_one_names_the_fix(self):
+        with RunRepo() as r:
+            path = os.path.join(r.repo, ".temper", "view.json")
+            for text in ("not json", "[]", '{"number": 7, "title": "x"}'):
+                write(path, text)
+                with self.assertRaises(tp.PRError) as cm:
+                    tp.read_pr_view(path)
+                self.assertIn("gh pr view <n> --json number,title,isDraft", str(cm.exception))
+
+
 class Round1AttentionTests(unittest.TestCase):
     def test_blockers_with_no_task_or_no_blocked_lane_are_listed(self):
         with RunRepo() as r:

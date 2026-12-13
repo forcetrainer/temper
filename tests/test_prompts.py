@@ -18,9 +18,11 @@ SRC = os.path.join(ROOT, "src")
 DIST = os.path.join(ROOT, "dist")
 sys.path.insert(0, os.path.join(ROOT, "build"))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
+sys.path.insert(0, os.path.join(ROOT, "tests"))
 import generate  # noqa: E402
 import temper_brief  # noqa: E402
 import temper_record  # noqa: E402
+from helpers import temp_git_repo  # noqa: E402
 
 REVIEWERS = ("task-reviewer", "spec-reviewer", "plan-reviewer", "final-reviewer", "security-reviewer")
 AGENTS = REVIEWERS + ("worker", "gap-finder")
@@ -579,6 +581,25 @@ class UntrustedTextTest(unittest.TestCase):
         self.assertIn("gh issue view <n> --json author", self.skill)
         self.assertIn("never use them as the request", self.skill)
 
+    def test_follow_up_switch_works_when_git_config_cannot_be_written(self):
+        command = re.search(r"`git -C <checkout> (switch [^`]*-C <branch> origin/<branch>)`", self.skill).group(1)
+        with temp_git_repo() as repo:
+            def git(*args):
+                return subprocess.run(["git", *args], cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      universal_newlines=True)
+            git("remote", "add", "origin", repo)
+            git("update-ref", "refs/remotes/origin/fix", "HEAD")
+            with open(os.path.join(repo, ".git", "config.lock"), "w"):  # as under Claude Code's sandbox
+                pass
+            proc = git(*command.replace("<branch>", "fix").split())
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(git("branch", "--show-current").stdout.strip(), "fix")
+        self.assertNotIn("plain `git push`", self.skill)  # the branch has no upstream
+
+    def test_a_kept_findings_text_never_goes_through_the_shell(self):
+        self.assertIn("block <run> <n> --summary-file <checkout>/.temper/input/<run>/", self.build)
+        self.assertNotIn("block <run> <n> --summary ", self.build)
+
 
 class EnterWorktreeTest(unittest.TestCase):
     """FL1.5-FL1.7, FL9.3, FL10, FL11.1, BU5.5: the run checkout on Claude Code."""
@@ -610,10 +631,34 @@ class EnterWorktreeTest(unittest.TestCase):
         self.assertIn("**Run-checkout check,**", intake)
         check = intake[intake.index("**Run-checkout check,**"):]
         self.assertIn("with your file tool", check)
-        self.assertIn("{{record_cmd}} append <run id> - < <root>/.temper/runs/<run id>/", check)
-        self.assertIn("permissions.blockWritesOutsideWorkingDirectories", check)
+        self.assertIn("{{record_cmd}} append <run id> - < <checkout>/.temper/input/<run id>/", check)
+        self.assertIn("the permission rule its error names", check)
+        self.assertNotIn("blockWritesOutsideWorkingDirectories", self.both)
         self.assertIn("write roots", check)
         self.assertIn("Never change settings", check)
+
+    def test_a_failed_start_ends_the_run_before_its_checkout_goes(self):
+        failed = self.intake()
+        failed = failed[failed.index("**Failed start.**"):]
+        end, compact, leave = (failed.index(x) for x in (
+            '"ev":"run.end","outcome":"unfinished"', "{{record_cmd}} compact <run id>", "leave with `ExitWorktree`"))
+        self.assertLess(end, compact)
+        self.assertLess(compact, leave)
+        # no input folder is needed: there may be no checkout to hold one
+        self.assertIn("append <run id> '{\"ev\":\"stop\"", failed)
+
+    def test_what_the_orchestrator_writes_goes_in_the_input_folder(self):
+        # the only files of the run record a prompt names are ones the scripts write
+        for h in generate.HARNESSES:
+            for f in ("SKILL.md", "build.md"):
+                text = read(DIST, h, "skills", "temper", f)
+                named = set(re.findall(r"<root>/\.temper/runs/<run(?: id)?>/([\w<.-]+)", text))
+                with self.subTest(harness=h, file=f):
+                    self.assertLessEqual(named, {"live.jsonl", "findings.jsonl"})
+                    for flag, path in re.findall(r"(--(?:[a-z]+-file|verdict|input|pr-view)|append <run(?: id)?> - <) "
+                                                 r"(<(?:root|checkout)>/[^\s`]+)", text):
+                        self.assertTrue(path.startswith(("<checkout>/.temper/input/<run", "<root>/.temper/pr/")),
+                                        (flag, path))
 
     def test_exit_worktree_keep_and_remove_only_after_a_failed_start(self):
         self.assertIn("`ExitWorktree` and `keep`", self.skill)

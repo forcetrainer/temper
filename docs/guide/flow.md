@@ -12,7 +12,7 @@ You're needed at two points: **agreeing what to build** and **checking the resul
 
 Run `setup` first. It adds temper's folders and settings to your project, and checks that your machine can do what a run needs. It shows you what it will add before it adds it, and it never merges anything.
 
-On Claude Code, setup also tells git to ignore `.claude/worktrees/`, where each run's copy of your code lives. It names two settings a run needs, and never changes them for you: Claude Code must be allowed to write outside the folder the session is in (`permissions.blockWritesOutsideWorkingDirectories` off), and your project's main folder must be in the sandbox's write roots.
+On Claude Code, setup also tells git to ignore `.claude/worktrees/`, where each run's copy of your code lives. It names the one setting a run needs, and never changes it for you: your project's main folder must be in the sandbox's write roots.
 
 **Before your first run, commit and push setup's changes.** Setup offers to do this for you on a branch and open a pull request. You merge that pull request. A run starts from the main branch on GitHub, so until setup's changes are there, the first check fails and the run stops.
 
@@ -22,7 +22,7 @@ Describe what you want in your own words, or point at a GitHub issue ("work on #
 
 Every run works in its own copy of your code, the **run checkout**, on its own branch. On Claude Code, temper makes it with Claude Code's own worktree tool and moves your session into it. It then checks straight away that it can still save its run records from there. If it can't, the run stops before any design work, tells you which setting is in the way, and leaves nothing behind. Your session stays in the run checkout until the run ends or you stop it, then goes back to where it was. The copy and its branch are kept, so follow-up work on the pull request picks up where it left off.
 
-**Tidying up.** On Claude Code: temper never merges, so it doesn't know when you have. At the start of your next run, it asks GitHub about each earlier run's pull request. When one has been merged, temper removes that run's copy and the branch it made, and tells you in one line per run what it removed. It leaves a copy with unsaved changes, and branches it didn't make. A branch with commits made after the merge is kept, though its copy is still removed if it has no unsaved changes. If GitHub can't be reached, it skips the tidy-up and carries on.
+**Tidying up.** On Claude Code: temper never merges, so it doesn't know when you have. At the start of your next run, it asks GitHub about each earlier run's pull request. When one has been merged, temper removes that run's copy and the branch it made, and tells you in one line per run what it removed. It leaves a copy with unsaved changes, and branches it didn't make. A branch with commits made after the merge is kept, though its copy is still removed if it has no unsaved changes. If GitHub can't be reached, it skips the tidy-up and carries on. If Claude Code's sandbox would stop the removal halfway, temper leaves everything as it was and asks you to approve each command instead.
 
 Other ways in:
 - **"This is broken"**: a bug. Temper first shows the bug happening in a test that fails, then fixes it.
@@ -78,11 +78,15 @@ The whole change is checked once more, as one piece, because problems hide in th
 
 What matters is fixed and checked again. After two rounds of this on a pull request, counted across all the work on it, temper stops if something that matters is still open. It shows you what is open and how much the code has grown since the first check, and recommends one of three choices: **ship it** (what is open leads the PR), **cut it down** (remove or simplify the part that keeps failing), or **rethink it** (change the spec). You can also ask for one more round of fixes.
 
+Every fix made here must pass the full test suite before it is committed. If the suite fails twice in the same way, temper asks you: **commit it anyway** (the failing suite then leads the PR) or **drop it** (the problem it was fixing stays open).
+
 The spec is then updated with anything settled during the build. It's never rewritten to match what got built: if the two disagree, that's a problem reported to you.
 
 ## 7. ✋ You approve the PR
 
 This is your second decision point. Temper opens the pull request and never merges it.
+
+If something is still blocked, the pull request opens as a **draft**, which GitHub won't merge, with `[Blocked]` at the start of its title. To merge it anyway, press "Ready for review" on GitHub. Otherwise ask for follow-up work: once nothing is blocked, temper takes the tag off and marks the pull request ready. It never marks one ready that you made a draft yourself.
 
 ## What it decides, and what it asks
 
@@ -91,7 +95,7 @@ This is your second decision point. Temper opens the pull request and never merg
 **It stops and waits for you only when:**
 1. something can't be undone, or reaches outside the project;
 2. there's a real choice between paths that changes what you'd see, and no test can settle it;
-3. it hits a limit: something that matters is still open after two final checks, a problem it couldn't fix in two tries blocks every task left, or no separate reviewer can start;
+3. it hits a limit: something that matters is still open after two final checks, the full test suite fails twice in the same way on a fix made there, a problem it couldn't fix in two tries blocks every task left, or no separate reviewer can start;
 4. its environment is broken in a way it can't fix. It tells you the exact command to run.
 
 **It alerts you without stopping** when something needs a person *now*: a leaked password to change, say. The work carries on, and the alert leads the PR.
