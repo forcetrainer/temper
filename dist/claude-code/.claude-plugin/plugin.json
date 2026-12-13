@@ -1,5 +1,5 @@
 {
   "description": "A lighter agent workflow for Claude Code and Codex: from request to reviewed PR, with two human gates.",
   "name": "temper",
-  "version": "0.3.0"
+  "version": "0.4.0"
 }
