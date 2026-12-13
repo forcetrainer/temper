@@ -87,14 +87,14 @@ The limits on task, spec and plan reviews (BU4, RV5, RV6) are separate and uncha
 ## RV8. Tamper scan
 
 1. `temper_tamper.py` flags, in a diff: deleted tests; skipped, disabled or deselected tests; edited or removed assertions and expected data in existing tests; loosened thresholds; edits to acceptance commands; edits to spec text since approval; test changes hidden from the diff. It reads lines, not meaning: whether an edit is justified is the reviewer's judgment (RV2).
-2. **A deleted test is one flag.** Changed lines inside its old body, up to the next test definition, aren't flagged as well. A renamed test class doesn't hide edits to the tests inside it.
+2. **A deleted test is one flag.** Changed lines inside its old body, up to the next test definition, aren't flagged as well. A renamed test class doesn't hide edits to the tests inside it. While another test of the same name is still in the file, the changed lines are flagged too.
 3. Edits that match a recorded `plan.amend` or `spec.change` event are not flags; they are listed in Spec changes. No other edit can be exempted before the scan.
 4. Flags are not disposition findings. On a task they block finishing ([build](build.md) BU6.2) until a re-scan has none open. An open flag closes when the edit is reverted or the flag is accepted:
-   - **a task with a reviewer:** the scan runs before the review, and the reviewer gets its open flags. A verdict on an unscanned commit is refused: scan, then resume the reviewer with the flags for a new verdict. Recording the review with nothing open accepts that commit's flags, with "accepted by the task review" as the reason. `tamper-ack` refuses on such a task.
+   - **a task with a reviewer:** the scan runs before the review, and the reviewer gets its open flags. A verdict on an unscanned commit is refused: scan, then resume the reviewer with the flags for a new verdict. Recording the review with nothing open accepts that commit's flags, with "accepted by the task review" as the reason, unless a finding that matters has unverified evidence (RV3): the flags then stay open until the reviewer corrects its quote or the edit is reverted. `tamper-ack` refuses on such a task.
    - **a task without one** (trivial tier): the orchestrator accepts with a `tamper-ack` ruling.
-   - **final review:** the main final reviewer, when there is one, gets the open flags first. The orchestrator accepts the ones it doesn't report with `tamper-ack`.
-5. **An acceptance lasts until the file changes.** It is kept for the run with the flagged file's version. A later scan, of the task or the whole change, doesn't reopen that flag while the file is the same. Any edit to the file reopens it. A flag that was never accepted is open even when others on the same file were accepted.
-6. Flags lead the PR, open or accepted, an accepted one with its reason. A flag accepted on a task isn't listed again for final review.
+   - **final review:** the main final reviewer, when there is one, gets the open flags first. The orchestrator accepts the ones it doesn't report with `tamper-ack`, which refuses while a task is running.
+5. **An acceptance lasts until the file changes.** It is kept for the run with the flagged file's version. A later scan, of the task or the whole change, doesn't reopen that flag while the file is the same. Any edit to the file reopens it. Starting a restarted task forgets every acceptance, so final review judges those flags again. A flag that was never accepted is open even when others on the same file were accepted.
+6. Flags lead the PR, open or accepted, an accepted one with its reason, even if the edit is undone later. A flag accepted on a task isn't listed again for final review.
 
 **Must do:**
 - the scan over `e30886f..ab270e4` gives about 88 flags, not 313, and every deleted test is still flagged;
