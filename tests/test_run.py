@@ -1652,6 +1652,18 @@ class FinalReviewRound2Tests(unittest.TestCase):
             self.assertEqual(tr.reviewed(r.repo, r.run, 1, 2), second)
             self.assertEqual(len(events(r.repo, r.run, "blocker")), 1)  # not blocked twice
 
+    def test_block_takes_its_summary_from_a_file(self):
+        text = "kept by the user: `id` and $(id) run"
+        with Run([simple(1)]) as r:
+            tr.start_task(r.repo, r.run, 1)
+            path = os.path.join(r.repo, ".temper", "input", "blocker.txt")
+            write(path, text + "\n")
+            proc = subprocess.run([sys.executable, tr.__file__, "--repo", r.repo, "block", r.run, "1",
+                                   "--summary-file", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  universal_newlines=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn(text, json.loads(proc.stdout)["blocker"])
+
     def test_an_open_real_fork_holds_the_task_until_it_is_fixed_or_blocked(self):
         fork = _found("anyone can read it", security=True, breaks_relied_behaviour=True)
         for way_out in ("fix", "keep"):

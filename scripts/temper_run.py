@@ -34,7 +34,7 @@ CLI (run from inside the run checkout; every command prints JSON):
   temper_run.py restart <run> <task|final> [--reset-limits --ruling TEXT]
                                               re-run a task from the run tip (limits kept); final: drop
                                               an uncommitted final-review fix (saved as a patch)
-  temper_run.py block <run> <task> --summary S
+  temper_run.py block <run> <task> (--summary S | --summary-file F)
   temper_run.py dispatch-failed <run> <task> [--kind timeout|stall|error]
   temper_run.py reviewer-unavailable <run> <task>
   temper_run.py resume <run> [--mode warm|cold]
@@ -2714,7 +2714,9 @@ def main(argv=None):
     p = sub.add_parser("block")
     p.add_argument("run")
     p.add_argument("task", type=int)
-    p.add_argument("--summary", required=True)
+    p = p.add_mutually_exclusive_group(required=True)
+    p.add_argument("--summary")
+    p.add_argument("--summary-file", help="read the summary from this file (a reviewer's text)")
     p = sub.add_parser("dispatch-failed")
     p.add_argument("run")
     p.add_argument("task", type=int)
@@ -2810,7 +2812,8 @@ def main(argv=None):
         elif c == "reviewed":
             r = reviewed(cwd, a.run, a.task, a.round)
         elif c == "block":
-            r = block_task(cwd, a.run, a.task, a.summary)
+            summary = _read_text_file(a.summary_file, "--summary-file") if a.summary_file else a.summary
+            r = block_task(cwd, a.run, a.task, summary)
         elif c == "finish":
             r = finish_task(cwd, a.run, a.task)
         elif c == "restart":

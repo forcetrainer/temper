@@ -71,6 +71,7 @@ escaped and @-mentions are defused. Python 3 standard library only.
 """
 
 import argparse
+import glob
 import json
 import os
 import re
@@ -950,7 +951,8 @@ def pr_update(run, body_file, pr, blockers, remote="origin"):
 
 
 def _unnamed_runs(run, earlier):
-    """Runs on the PR (by its commits' trailers) that --run didn't name, so nobody read them."""
+    """Runs on the PR that --run didn't name, so nobody read them: those its commits' trailers
+    name, and those on its branch (one blocked before it committed anything left no trailer)."""
     st = run["state"]
     if not st:
         return []  # no branch either: the push command names the fix
@@ -958,7 +960,14 @@ def _unnamed_runs(run, earlier):
         runs = temper_run.pr_runs(st) + ([] if temper_run._merge_base(st) else [temper_run.NO_BASE])
     except temper_run.RunError as exc:
         raise PRError(str(exc))
-    return [rid for rid in runs if rid != st["run"] and rid not in earlier]
+    for path in sorted(glob.glob(os.path.join(glob.escape(os.path.dirname(run["dir"])), "*", "state.json"))):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                if json.load(fh).get("branch") == st["branch"]:
+                    runs.append(os.path.basename(os.path.dirname(path)))
+        except (OSError, ValueError, AttributeError):
+            continue  # no branch to match; a run that committed is named by its trailer
+    return [rid for rid in dict.fromkeys(runs) if rid != st["run"] and rid not in earlier]
 
 
 def main(argv=None):

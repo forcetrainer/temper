@@ -847,6 +847,27 @@ class BlockedPRTests(unittest.TestCase):
             self.assertEqual(title, "[Blocked] Add one")
             self.assertIn(r.run, note)
 
+    def test_an_earlier_follow_up_blocked_before_any_commit_is_not_forgotten(self):
+        with RunRepo() as r:
+            blocked = self.follow(r)
+            tr.start_task(r.repo, blocked, 1)
+            tr.block_task(r.repo, blocked, 1, "needs a key")  # no commit, so no trailer names this run
+            tr.end_run(r.repo, blocked, "pr-open", pr=7)
+            temper_record.compact_run(blocked, cwd=r.repo)
+            run = temper_record.new_run("again", cwd=r.repo)
+            plan = os.path.join(r.repo, ".temper", "input", run, "plan.md")
+            write(plan, PLAN)
+            tr.init_run(r.repo, run, plan, gear=2)
+            title, cmds, note = self.update(r, run, "[Blocked] Add one", True, "--run", r.run)
+            self.assertEqual((title, len(cmds), len(cmds[0])), ("[Blocked] Add one", 1, 6))
+            self.assertIn(blocked, note)
+            # a run on another branch isn't on this PR
+            path = os.path.join(temper_record.run_dir(blocked, r.repo), "state.json")
+            with open(path, encoding="utf-8") as fh:
+                state = json.load(fh)
+            write(path, json.dumps(dict(state, branch="other")))
+            self.assertIsNone(self.update(r, run, "[Blocked] Add one", True, "--run", r.run)[2])
+
     def test_a_shipped_finding_a_later_review_resolved_is_no_longer_a_blocker(self):
         with RunRepo() as r:
             bug = dict(VALID["findings"][0], summary="bug", matters="worse", reason="it worked before")

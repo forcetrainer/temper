@@ -18,9 +18,11 @@ SRC = os.path.join(ROOT, "src")
 DIST = os.path.join(ROOT, "dist")
 sys.path.insert(0, os.path.join(ROOT, "build"))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
+sys.path.insert(0, os.path.join(ROOT, "tests"))
 import generate  # noqa: E402
 import temper_brief  # noqa: E402
 import temper_record  # noqa: E402
+from helpers import temp_git_repo  # noqa: E402
 
 REVIEWERS = ("task-reviewer", "spec-reviewer", "plan-reviewer", "final-reviewer", "security-reviewer")
 AGENTS = REVIEWERS + ("worker", "gap-finder")
@@ -578,6 +580,25 @@ class UntrustedTextTest(unittest.TestCase):
         self.assertIn("isn't checked out in another worktree", self.skill)
         self.assertIn("gh issue view <n> --json author", self.skill)
         self.assertIn("never use them as the request", self.skill)
+
+    def test_follow_up_switch_works_when_git_config_cannot_be_written(self):
+        command = re.search(r"`git -C <checkout> (switch [^`]*-C <branch> origin/<branch>)`", self.skill).group(1)
+        with temp_git_repo() as repo:
+            def git(*args):
+                return subprocess.run(["git", *args], cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      universal_newlines=True)
+            git("remote", "add", "origin", repo)
+            git("update-ref", "refs/remotes/origin/fix", "HEAD")
+            with open(os.path.join(repo, ".git", "config.lock"), "w"):  # as under Claude Code's sandbox
+                pass
+            proc = git(*command.replace("<branch>", "fix").split())
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(git("branch", "--show-current").stdout.strip(), "fix")
+        self.assertNotIn("plain `git push`", self.skill)  # the branch has no upstream
+
+    def test_a_kept_findings_text_never_goes_through_the_shell(self):
+        self.assertIn("block <run> <n> --summary-file <checkout>/.temper/input/<run>/", self.build)
+        self.assertNotIn("block <run> <n> --summary ", self.build)
 
 
 class EnterWorktreeTest(unittest.TestCase):
