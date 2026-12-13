@@ -24,8 +24,7 @@ input JSON file (--input), every key optional:
 
 CLI:
   temper_pr.py render <run> [--run EARLIER ...] [--input FILE] [--out FILE] [--title T | --title-file F]
-                      [--base BRANCH]
-                      [--remote NAME]
+                      [--base BRANCH] [--remote NAME] [--pr-view FILE]
     --run (repeatable) names earlier runs on the same PR (flow FL11: each follow-up
     is a new run, and the PR body is updated): their attention items, rulings,
     spec changes, findings and deferrals are listed before <run>'s. Render
@@ -39,6 +38,13 @@ CLI:
     the exact push and `gh pr create` commands are always printed as JSON for the
     orchestrator to run (FL13: if they fail, the user gets the same commands and
     the file). The title defaults to the plan's title.
+    A body that lists a blocker is `blocked`: a new PR is then opened as a draft with
+    `[Blocked] ` before its title, and `if_draft_refused` is the command for the user to
+    run if GitHub refuses the draft. With --pr-view (what `gh pr view <n> --json
+    number,title,isDraft` printed) the PR exists: the commands update it, and make it a
+    draft or mark it ready as FL13 allows (pr_update).
+    --input is copied into the run record as pr-input.json: a later run on the PR reads
+    its advisory and blockers from there.
 
 Tamper flags are read from the run log (`tamper` events, and `tamper ack`
 rulings) and lead Needs your attention, open or accepted. A run branch that
@@ -88,6 +94,7 @@ SECTIONS = (
     "Run summary",
 )
 NOTHING = "Nothing needs your attention."
+PR_INPUT = "pr-input.json"  # in the run record: the copy of --input a later run on the PR reads
 INPUT_KEYS = ("what", "how_to_try", "closes", "blockers", "alerts", "security_fixes_outside_plan", "flags",
               "tamper", "unverified", "deferred", "advisory", "spec_changes")
 
@@ -230,8 +237,10 @@ def load_run(run_id, cwd=None, allow_compact=False):
         except (OSError, ValueError):
             state = None
         findings = _read_jsonl(os.path.join(d, "findings.jsonl")) or findings  # it has the reasons
+        head = next((x for x in _read_jsonl(compact) if x.get("k") == "run"), {})
+        lost = head.get("skipped") or {"events", "protected_events"} & set(head.get("dropped") or ())
         return {"root": root, "dir": d, "events": events, "state": state, "findings": findings,
-                "compact": True}
+                "compact": True, "incomplete": bool(lost)}
     if not os.path.exists(live):
         raise PRError("run %s has no live log (%s); render the PR body before `temper_run.py end` compacts it"
                       % (run_id, live))
@@ -362,6 +371,19 @@ def _open_behind_blocker(run, task):
             and e.get("outcome") in temper_run.MERGE_BLOCKING}
 
 
+def _shipped_then_resolved(run, summary, resolved_later):
+    """True when a blocker is a final finding the user shipped (final_round's text for it) and a
+    later review, of this run or a later one, resolved it."""
+    ids, open_ = set(), set()
+    for name, state in _dispose_states(run).items():
+        if name.startswith("dispose-final-"):
+            found = [e for e in state["findings"].values() if isinstance(e, dict) and e.get("base_id") and summary
+                     == temper_run._clip("%s (%s)" % (e.get("summary"), e.get("location")))]
+            ids |= {e["base_id"] for e in found}
+            open_ |= {e["base_id"] for e in found if e.get("status") != "resolved"}
+    return bool(ids) and open_ <= resolved_later
+
+
 def _attention(run, inp, resolved_later=None, security=()):
     evs, st = run["events"], run["state"]
     items = []
@@ -400,13 +422,17 @@ def _attention(run, inp, resolved_later=None, security=()):
     for k, v in lanes.items():
         for b in v.get("cleared_blockers") or []:
             cleared[(str(k), b)] = cleared.get((str(k), b), 0) + 1
+    for b in (st or {}).get("cleared_blockers") or []:  # the full suite passes again (BU7.6)
+        cleared[("None", b)] = cleared.get(("None", b), 0) + 1
     seen_blockers = set()
     for e in evs:
         if e.get("ev") != "blocker" or ("task" in e and str(e["task"]) in blocked):
             continue
         ck = (str(e.get("task")), e.get("summary"))
-        if "task" in e and cleared.get(ck):
+        if cleared.get(ck):
             cleared[ck] -= 1
+            continue
+        if "task" not in e and _shipped_then_resolved(run, e.get("summary"), resolved_later or set()):
             continue
         key = (str(e.get("task")), e.get("summary"))
         if key in seen_blockers:
@@ -751,13 +777,28 @@ def _read_input(path):
 
 
 def _kept_input(run):
-    """An earlier run's spec and plan review findings, kept only in its pr-input.json."""
-    path = os.path.join(run["dir"], "pr-input.json")
-    return {"advisory": _read_input(path).get("advisory")} if os.path.exists(path) else {}
+    """What only an earlier run's pr-input.json holds and its body listed: spec and plan review
+    findings, and the blockers the orchestrator wrote."""
+    path = os.path.join(run["dir"], PR_INPUT)
+    if not os.path.exists(path):
+        return {}
+    inp = _read_input(path)
+    return {"advisory": inp.get("advisory"), "blockers": inp.get("blockers")}
 
 
 def render(run_id, inp=None, cwd=None, earlier=(), remote="origin"):
     """The PR body, as markdown. `earlier`: earlier run ids on the same PR (oldest first)."""
+    return _render(run_id, inp, cwd, earlier, remote)[0]
+
+
+def _blocked(attention):
+    """True when attention lines list a blocker. Record text can't fake one: its `*` is escaped."""
+    return any(line.startswith("- **Blocker") for line in attention)
+
+
+def _render(run_id, inp=None, cwd=None, earlier=(), remote="origin"):
+    """(body, blockers): blockers says whether the body lists one (`listed`), whether this run
+    adds one (`new`), and the earlier runs whose record wasn't fully read (`unread`)."""
     inp = inp or {}
     if not isinstance(inp, dict):
         raise PRError("the --input file must hold a JSON object; see `temper_pr.py --help` for its keys")
@@ -786,8 +827,9 @@ def render(run_id, inp=None, cwd=None, earlier=(), remote="origin"):
                 for state in _dispose_states(r).values():
                     ids |= _identities(state, "resolved")
             later_resolved.append(ids)
-        attention = _merge([_attention(r, i, rs, security if r is run else ())
-                            for r, i, rs in zip(runs, inps, later_resolved)], NOTHING)
+        per_run = [_attention(r, i, rs, security if r is run else ()) for r, i, rs in zip(runs, inps, later_resolved)]
+        own = per_run[-1]
+        attention = _merge(per_run, NOTHING)
         unverified_at = [k for k, line in enumerate(attention) if line == "**Not verified; please check:**"]
         if len(unverified_at) > 1:  # keep one heading
             for k in reversed(unverified_at[:-1]):
@@ -812,7 +854,8 @@ def render(run_id, inp=None, cwd=None, earlier=(), remote="origin"):
                   _merge([_deferred(r, i) for r, i in zip(runs, inps)], "None."),
                   summary)
     else:
-        bodies = (_what(inp), _attention(run, inp, security=security), _decisions(run), _spec_changes(run, inp),
+        attention = own = _attention(run, inp, security=security)
+        bodies = (_what(inp), attention, _decisions(run), _spec_changes(run, inp),
                   _advisory(run, inp), _deferred(run, inp), _summary(run, run_id))
     out = []
     for i, (title, body) in enumerate(zip(SECTIONS, bodies), 1):
@@ -820,7 +863,8 @@ def render(run_id, inp=None, cwd=None, earlier=(), remote="origin"):
         out.append("")
         out.extend(body)
         out.append("")
-    return "\n".join(out).rstrip("\n") + "\n"
+    unread = missing + [rid for rid, o in zip(earlier, olds) if o.get("incomplete")]
+    return "\n".join(out).rstrip("\n") + "\n", {"listed": _blocked(attention), "new": _blocked(own), "unread": unread}
 
 
 def plan_title(run):
@@ -844,18 +888,77 @@ def plan_title(run):
     return os.path.splitext(os.path.basename(plan))[0]
 
 
-def pr_commands(run, body_file, title, base=None, remote="origin"):
-    """The push and `gh pr create` commands for the orchestrator (or the user, FL13)."""
-    st = run["state"] or {}
-    branch = st.get("branch")
+TAG = "[Blocked]"
+
+
+def _tagged(title):
+    return title if title.startswith(TAG) else "%s %s" % (TAG, title)
+
+
+def _push(run, remote):
+    branch = (run["state"] or {}).get("branch")
     if not branch:
         raise PRError("the run has no state with a branch; pass the run that `temper_run.py init` created")
-    push = "git push -u %s %s" % (shlex.quote(remote), shlex.quote(branch))
-    create = "gh pr create --head %s --title %s --body-file %s" % (shlex.quote(branch), shlex.quote(title),
-                                                                   shlex.quote(body_file))
+    return branch, "git push -u %s %s" % (shlex.quote(remote), shlex.quote(branch))
+
+
+def pr_commands(run, body_file, title, base=None, remote="origin", draft=False):
+    """The push and `gh pr create` commands for the orchestrator (or the user, FL13)."""
+    branch, push = _push(run, remote)
+    create = "gh pr create %s--head %s --title %s --body-file %s" % (
+        "--draft " if draft else "", shlex.quote(branch), shlex.quote(title), shlex.quote(body_file))
     if base:
         create += " --base %s" % shlex.quote(base)
     return [push, create]
+
+
+def read_pr_view(path):
+    """The existing PR, as `gh pr view <n> --json number,title,isDraft` printed it."""
+    fix = "save what `gh pr view <n> --json number,title,isDraft` prints to that file"
+    try:
+        with open(path, encoding="utf-8") as fh:
+            pr = json.load(fh)
+    except (OSError, ValueError) as exc:
+        raise PRError("cannot read --pr-view %s (%s); %s" % (path, exc, fix))
+    if not (isinstance(pr, dict) and type(pr.get("number")) is int and isinstance(pr.get("title"), str)
+            and isinstance(pr.get("isDraft"), bool)):
+        raise PRError("--pr-view %s has no number, title and isDraft; %s" % (path, fix))
+    return pr
+
+
+def pr_update(run, body_file, pr, blockers, remote="origin"):
+    """(title, commands, note) that update an existing PR (FL13.2). temper makes it a draft only
+    for a blocker this run adds, and marks ready only a draft it tagged itself, with no
+    blocker listed and every earlier run on the PR read. The tag goes on before the draft
+    is asked for, so a refused draft is still tagged."""
+    title, number, note, last = pr["title"], pr["number"], None, []
+    tagged = title.startswith(TAG)
+    if blockers["new"] and not pr["isDraft"]:
+        title, last = _tagged(title), ["gh pr ready %d --undo" % number]
+    elif tagged and not blockers["listed"]:
+        if blockers["unread"]:
+            note = ("the title and draft state stay as they are: the record of %s wasn't read in full, so a blocker may "
+                    "still be open; mark the PR ready on GitHub once you know there is none"
+                    % ", ".join(blockers["unread"]))
+        else:
+            title = title[len(TAG):].lstrip()
+            last = ["gh pr ready %d" % number] if pr["isDraft"] else []
+    edit = "gh pr edit %d --body-file %s" % (number, shlex.quote(body_file))
+    if title != pr["title"]:
+        edit += " --title %s" % shlex.quote(title)
+    return title, [_push(run, remote)[1], edit] + last, note
+
+
+def _unnamed_runs(run, earlier):
+    """Runs on the PR (by its commits' trailers) that --run didn't name, so nobody read them."""
+    st = run["state"]
+    if not st:
+        return []  # no branch either: the push command names the fix
+    try:
+        runs = temper_run.pr_runs(st) + ([] if temper_run._merge_base(st) else [temper_run.NO_BASE])
+    except temper_run.RunError as exc:
+        raise PRError(str(exc))
+    return [rid for rid in runs if rid != st["run"] and rid not in earlier]
 
 
 def main(argv=None):
@@ -871,19 +974,31 @@ def main(argv=None):
     p.add_argument("--title-file", default=None, help="read the title from this file (a title from an issue)")
     p.add_argument("--base", default=None)
     p.add_argument("--remote", default="origin")
+    p.add_argument("--pr-view", default=None, metavar="FILE",
+                   help="the PR exists: the JSON `gh pr view <n> --json number,title,isDraft` printed")
     p.add_argument("--repo", default=None)
     a = ap.parse_args(argv)
     try:
         inp = {}
         if a.input:
             inp = _read_input(a.input)
-        body = render(a.run, inp, a.repo, earlier=a.earlier, remote=a.remote)
+        body, blockers = _render(a.run, inp, a.repo, a.earlier, a.remote)
+        run = load_run(a.run, a.repo)
+        if a.input:
+            temper_run._write_json(os.path.join(run["dir"], PR_INPUT), inp)
         if not a.out:
             sys.stdout.write(body)
             return 0
         with open(a.out, "w", encoding="utf-8") as fh:
             fh.write(body)
-        run = load_run(a.run, a.repo)
+        body_file = os.path.abspath(a.out)
+        res = {"body_file": a.out, "blocked": blockers["listed"]}
+        if a.pr_view:
+            blockers["unread"] += _unnamed_runs(run, a.earlier)
+            res["title"], res["commands"], res["note"] = pr_update(run, body_file, read_pr_view(a.pr_view), blockers,
+                                                                   a.remote)
+            print(json.dumps(res, indent=1, sort_keys=True))
+            return 0
         title = a.title
         if a.title_file:
             if a.title is not None:
@@ -895,8 +1010,10 @@ def main(argv=None):
                 raise PRError("cannot read --title-file %s (%s); write the title to that file first"
                               % (a.title_file, exc))
         title = title or plan_title(run)
-        res = {"body_file": a.out, "title": title,
-               "commands": pr_commands(run, os.path.abspath(a.out), title, a.base, a.remote)}
+        if blockers["listed"]:
+            title = _tagged(title)
+            res["if_draft_refused"] = pr_commands(run, body_file, title, a.base, a.remote)[1]
+        res.update(title=title, commands=pr_commands(run, body_file, title, a.base, a.remote, blockers["listed"]))
         print(json.dumps(res, indent=1, sort_keys=True))
     except PRError as exc:
         print("error: %s" % exc, file=sys.stderr)

@@ -221,6 +221,13 @@ class CompactTest(unittest.TestCase):
         self.assertIn("finding_summaries", d)
         self.assertIn("findings", d)
 
+    def test_budget_keeps_blockers_for_later_runs_on_the_pr(self):
+        ev = [{"v": 1, "t": i, "ev": "question", "answer": "a" * 100} for i in range(300)]
+        ev.append({"v": 1, "t": 300, "ev": "blocker", "summary": "shipped with this open"})
+        lines = temper_record.compact_events(ev, "20260101-x-abcd")
+        self.assertIn("events", lines[0]["dropped"])
+        self.assertEqual([l["sum"] for l in lines if l.get("ev") == "blocker"], ["shipped with this open"])
+
     def test_compact_twice_errors_with_fix(self):
         with temp_git_repo() as repo:
             rid = make_run(repo)

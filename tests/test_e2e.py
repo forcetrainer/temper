@@ -314,6 +314,10 @@ class Orchestrator:
     def run_dir(self):
         return os.path.join(self.root, ".temper", "runs", self.run_id)
 
+    @property
+    def input_dir(self):
+        return os.path.join(self.checkout, ".temper", "input", self.run_id)
+
     # -- the task loop (build.md section 4) --
     def dispatch(self, task, role, attempt=1, resumed=False, duration=30):
         m = self.models["standard"]
@@ -358,11 +362,11 @@ class Orchestrator:
 
     def review(self, n, rnd, findings, resumed=False):
         """A task reviewer's verdict saved, dispositioned and marked reviewed (steps 9-11)."""
-        path = os.path.join(self.run_dir, "verdict-%d-%d.json" % (n, rnd))
+        path = os.path.join(self.input_dir, "verdict-%d-%d.json" % (n, rnd))
         write(path, json.dumps({"findings": findings}))
         self.dispatch(n, "reviewer", resumed=resumed)
         disp = self.run("dispose", self.run_id, str(n), "--verdict", path)
-        rev = self.run("reviewed", self.run_id, str(n), "--round", str(rnd), "--open", str(disp["open"]))
+        rev = self.run("reviewed", self.run_id, str(n), "--round", str(rnd))
         return disp, rev
 
     def finish(self, n):
@@ -465,10 +469,9 @@ class EndToEndRun(unittest.TestCase):
         prompt_shape("SKILL.md", r"`(git -C <checkout> branch -m <run branch>)`")
         o.branch = fill(prompt_shape("SKILL.md", r"to the run branch `<run branch>`: `([^`]+)`"), run_id=o.run_id)
         o.git("-C", o.checkout, "branch", "-m", o.branch)
-        check = prompt_shape("SKILL.md", r"Write `(\{\"ev\":\"ruling\"[^`]*)` to `<root>/\.temper/runs/<run id>/")
-        event_file = os.path.join(o.run_dir, "checkout.json")
-        with open(event_file, "w", encoding="utf-8") as fh:
-            fh.write(check)
+        check = prompt_shape("SKILL.md", r"Write `(\{\"ev\":\"ruling\"[^`]*)` to `<checkout>/\.temper/input/<run id>/")
+        event_file = os.path.join(o.input_dir, "checkout.json")
+        write(event_file, check)
         with open(event_file, "rb") as fh:
             subprocess.run(RECORD_CMD + ["append", o.run_id, "-"], cwd=o.checkout, stdin=fh, check=True,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=o.env)
@@ -599,14 +602,14 @@ class EndToEndRun(unittest.TestCase):
         status = o.run("status", o.run_id)
         base = status["base"]
         r["security_file"] = o.git("-C", o.checkout, "show", "%s:docs/temper/security.md" % base)
-        main_path = os.path.join(o.run_dir, "verdict-final-main-1.json")
+        main_path = os.path.join(o.input_dir, "verdict-final-main-1.json")
         write(main_path, json.dumps({"findings": [
             finding("calc/stats.py:7", "total = 0", "mean could start from the first value",
                     effect="style", severity="low", matters="no", reason="same result either way")]}))
         o.dispatch(None, "reviewer")
         r["dispose_main"] = o.run("dispose", o.run_id, "final", "--reviewer", "main", "--verdict", main_path)
         r["second_family"] = sf = o.run("second-family", o.run_id)
-        sf_path = os.path.join(o.run_dir, "verdict-final-second-family-1.json")
+        sf_path = os.path.join(o.input_dir, "verdict-final-second-family-1.json")
         if sf["status"] == "ran":
             write(sf_path, json.dumps(sf["verdict"]))
             r["dispose_sf"] = o.run("dispose", o.run_id, "final", "--reviewer", "second-family",
@@ -637,7 +640,7 @@ class EndToEndRun(unittest.TestCase):
         staged = [e for e in o.live_events() if e["ev"] == "defer" and e.get("kind") == "staged"]
         r["staged"] = staged
         for k, e in enumerate(staged, 1):
-            body = os.path.join(o.run_dir, "issue-%d.md" % k)
+            body = os.path.join(o.input_dir, "issue-%d.md" % k)
             write(body, "Deferred by temper run %s: %s\n" % (o.run_id, e["summary"]))
             argv = ["gh", "issue", "create", "--title", e["summary"], "--body-file", body]
             for lab in ("defect", "agent", "agent-ready"):
@@ -648,7 +651,7 @@ class EndToEndRun(unittest.TestCase):
             o.append({"ev": "defer", "kind": "issue", "issue": number, "summary": e["summary"]})
 
         # --- build.md section 8: PR ---
-        pr_input = os.path.join(o.run_dir, "pr-input.json")
+        pr_input = os.path.join(o.input_dir, "pr-input.json")
         write(pr_input, json.dumps({
             "what": "Adds add, mul and mean to the calc package. The report line is not done: see below.",
             "how_to_try": "python3 -c 'from calc.stats import mean; print(mean([1, 2, 3]))'"}))
@@ -815,6 +818,9 @@ class EndToEndRun(unittest.TestCase):
         cmds = self.r["rendered"]["commands"]
         self.assertTrue(cmds[0].startswith("git push -u origin %s" % self.o.branch))
         self.assertIn("--base main", cmds[1])
+        self.assertTrue(self.r["rendered"]["blocked"])  # task 4: the PR opens as a draft
+        self.assertIn("gh pr create --draft", cmds[1])
+        self.assertIn("--title '[Blocked] ", cmds[1])
         self.assertNotIn("after", self.r["rendered"])  # no lanes-off announcement pending in this run
 
     # --- the compact record (RC5) -------------------------------------------
@@ -945,6 +951,7 @@ class FinalRoundLimit(unittest.TestCase):
     def build(self, o, text):
         o.run("start", o.run_id, "1")
         write(os.path.join(o.checkout, "calc/half.py"), text)
+        o.dispatch(1, "builder")
         o.accept(1)
         o.commit(1, "feat", "halve", ["calc/half.py"])
         o.tamper(1)
@@ -960,6 +967,7 @@ class FinalRoundLimit(unittest.TestCase):
 
     def fix(self, o, text, ok=0):
         write(os.path.join(o.checkout, "calc/half.py"), text)
+        o.accept("final")  # no test_command here: the task's acceptance commands
         return o.sh(RUN_CMD + ["--repo", o.checkout, "commit", o.run_id, "final", "--type", "fix", "--subject",
                                "fix half", "--path", "calc/half.py"], o.root, ok=(ok,))
 

@@ -542,7 +542,7 @@ class Probes(unittest.TestCase):
 class ClaudeWorktreesTests(unittest.TestCase):
     """HA4.1 and HA4.6: the `.claude/worktrees/` ignore rule and the run-checkout note."""
 
-    NOTE_WORDS = ("permissions.blockWritesOutsideWorkingDirectories", "write roots", "only when a run starts")
+    NOTE_WORDS = ("sandbox.filesystem.allowWrite", "write roots", "only when a run starts")
 
     def test_claude_code_appends_the_rule_when_missing(self):
         with temp_git_repo() as repo:
@@ -591,6 +591,7 @@ class ClaudeWorktreesTests(unittest.TestCase):
             text = ts.format_checks(res)
             for word in self.NOTE_WORDS:
                 self.assertIn(word, text)
+            self.assertNotIn("blockWritesOutsideWorkingDirectories", text)
             self.assertIn(os.path.realpath(repo), text)
             p = next(p for p in res["probes"] if p["name"] == "claude_ignore")
             self.assertEqual(p["status"], "pass")

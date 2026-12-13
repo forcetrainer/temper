@@ -610,10 +610,34 @@ class EnterWorktreeTest(unittest.TestCase):
         self.assertIn("**Run-checkout check,**", intake)
         check = intake[intake.index("**Run-checkout check,**"):]
         self.assertIn("with your file tool", check)
-        self.assertIn("{{record_cmd}} append <run id> - < <root>/.temper/runs/<run id>/", check)
-        self.assertIn("permissions.blockWritesOutsideWorkingDirectories", check)
+        self.assertIn("{{record_cmd}} append <run id> - < <checkout>/.temper/input/<run id>/", check)
+        self.assertIn("the permission rule its error names", check)
+        self.assertNotIn("blockWritesOutsideWorkingDirectories", self.both)
         self.assertIn("write roots", check)
         self.assertIn("Never change settings", check)
+
+    def test_a_failed_start_ends_the_run_before_its_checkout_goes(self):
+        failed = self.intake()
+        failed = failed[failed.index("**Failed start.**"):]
+        end, compact, leave = (failed.index(x) for x in (
+            '"ev":"run.end","outcome":"unfinished"', "{{record_cmd}} compact <run id>", "leave with `ExitWorktree`"))
+        self.assertLess(end, compact)
+        self.assertLess(compact, leave)
+        # no input folder is needed: there may be no checkout to hold one
+        self.assertIn("append <run id> '{\"ev\":\"stop\"", failed)
+
+    def test_what_the_orchestrator_writes_goes_in_the_input_folder(self):
+        # the only files of the run record a prompt names are ones the scripts write
+        for h in generate.HARNESSES:
+            for f in ("SKILL.md", "build.md"):
+                text = read(DIST, h, "skills", "temper", f)
+                named = set(re.findall(r"<root>/\.temper/runs/<run(?: id)?>/([\w<.-]+)", text))
+                with self.subTest(harness=h, file=f):
+                    self.assertLessEqual(named, {"live.jsonl", "findings.jsonl"})
+                    for flag, path in re.findall(r"(--(?:[a-z]+-file|verdict|input|pr-view)|append <run(?: id)?> - <) "
+                                                 r"(<(?:root|checkout)>/[^\s`]+)", text):
+                        self.assertTrue(path.startswith(("<checkout>/.temper/input/<run", "<root>/.temper/pr/")),
+                                        (flag, path))
 
     def test_exit_worktree_keep_and_remove_only_after_a_failed_start(self):
         self.assertIn("`ExitWorktree` and `keep`", self.skill)

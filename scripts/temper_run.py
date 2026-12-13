@@ -14,19 +14,26 @@ Two places matter:
 CLI (run from inside the run checkout; every command prints JSON):
   temper_run.py init <run> --plan P [--gear G] [--timeout SECS] [--no-accept-gate] [--no-review-gate]
                 (the accept gate, on by default: a task commit needs a passing
-                `accept` on exactly that tree, BU3.3; the review gate, on by
-                default: finish needs the last `reviewed` to cover HEAD with 0
-                open, trivial-tier tasks excepted, BU6.1)
+                `accept` on exactly that tree, BU3.3, and a final-review fix a
+                passing `accept <run> final`, BU7.6, spikes excepted; the review
+                gate, on by default: finish needs the last `reviewed` to cover
+                HEAD with 0 open, trivial-tier tasks excepted, and a recorded
+                builder and reviewer dispatch, BU6)
   temper_run.py next <run>                    the next task to start, or a stop
   temper_run.py start <run> <task>            start the task in the run checkout (no worktree)
   temper_run.py commit <run> <task|final|docs> --type T (--subject S | --subject-file F) --path P ...
-                [--round R] [--fixes-run RUN]
-  temper_run.py accept <run> <task>           run the task's acceptance commands
-  temper_run.py reviewed <run> <task> --round R --open K
+                [--round R] [--fixes-run RUN] [--anyway WHY]
+                                              --anyway (final only): the user chose to commit this fix
+                                              although the full suite fails on it; a blocker on the PR
+  temper_run.py accept <run> <task|final>     run the task's acceptance commands; final: the full test
+                                              suite, as the approved base sets it (BU7.6)
+  temper_run.py reviewed <run> <task> --round R
+                                              the open count is that of the verdict disposed for HEAD
   temper_run.py finish <run> <task>           the task's last step: clean tree, commits, and a clean
                                               or acknowledged tamper scan of HEAD (BU6)
-  temper_run.py restart <run> <task> [--reset-limits --ruling TEXT]
-                                              re-run a task from the run tip (limits kept)
+  temper_run.py restart <run> <task|final> [--reset-limits --ruling TEXT]
+                                              re-run a task from the run tip (limits kept); final: drop
+                                              an uncommitted final-review fix (saved as a patch)
   temper_run.py block <run> <task> --summary S
   temper_run.py dispatch-failed <run> <task> [--kind timeout|stall|error]
   temper_run.py reviewer-unavailable <run> <task>
@@ -448,13 +455,15 @@ def init_run(cwd, run_id, plan, gear=3, timeout=DEFAULT_TIMEOUT, now=None, tampe
     None (default) turns it on when the run was started with `run-start` (BU2,
     which precedes planning); pass True or False to choose explicitly.
 
-    review_gate (BU6.1): finish needs, for a task that is not trivial tier, a
-    `reviewed` with 0 open that covered the task's HEAD. None (default) turns it
+    review_gate (BU6): finish needs a recorded dispatch of the task's builder and,
+    for a task that is not trivial tier, one of a reviewer and a `reviewed` with
+    0 open that covered the task's HEAD. None (default) turns it
     on when the run was started with `run-start`; the CLI turns it on unless
     --no-review-gate is given.
 
     accept_gate (BU3.3): a task commit needs a passing acceptance run on exactly
-    the tree being committed (`accept` records the tree's hash). The CLI turns
+    the tree being committed (`accept` records the tree's hash), and so does a
+    final-review fix (BU7.6), except in a spike. The CLI turns
     it on unless --no-accept-gate is given; the Python default is off."""
     root = _root(cwd)
     checkout = _toplevel(cwd)
@@ -506,8 +515,9 @@ def init_run(cwd, run_id, plan, gear=3, timeout=DEFAULT_TIMEOUT, now=None, tampe
             "plan_sha256": st["plan_sha256"]}
 
 
-def _run_class(root, run_id):
-    """The run's class (feature, bug, follow-up, spike) from its run.start event, if any."""
+def _events(root, run_id):
+    """The run's live-log events, oldest first; unreadable lines are skipped."""
+    evs = []
     try:
         with open(temper_record.live_path(run_id, root), encoding="utf-8") as fh:
             for line in fh:
@@ -515,11 +525,16 @@ def _run_class(root, run_id):
                     ev = json.loads(line)
                 except ValueError:
                     continue
-                if isinstance(ev, dict) and ev.get("ev") == "run.start":
-                    return ev.get("class")
+                if isinstance(ev, dict):
+                    evs.append(ev)
     except (OSError, temper_record.RecordError):
         pass
-    return None
+    return evs
+
+
+def _run_class(root, run_id):
+    """The run's class (feature, bug, follow-up, spike) from its run.start event, if any."""
+    return next((e.get("class") for e in _events(root, run_id) if e.get("ev") == "run.start"), None)
 
 
 def amend_plan(cwd, run_id, plan, ruling, summary=None, now=None):
@@ -719,10 +734,22 @@ def restart_task(cwd, run_id, task, reset_limits=False, ruling=None, now=None):
     """Save and clear the task's uncommitted edits in the run checkout and make the
     task pending again as a new attempt from the run tip; its commits stay on the
     run branch. Limits carry over unless the user ruled otherwise at a stop (FL7):
-    reset_limits needs the ruling text, which is recorded."""
+    reset_limits needs the ruling text, which is recorded. `final` drops an
+    uncommitted final-review fix instead (BU7.6): its finding stays open."""
     if reset_limits and not (ruling and ruling.strip()):
         raise RunError("resetting limits needs the user's decision; pass --ruling '<what the user decided>' (FL7)")
     with _locked(cwd, run_id) as st:
+        if str(task) == "final":
+            _check_checkout(st)
+            running = sorted(int(k) for k, v in st["tasks"].items() if v["status"] == RUNNING)
+            if running:
+                raise RunError("task %d is running in the run checkout; finish or block it before dropping a "
+                               "final-review fix" % running[0])
+            saved = _salvage(st, st["checkout"], "final", now)
+            st.get("final_accept", {}).update(_new_acceptance())
+            if ruling:
+                _ev(st, {"ev": "ruling", "ruling": "final-review fix dropped", "summary": _clip(ruling)}, now)
+            return {"task": "final", "saved": saved}
         n = int(task)
         lane = _task(st, n)
         if lane["status"] == FINISHED:
@@ -743,6 +770,7 @@ def restart_task(cwd, run_id, task, reset_limits=False, ruling=None, now=None):
             _ev(st, {"ev": "ruling", "task": n, "ruling": "restart after commits on the run branch",
                      "summary": _clip("task %d restarts; %s" % (n, note))}, now)
         new = _new_lane(lane["attempt"] + 1, keep=None if reset_limits else lane)
+        new["events_before"] = len(_events(st["root"], run_id))  # finish wants the new attempt's dispatches
         # a blocker this restart clears no longer belongs in the PR (temper_pr reads this list)
         cleared = list(lane.get("cleared_blockers") or [])
         if lane["status"] == BLOCKED and lane.get("blocker"):
@@ -826,10 +854,16 @@ def _hooks(cwd):
     return [h for h in names if os.access(os.path.join(d, h), os.X_OK)]
 
 
-def commit_task(cwd, run_id, task, kind, subject, paths, round_=None, fixes_run=None, now=None):
-    """Commit exactly the listed paths with Temper-Run and Temper-Task trailers."""
+def commit_task(cwd, run_id, task, kind, subject, paths, round_=None, fixes_run=None, now=None, anyway=None):
+    """Commit exactly the listed paths with Temper-Run and Temper-Task trailers.
+
+    anyway: the user's decision to commit a final-review fix although the full suite
+    fails on exactly this tree (BU7.6); the failing suite becomes a blocker on the PR."""
     with _locked(cwd, run_id) as st:
         tag = _parse_task_tag(task)
+        if anyway is not None and (tag != "final" or not anyway.strip()):
+            raise RunError("--anyway takes the user's reason for committing a final-review fix with the full suite "
+                           "failing; pass it only as `commit %s final --anyway '<what the user decided>'`" % run_id)
         if isinstance(tag, int):
             lane = _task(st, tag)
             if lane["status"] not in OPEN:
@@ -866,14 +900,21 @@ def commit_task(cwd, run_id, task, kind, subject, paths, round_=None, fixes_run=
         if fixes_run is not None and not temper_record.RUN_ID_RE.fullmatch(str(fixes_run)):
             raise RunError("--fixes-run %r is not a run id (<yyyymmdd>-<slug>-<4 hex>)" % fixes_run)
         tested = None
-        if isinstance(tag, int) and st.get("accept_gate"):  # BU3.3: commit only what passed acceptance
-            tested = lane.get("acc_tree") if lane.get("acc_ok") else None
+        # what must have passed: a task's acceptance (BU3.3), the full suite for a final-review fix (BU7.6)
+        acc = lane if isinstance(tag, int) else st.setdefault("final_accept", _new_acceptance()) if tag == "final" else {}
+        if anyway is not None:
+            tested = acc.get("fail_tree")
+            if not tested or _tree_hash(where) != tested:
+                raise RunError("--anyway needs the last full-suite run to have failed on exactly this tree; run "
+                               "`temper_run.py accept %s final` first" % run_id)
+        elif st.get("accept_gate") and (isinstance(tag, int) or (tag == "final" and st.get("klass") != "spike")):
+            tested = acc.get("acc_tree") if acc.get("acc_ok") else None
             if not tested:
-                raise RunError("task %d has no passing acceptance run for this tree; run `temper_run.py accept "
-                               "%s %d` and commit only after it passes" % (tag, run_id, tag))
+                raise RunError("task %s has no passing acceptance run for this tree; run `temper_run.py accept "
+                               "%s %s` and commit only after it passes" % (tag, run_id, tag))
             if _tree_hash(where) != tested:
-                raise RunError("task %d's tree changed since its last passing acceptance run; run "
-                               "`temper_run.py accept %s %d` again, then commit" % (tag, run_id, tag))
+                raise RunError("task %s's tree changed since its last passing acceptance run; run "
+                               "`temper_run.py accept %s %s` again, then commit" % (tag, run_id, tag))
         msg = commit_message(kind, subject, tag, round_)
         msg += "\n\nTemper-Run: %s\nTemper-Task: %s\n" % (st["run"], tag)
         if fixes_run:
@@ -896,9 +937,16 @@ def commit_task(cwd, run_id, task, kind, subject, paths, round_=None, fixes_run=
             if tested is None or committed != tested:
                 lane["acc_ok"] = None  # a new commit needs acceptance again
         _ev(st, event, now)
+        if tag == "final":
+            committed = _out(where, "rev-parse", "HEAD^{tree}")
+            if anyway is not None:
+                _suite_blocker(st, acc, sha, anyway, now)
+            elif tested is not None and committed == tested:
+                _suite_passes(st, acc)
+            acc["acc_fails"] = []  # the next fix gets its own two tries
         if tested is not None and committed != tested:
-            raise RunError("commit %s does not hold the tree that passed acceptance (a hook changed it?); run "
-                           "`temper_run.py accept %s %d` again before review" % (sha[:12], run_id, tag))
+            raise RunError("commit %s does not hold the tree acceptance ran on (a hook changed it?); run "
+                           "`temper_run.py accept %s %s` again before review" % (sha[:12], run_id, tag))
         if not _is_clean(where):
             dirty = sorted(p for _, p in _status(where))
             raise RunError("commit %s was made, but the tree at %s is not clean afterwards (%s)%s; have the worker "
@@ -936,7 +984,40 @@ def _run_cmd(cmd, cwd, timeout):
     return code, out, round(time.time() - t0, 3)
 
 
+def _new_acceptance():
+    """The full suite's results on final-review fixes (BU7.6), kept as a task's are."""
+    return {"acc_ok": None, "acc_tree": None, "fail_tree": None, "acc_fails": []}
+
+
+def _suite_blocker(st, acc, sha, why, now=None):
+    """The user chose to commit a fix with the suite failing: a ruling, and a blocker on the PR."""
+    _ev(st, {"ev": "ruling", "ruling": "final-review fix committed with the full suite failing",
+             "summary": _clip(why)}, now)
+    blocker = _clip("%s fails: %s" % (FINAL_CHECKS["suite"], acc["acc_fails"][-1]["cmd"]))
+    _ev(st, {"ev": "blocker", "summary": blocker}, now)
+    acc.setdefault("blockers", []).append(blocker)
+    acc["committed_failing"] = sha
+
+
+def _suite_passes(st, acc):
+    """The full suite passes on what is committed: its blockers no longer belong in the PR."""
+    st.setdefault("cleared_blockers", []).extend(acc.pop("blockers", []))
+
+
+def _final_snapshot(st):
+    """The full suite, from the approved base: test_command, else every task's acceptance
+    commands. Never the `ci` entries, which may be file paths (BU7.6)."""
+    _check_checkout(st)
+    cwd = st["checkout"]
+    cmd = load_config(cwd, base=_config_base(st))["test_command"].strip()
+    cmds = [cmd] if cmd else list(dict.fromkeys(c for t in _plan(st) for c in t["acceptance"]))
+    return {"task": "final", "cmds": cmds, "cwd": cwd, "head": _out(cwd, "rev-parse", "HEAD"),
+            "tree": _tree_hash(cwd), "timeout": st.get("timeout") or DEFAULT_TIMEOUT}
+
+
 def _acc_snapshot(st, n):
+    if n == "final":
+        return _final_snapshot(st)
     lane = _task(st, n)
     if lane["status"] not in OPEN:
         raise RunError("task %d is not running (status %s); start it with `temper_run.py start %s %d`"
@@ -963,43 +1044,58 @@ def _acc_execute(snap):
 
 def _acc_record(st, snap, total, failed, now=None):
     n = snap["task"]
-    lane = _task(st, n)
-    if lane["attempt"] != snap["attempt"] or lane["status"] not in OPEN:
+    final = n == "final"
+    lane = st.setdefault("final_accept", _new_acceptance()) if final else _task(st, n)
+    if not final and (lane["attempt"] != snap["attempt"] or lane["status"] not in OPEN):
         raise RunError("task %d changed while acceptance ran (now %s, attempt %d); run "
                        "`temper_run.py accept %s %d` again" % (n, lane["status"], lane["attempt"], st["run"], n))
     head = _out(snap["cwd"], "rev-parse", "HEAD") if os.path.isdir(snap["cwd"]) else None
     if head != snap["head"]:
         return {"task": n, "ok": False, "discarded": True, "exit": None, "command": None, "output": "",
                 "blocker": None, "note": "a commit was made while acceptance ran; the result is stale and was "
-                                         "discarded; run `temper_run.py accept %s %d` again" % (st["run"], n)}
+                                         "discarded; run `temper_run.py accept %s %s` again" % (st["run"], n)}
     if _tree_hash(snap["cwd"]) != snap["tree"]:
         # the tree changed while the commands ran: the result is for no single tree, so no pass
-        lane["acc_ok"], lane["acc_tree"] = False, None
+        lane["acc_ok"] = False
+        lane["acc_tree"] = lane["fail_tree"] = None
         return {"task": n, "ok": False, "discarded": True, "exit": None, "command": None, "output": "",
                 "blocker": None, "note": "the task's files changed while acceptance ran (a command or another "
                                          "process edited them); the result was discarded; leave the files alone "
-                                         "and run `temper_run.py accept %s %d` again" % (st["run"], n)}
+                                         "and run `temper_run.py accept %s %s` again" % (st["run"], n)}
     code = failed[1] if failed else 0
-    _ev(st, {"ev": "acceptance", "task": n, "exit": code, "duration": round(total, 3),
-             "env_failure": code in (126, 127)}, now)
+    _ev(st, dict({"ev": "acceptance", "exit": code, "duration": round(total, 3),
+                  "env_failure": code in (126, 127)}, **({} if final else {"task": n})), now)
     res = {"task": n, "ok": failed is None, "exit": code, "command": failed[0] if failed else None,
            "output": failed[2][-4000:] if failed else "", "blocker": None}
     lane["acc_ok"] = failed is None
     lane["acc_tree"] = snap["tree"] if lane["acc_ok"] else None
+    lane["fail_tree"] = None if lane["acc_ok"] else snap["tree"]
     res["tree"] = snap["tree"]
+    if final:
+        res["stop"] = None
+        if lane["acc_ok"] and _is_clean(snap["cwd"]):
+            _suite_passes(st, lane)
     if failed:
         sig = failure_signature(*failed)
         seen = any(f["cmd"] == failed[0] and f["sig"] == sig for f in lane["acc_fails"])
         lane["acc_fails"].append({"cmd": failed[0], "sig": sig})
-        if seen:  # BU4.2: the same failure as any earlier one of this command
+        if seen and final:  # BU7.6: the user decides; recommend the commit when the suite failed without it too
+            before = (st.get("final_failed") or {}).get("suite"), lane.get("committed_failing")
+            res["stop"] = {"condition": _clip("the full suite fails twice the same way on a final-review fix: %s"
+                                              % failed[0]), "options": ["commit", "drop"],
+                           "recommended": "commit" if _to_review(st) in before else "drop"}
+        elif seen:  # BU4.2: the same failure as any earlier one of this command
             res["blocker"] = _block(st, n, "acceptance not converging: %s" % failed[0], now)
     return res
 
 
 def run_acceptance(cwd, run_id, task, now=None):
     """Run the task's acceptance commands where its work is, without holding the
-    state lock; the same command failing the same way twice is an open blocker."""
-    n = int(task)
+    state lock; the same command failing the same way twice is an open blocker.
+    `final`: the full suite on a final-review fix, where it is a stop (BU7.6)."""
+    n = _parse_task_tag(task)
+    if n == "docs":
+        raise RunError("a docs commit needs no acceptance run; pass a task number or 'final'")
     with _locked(cwd, run_id) as st:
         snap = _acc_snapshot(st, n)
     total, failed = _acc_execute(snap)
@@ -1036,26 +1132,40 @@ def block_task(cwd, run_id, task, summary, now=None):
         return {"task": int(task), "blocker": _block(st, int(task), summary, now)}
 
 
-def reviewed(cwd, run_id, task, round_, open_defects, now=None):
-    """Record a review round; after round 2 an open real defect is a blocker (BU4.1)."""
+def reviewed(cwd, run_id, task, round_, now=None):
+    """Record a review round; after round 2 an open real defect is a blocker (BU4.1). The
+    open count is that of the verdict disposed for HEAD (BU6.2); repeating a call changes nothing."""
     with _locked(cwd, run_id) as st:
         n = int(task)
         lane = _task(st, n)
+        head = _out(st["checkout"], "rev-parse", "HEAD")
+        disposed = lane.get("disposed") or {}
+        backs = disposed.get("result")
+        if backs and backs["round"] == round_ and disposed["head"] == head and lane["status"] in (RUNNING, BLOCKED):
+            return backs
         if lane["status"] not in OPEN:
             raise RunError("task %d is not running (status %s); start it with `temper_run.py start %s %d`"
                            % (n, lane["status"], run_id, n))
         if round_ < 1:
             raise RunError("review rounds start at 1; pass --round 1 for the first review")
+        why = ("no valid verdict was disposed for task %d since its last one" % n if not disposed else
+               "the last verdict disposed for task %d covered %s, not the current HEAD %s"
+               % (n, disposed["head"][:12], head[:12]) if disposed["head"] != head else
+               "the last verdict disposed for task %d already backs round %d" % (n, backs["round"]) if backs else None)
+        if why:
+            raise RunError("%s; have the reviewer review %s, dispose its verdict (`temper_run.py dispose %s %d "
+                           "--verdict <file>`), then run this again" % (why, head[:12], run_id, n))
+        open_defects = disposed["open"]
         lane["rounds"] = max(lane["rounds"], round_)
         # what this review covered: finish compares it with the task's HEAD (BU6.1)
-        lane["review"] = {"head": _out(st["checkout"], "rev-parse", "HEAD"), "open": int(open_defects),
-                          "round": round_}
+        lane["review"] = {"head": head, "open": open_defects, "round": round_}
         res = {"task": n, "round": round_, "open": open_defects, "blocker": None,
                "fix_round": open_defects > 0 and round_ < MAX_REVIEW_ROUNDS}
         if open_defects > 0 and round_ >= MAX_REVIEW_ROUNDS:
             res["blocker"] = _block(st, n, "review cap: %d real defect(s) open after %d rounds"
                                     % (open_defects, round_), now)
         res["status"] = lane["status"]
+        disposed["result"] = res
         return res
 
 
@@ -1089,7 +1199,8 @@ def finish_task(cwd, run_id, task, now=None):
     its latest commit has a clean tamper scan or acknowledged flags (RV8). With the
     tamper gate on, a scan is required; an open or stale scan always refuses. With
     the review gate on, a task that is not trivial tier needs its last `reviewed`
-    to cover HEAD with 0 open (BU6.1).
+    to cover HEAD with 0 open (BU6.1), and the agents that did the work need a
+    recorded `dispatch` (BU6.3).
     Records `finish`; a finished task stays finished."""
     now = _now(now)
     with _locked(cwd, run_id) as st:
@@ -1119,7 +1230,7 @@ def finish_task(cwd, run_id, task, now=None):
         if st.get("review_gate") and _plan_task(st, n).get("tier") != "trivial":
             rev = lane.get("review")
             again = ("review the task (a fresh reviewer, or the same one resumed on the new commits), dispose "
-                     "the verdict, then run `temper_run.py reviewed %s %d --round <r> --open <open>`" % (run_id, n))
+                     "the verdict, then run `temper_run.py reviewed %s %d --round <r>`" % (run_id, n))
             if not rev:
                 raise RunError("task %d was never reviewed; %s before finishing" % (n, again))
             if rev.get("head") != head:
@@ -1128,9 +1239,29 @@ def finish_task(cwd, run_id, task, now=None):
             if rev.get("open"):
                 raise RunError("task %d's last review (round %s) has %d real defect(s) open; fix them, commit, "
                                "tamper-scan, then %s" % (n, rev.get("round"), rev["open"], again))
+            if "disposed" in lane and not (lane["disposed"] or {}).get("result"):
+                raise RunError("task %d has a later verdict than its last recorded review; %s" % (n, again))
+        if st.get("review_gate"):
+            _check_dispatches(st, lane, n)
         lane.update(status=FINISHED, t_end=now)
         _ev(st, {"ev": "finish", "task": n}, now)
         return {"task": n, "status": FINISHED, "sha": head}
+
+
+NOT_REPORTED = ("timeout", "stall", "error", "fail", "failed")  # dispatch outcomes with no work to show for them
+
+
+def _check_dispatches(st, lane, n):
+    """Refuse (naming the event) a task whose builder, or reviewer when its tier needs one, is
+    missing from the record of this attempt (BU6.3)."""
+    reported = {e.get("role") for e in _events(st["root"], st["run"])[lane.get("events_before", 0):]
+                if e.get("ev") == "dispatch" and e.get("task") == n and e.get("outcome") not in NOT_REPORTED}
+    for role in ("builder",) if _plan_task(st, n).get("tier") == "trivial" else ("builder", "reviewer"):
+        if role not in reported:
+            raise RunError("task %d has no recorded dispatch of a %s that reported; write {\"ev\":\"dispatch\","
+                           "\"task\":%d,\"role\":\"%s\",\"tier\":\"<tier>\",\"model\":\"<model>\",\"effort\":\"<effort>\","
+                           "\"attempt\":1,\"resumed\":false,\"duration\":<seconds>,\"outcome\":\"ok\"} to a file, append it with "
+                           "`temper_record.py append %s - < <file>`, then finish again" % (n, role, n, role, st["run"]))
 
 
 # --- warm resume (BU8) -------------------------------------------------------
@@ -1257,18 +1388,7 @@ def end_run(cwd, run_id, outcome, pr=None, now=None):
 def _run_totals(root, run_id, now=None):
     """RC4/RC7 totals the live log can give: wall time, stops, rulings, deferrals,
     and tokens when dispatches reported them."""
-    evs = []
-    try:
-        with open(temper_record.live_path(run_id, root), encoding="utf-8") as fh:
-            for line in fh:
-                try:
-                    ev = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(ev, dict):
-                    evs.append(ev)
-    except (OSError, temper_record.RecordError):
-        pass
+    evs = _events(root, run_id)
     count = lambda name: sum(1 for e in evs if e.get("ev") == name)  # noqa: E731
     wall = _now(now) - _start_time(_run_dir(root, run_id))
     times = [e["t"] for e in evs if isinstance(e.get("t"), (int, float)) and not isinstance(e.get("t"), bool)]
@@ -1712,7 +1832,9 @@ def dispose_review(cwd, run_id, task, verdict, area=None, defer=(), now=None, re
     Each finding is added to `findings.jsonl` there for the PR body. Records the
     `verdict` event, an `alert` per human-action finding, a `ruling` per fix in
     older code inside the plan's area, a staged `defer` per deferral, and a
-    `stop` on a real fork."""
+    `stop` on a real fork. `verdict` is the verdict, or the path of its file. A task's
+    last disposition (its HEAD and open count) is kept for `reviewed`; an invalid
+    verdict leaves none."""
     import temper_dispose
     if reviewer is not None and str(task) != "final":
         raise RunError("--reviewer is for final review; drop it, or pass task `final`")
@@ -1741,6 +1863,8 @@ def dispose_review(cwd, run_id, task, verdict, area=None, defer=(), now=None, re
                                    % (a, ", ".join(sorted(changed)[:5]) or "none"))
         else:
             tag, where, _start, base = _review_target(st, task)
+            if tag != "final":
+                _task(st, tag)["disposed"] = None  # until this verdict proves valid
             state_name = ("dispose-final-%s.json" % (reviewer or "main")) if tag == "final" else \
                 "dispose-%s.json" % tag
             if st.get("klass") == "follow-up":
@@ -1750,6 +1874,8 @@ def dispose_review(cwd, run_id, task, verdict, area=None, defer=(), now=None, re
         head = _out(where, "rev-parse", "HEAD")
         root = st["root"]
         area = list(area) if area is not None else plan_area(st)
+    if isinstance(verdict, str):
+        verdict = _read_verdict(verdict)
     d = _run_dir(root, run_id)
     state_path = os.path.join(d, state_name)
     if tag == "merge" and os.path.exists(state_path):
@@ -1810,6 +1936,9 @@ def dispose_review(cwd, run_id, task, verdict, area=None, defer=(), now=None, re
     out["fix_list"] = [{"id": r["id"], "location": r["location"], "summary": r["summary"]} for r in fix]
     out["open"] = len(fix)
     out["stop"] = stop
+    if task_field:
+        with _locked(cwd, run_id) as st:
+            _task(st, tag)["disposed"] = {"head": head, "open": len(fix)}
     return out
 
 
@@ -1836,6 +1965,16 @@ def _to_review(st):
                 "--grep=^Temper-Task: docs$")
 
 
+NO_BASE = "any earlier run (no default branch to compare with)"
+
+
+def pr_runs(st):
+    """Every run on the PR, this one included: those a Temper-Run trailer on its commits names."""
+    trailers = _out(st["checkout"], "-c", "log.showSignature=false", "log", "--reverse",
+                    "--format=%(trailers:key=Temper-Run,valueonly)", "%s..HEAD" % (_merge_base(st) or _config_base(st)))
+    return list(dict.fromkeys(trailers.split() + [st["run"]]))
+
+
 def final_state(st):
     """The PR's final review so far, over this run and every run named by a Temper-Run
     trailer on its commits: `heads` and `rounds`; `uncounted` runs (no record here);
@@ -1844,11 +1983,8 @@ def final_state(st):
     and needs a fix or the user's decision, as {key: text}; and the user's `answer`, if it
     covers all of that (its `keys`). A `ship` also covers only the `latest` commit."""
     co, root, run_id = st["checkout"], st["root"], st["run"]
-    base = _merge_base(st)
-    heads, uncounted = [], [] if base else ["any earlier run (no default branch to compare with)"]
-    trailers = _out(co, "-c", "log.showSignature=false", "log", "--reverse",
-                    "--format=%(trailers:key=Temper-Run,valueonly)", "%s..HEAD" % (base or _config_base(st)))
-    for rid in dict.fromkeys(trailers.split() + [run_id]):
+    heads, uncounted = [], [] if _merge_base(st) else [NO_BASE]
+    for rid in pr_runs(st):
         try:
             other = st
             if rid != run_id:
@@ -2367,6 +2503,22 @@ def cleanup(cwd=None, apply=False, remote="origin", here=(), gh=None, git=None, 
     return result
 
 
+def _write_refused(paths):
+    """The first of `paths` git couldn't write, with the error, else None. A folder is tried
+    with a throwaway file, a file by opening it; both are left as they were."""
+    for path in paths:
+        try:
+            if os.path.isdir(path):
+                fd, probe = tempfile.mkstemp(prefix="temper-probe-", dir=path)
+                os.close(fd)
+                os.unlink(probe)
+            else:
+                os.close(os.open(path, os.O_WRONLY | os.O_APPEND))
+        except OSError as exc:
+            return "%s can't be written here (%s)" % (path, exc.strerror or exc)
+    return None
+
+
 def _cleanup_one(root, item, live, unknown, here, apply, remote, git):
     path, branch, run_id = item["path"], item["branch"], item["run"]
     blocking = live.get(branch, []) + unknown
@@ -2379,6 +2531,7 @@ def _cleanup_one(root, item, live, unknown, here, apply, remote, git):
         return
     item["action"] = "clean"
     first_failure = []  # the first step that failed; every later step waits on it
+    refused = None  # what git couldn't write, found before anything is touched
 
     def step(argv, what):
         """Run one removal. Once a step fails, the later ones are not run but are
@@ -2387,6 +2540,11 @@ def _cleanup_one(root, item, live, unknown, here, apply, remote, git):
         looked at again."""
         entry = {"cmd": _q(argv), "ran": False, "ok": None, "error": None}
         item["commands"].append(entry)
+        if refused:
+            entry["error"] = ("not run: %s, so nothing of this run checkout was touched; run its commands in order, "
+                              "each through the harness's own approval: %s" % (refused, entry["cmd"]))
+            item["kept"].append(what)
+            return False
         if first_failure:
             entry["error"] = ("not run: `%s` failed first; run this after it succeeds: %s"
                               % (first_failure[0], entry["cmd"]))
@@ -2405,6 +2563,15 @@ def _cleanup_one(root, item, live, unknown, here, apply, remote, git):
             return False
         item["removed"].append(what)
         return True
+
+    # the branch goes only when temper made it, and only at the PR's merged head
+    head = item.get("head")
+    m = re.fullmatch(r"temper/pr-(.+)", branch)
+    made = bool(m and temper_record.RUN_ID_RE.fullmatch(m.group(1))
+                and os.path.isdir(os.path.join(root, ".temper", "runs", m.group(1))))
+    rc, tip, err = git(["git", "-C", root, "rev-parse", "--verify", "-q", "refs/heads/%s" % branch], root,
+                       LOCAL_GIT_TIMEOUT)
+    tip = tip.strip() if rc == 0 else ""
 
     # 1. the checkout
     attempted = False
@@ -2425,12 +2592,13 @@ def _cleanup_one(root, item, live, unknown, here, apply, remote, git):
                            "`%s`" % (path, _q(["git", "-C", root, "worktree", "remove", path])))
         else:
             attempted = True
+            if apply:  # git deletes the files first: a refused write would leave a half-removed checkout
+                gitdir = _out(path, "rev-parse", "--absolute-git-dir")  # <common git dir>/worktrees/<name>
+                entries = os.path.dirname(gitdir)
+                config = os.path.join(os.path.dirname(entries), "config")
+                refused = _write_refused([gitdir, entries] + ([config] if made and head and tip == head else []))
             step(["git", "-C", root, "worktree", "remove", path], path)
-    # 2. the branch: only one temper made, and only at the PR's merged head
-    head = item.get("head")
-    m = re.fullmatch(r"temper/pr-(.+)", branch)
-    made = bool(m and temper_record.RUN_ID_RE.fullmatch(m.group(1))
-                and os.path.isdir(os.path.join(root, ".temper", "runs", m.group(1))))
+    # 2. the branch
     if not made:
         item["kept"].append(branch)
         item["branch_note"] = "%s was not made by temper; never deleted" % branch
@@ -2439,9 +2607,6 @@ def _cleanup_one(root, item, live, unknown, here, apply, remote, git):
         item["kept"].append(branch)
         item["branch_note"] = "gh gave no head commit for PR #%s; %s kept" % (item["pr"], branch)
         return
-    rc, tip, err = git(["git", "-C", root, "rev-parse", "--verify", "-q", "refs/heads/%s" % branch], root,
-                       LOCAL_GIT_TIMEOUT)
-    tip = tip.strip() if rc == 0 else ""
     if tip and tip != head:
         item["kept"].append(branch)
         item["branch_note"] = ("%s has commits after PR #%s's merged head %s; kept. Delete it yourself if they "
@@ -2503,6 +2668,10 @@ def _read_text_file(path, flag):
         raise RunError("cannot read %s %s (%s); write the text to that file (UTF-8) first" % (flag, path, exc))
 
 
+def _task_or_final(text):
+    return text if text == "final" else int(text)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="temper_run.py", description="temper orchestrator core (build BU4-BU8)")
     ap.add_argument("--repo", default=None, help="a path inside the run checkout (default: cwd)")
@@ -2521,7 +2690,7 @@ def main(argv=None):
     for name in ("start", "accept", "finish", "restart", "reviewer-unavailable"):
         q = sub.add_parser(name)
         q.add_argument("run")
-        q.add_argument("task", type=int)
+        q.add_argument("task", type=_task_or_final if name in ("accept", "restart") else int)
         if name == "restart":
             q.add_argument("--reset-limits", action="store_true")
             q.add_argument("--ruling", default=None)
@@ -2535,11 +2704,12 @@ def main(argv=None):
     p.add_argument("--path", action="append", default=[])
     p.add_argument("--round", type=int, default=None)
     p.add_argument("--fixes-run", default=None)
+    p.add_argument("--anyway", default=None, metavar="WHY",
+                   help="final only: the user's reason for committing this fix although the full suite fails on it")
     p = sub.add_parser("reviewed")
     p.add_argument("run")
     p.add_argument("task", type=int)
     p.add_argument("--round", type=int, required=True)
-    p.add_argument("--open", type=int, required=True)
     p = sub.add_parser("block")
     p.add_argument("run")
     p.add_argument("task", type=int)
@@ -2633,11 +2803,11 @@ def main(argv=None):
                 subject = _read_text_file(a.subject_file, "--subject-file")
             if subject is None:
                 raise RunError("commit needs a subject; pass --subject TEXT or --subject-file FILE")
-            r = commit_task(cwd, a.run, a.task, a.type, subject, a.path, a.round, a.fixes_run)
+            r = commit_task(cwd, a.run, a.task, a.type, subject, a.path, a.round, a.fixes_run, anyway=a.anyway)
         elif c == "accept":
             r = run_acceptance(cwd, a.run, a.task)
         elif c == "reviewed":
-            r = reviewed(cwd, a.run, a.task, a.round, a.open)
+            r = reviewed(cwd, a.run, a.task, a.round)
         elif c == "block":
             r = block_task(cwd, a.run, a.task, a.summary)
         elif c == "finish":
@@ -2675,7 +2845,7 @@ def main(argv=None):
         elif c == "tamper-ack":
             r = tamper_ack(cwd, a.run, a.task, a.ruling)
         elif c == "dispose":
-            r = dispose_review(cwd, a.run, a.task, _read_verdict(a.verdict), a.area, a.defer,
+            r = dispose_review(cwd, a.run, a.task, a.verdict, a.area, a.defer,
                                reviewer=a.reviewer, merge=a.merge)
         elif c == "final-round":
             r = final_round(cwd, a.run, a.failed, a.answer, a.recommended, a.wait, absent=a.absent)
