@@ -28,7 +28,7 @@ In between, it works without stopping you:
 
 It stops early only for things that can't wait: anything irreversible, a real choice between paths, a problem it can't get past, or an environment it can't fix. Anything urgent that only you can act on (a leaked password, say) reaches you straight away while the work continues.
 
-**[The flow, step by step →](flow.md)**
+**[Quick start →](quick-start.md)** · **[The flow, step by step →](flow.md)**
 
 ## What it costs
 
@@ -40,9 +40,9 @@ Every claim in this guide links to its evidence: research, vendor data, and our 
 
 ---
 
-## Planned sections
+## What's in the guide
 
-1. **Quick start** (planned)
+1. **[Quick start](quick-start.md):** from install to your first pull request
 2. **[The flow, step by step](flow.md):** the gears, the two decision points, what it decides vs. asks, reading the pull request, what happens if work is interrupted, tidying up, setup, `/export` and the known limits
 3. **Configuration and swappable defaults** (planned): explanations, approval classes and the security file, issues, models, harness setup
 4. **Run records and auditing** (planned)
