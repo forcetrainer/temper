@@ -1,4 +1,4 @@
-# Parallel tasks: a modest speed-up, done carefully
+# One worker writes at a time; read-only work runs in parallel
 
 **Claim:** One worker writing at a time is the safer rule. Read-only work (reviews, scouting) can run in parallel. Letting several workers write at once gains little for the extra cost and risk.
 
