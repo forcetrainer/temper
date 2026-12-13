@@ -1936,9 +1936,10 @@ def dispose_review(cwd, run_id, task, verdict, area=None, defer=(), now=None, re
     out["fix_list"] = [{"id": r["id"], "location": r["location"], "summary": r["summary"]} for r in fix]
     out["open"] = len(fix)
     out["stop"] = stop
-    if task_field:
+    if task_field:  # an open real fork holds the task too, until it is fixed or the user keeps it (`block`)
+        out["open"] = sum(r["outcome"] in MERGE_BLOCKING for r in out["dispositions"])
         with _locked(cwd, run_id) as st:
-            _task(st, tag)["disposed"] = {"head": head, "open": len(fix)}
+            _task(st, tag)["disposed"] = {"head": head, "open": out["open"]}
     return out
 
 

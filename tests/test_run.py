@@ -1652,6 +1652,34 @@ class FinalReviewRound2Tests(unittest.TestCase):
             self.assertEqual(tr.reviewed(r.repo, r.run, 1, 2), second)
             self.assertEqual(len(events(r.repo, r.run, "blocker")), 1)  # not blocked twice
 
+    def test_an_open_real_fork_holds_the_task_until_it_is_fixed_or_blocked(self):
+        fork = _found("anyone can read it", security=True, breaks_relied_behaviour=True)
+        for way_out in ("fix", "keep"):
+            with self.subTest(way_out=way_out), Run([simple(1)], review_gate=True) as r:
+                tr.start_task(r.repo, r.run, 1)
+                r.do(1, {"f1.txt": "one\n"})
+                r.dispatched(1, "builder")
+                r.dispatched(1, "reviewer")
+                for _ in range(2):  # a later verdict that repeats it counts it again
+                    out = tr.dispose_review(r.repo, r.run, 1, {"findings": [fork]})
+                    self.assertEqual((out["open"], out["fix_list"]), (1, []))  # no fix without the user's word
+                    self.assertIn("real fork", out["stop"]["condition"])
+                if way_out == "keep":
+                    tr.block_task(r.repo, r.run, 1, "kept by the user: anyone can read it")
+                    # The PR body clips a long blocker line, so match its start.
+                    self.assertRegex(temper_pr.render(r.run, {}, r.repo),
+                                     r"\*\*Blocker \(task 1\):\*\* .*kept by the user: anyone can")
+                    continue
+                res = tr.reviewed(r.repo, r.run, 1, 1)
+                self.assertEqual((res["open"], res["fix_round"]), (1, True))
+                with self.assertRaises(tr.RunError) as cm:
+                    tr.finish_task(r.repo, r.run, 1)
+                self.assertIn("1 real defect(s) open", str(cm.exception))
+                write(os.path.join(r.repo, "f1.txt"), "two\n")
+                tr.commit_task(r.repo, r.run, 1, "fix", "fix round", ["f1.txt"], round_=2)
+                self.assertEqual(r.review(1, 2, 0)["open"], 0)
+                self.assertEqual(tr.finish_task(r.repo, r.run, 1)["status"], "finished")
+
     def test_a_verdict_file_that_is_not_json_leaves_no_disposition(self):
         with Run([simple(1)]) as r:
             tr.start_task(r.repo, r.run, 1)
