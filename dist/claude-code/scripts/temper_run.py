@@ -45,9 +45,10 @@ CLI (run from inside the run checkout; every command prints JSON):
                                               preflight, pin models, record run.start (BU2)
   temper_run.py test-harness [--run R --answer setup|acceptance-only [--wait SECS]]
                                               the no-test-harness question (BU0) and its answer
-  temper_run.py tamper <run> <task|final> [--allow PATH ... --ruling TEXT] [--approval SHA]
+  temper_run.py tamper <run> <task|final> [--approval SHA]
   temper_run.py tamper-ack <run> <task|final> --ruling TEXT
-                                              accept open tamper flags (a ruling); else they block finish
+                                              accept open tamper flags (a ruling), at final review or on a
+                                              task without a reviewer; else `reviewed` with 0 open does
   temper_run.py dispose <run> <task|final|merge> --verdict FILE [--area GLOB ...] [--defer ID ...]
                 [--reviewer main|security|second-family] [--merge SHA]
   temper_run.py final-round <run> [--failed suite|ci|audit|none ...] [--absent security|second-family ...]
@@ -703,6 +704,9 @@ def start_task(cwd, run_id, task, now=None):
         if not _is_clean(co):
             raise RunError("the run checkout %s is not clean; run `temper_run.py resume %s` to save and clear it"
                            % (co, run_id))
+        if lane["attempt"] > 1:  # its scans won't cover the earlier attempts' commits: final review judges those
+            st["tamper_accepted"] = {}
+        _still_accepted(st, tip)
         lane.update(path=co, branch=st["branch"], start=tip)
         lane.update(status=RUNNING, t_start=now, t_end=None)
         return {"task": n, "path": lane["path"], "branch": lane["branch"], "base": tip, "note": None}
@@ -1134,7 +1138,9 @@ def block_task(cwd, run_id, task, summary, now=None):
 
 def reviewed(cwd, run_id, task, round_, now=None):
     """Record a review round; after round 2 an open real defect is a blocker (BU4.1). The
-    open count is that of the verdict disposed for HEAD (BU6.2); repeating a call changes nothing."""
+    open count is that of the verdict disposed for HEAD (BU6.2); repeating a call changes nothing.
+    With nothing open, that commit's open tamper flags are accepted (RV8.4), unless a finding
+    that matters has unverified evidence: it may be about one of them."""
     with _locked(cwd, run_id) as st:
         n = int(task)
         lane = _task(st, n)
@@ -1165,6 +1171,9 @@ def reviewed(cwd, run_id, task, round_, now=None):
             res["blocker"] = _block(st, n, "review cap: %d real defect(s) open after %d rounds"
                                     % (open_defects, round_), now)
         res["status"] = lane["status"]
+        tam = lane.get("tamper") or {}
+        if not open_defects and not disposed.get("unverified") and tam.get("open") and tam["head"] == head:
+            _accept_flags(st, n, tam, "tamper review: accepted by the task review", now)
         disposed["result"] = res
         return res
 
@@ -1196,7 +1205,7 @@ def reviewer_unavailable(cwd, run_id, task, now=None):
 
 def finish_task(cwd, run_id, task, now=None):
     """A task's last step (BU6): the run checkout is clean, the task has commits, and
-    its latest commit has a clean tamper scan or acknowledged flags (RV8). With the
+    its latest commit has a tamper scan with no flag open (RV8). With the
     tamper gate on, a scan is required; an open or stale scan always refuses. With
     the review gate on, a task that is not trivial tier needs its last `reviewed`
     to cover HEAD with 0 open (BU6.1), and the agents that did the work need a
@@ -1223,11 +1232,12 @@ def finish_task(cwd, run_id, task, now=None):
             raise RunError("task %d has commits after its last tamper scan (scanned %s, now %s); run %s again"
                            % (n, str(tam.get("head"))[:12], head[:12], scan))
         if tam.get("open"):
-            raise RunError("task %d has open tamper flags (%s); have the worker revert the edit and run %s again, "
-                           "or accept it with `temper_run.py tamper-ack %s %d --ruling <why>`"
+            accept = (_REVIEW_FLAGS if _needs_review(st, n) else
+                      "or accept it with `temper_run.py tamper-ack {0} {1} --ruling <why>`").format(run_id, n)
+            raise RunError("task %d has open tamper flags (%s); have the worker revert the edit and run %s again, %s"
                            % (n, ", ".join("%s %s" % (f["kind"], f["path"]) for f in tam.get("flags", [])[:3]),
-                              scan, run_id, n))
-        if st.get("review_gate") and _plan_task(st, n).get("tier") != "trivial":
+                              scan, accept))
+        if _needs_review(st, n):
             rev = lane.get("review")
             again = ("review the task (a fresh reviewer, or the same one resumed on the new commits), dispose "
                      "the verdict, then run `temper_run.py reviewed %s %d --round <r>`" % (run_id, n))
@@ -1246,6 +1256,11 @@ def finish_task(cwd, run_id, task, now=None):
         lane.update(status=FINISHED, t_end=now)
         _ev(st, {"ev": "finish", "task": n}, now)
         return {"task": n, "status": FINISHED, "sha": head}
+
+
+def _needs_review(st, n):
+    """True when the task can't finish without a reviewer (BU6.2)."""
+    return bool(st.get("review_gate")) and _plan_task(st, n).get("tier") != "trivial"
 
 
 NOT_REPORTED = ("timeout", "stall", "error", "fail", "failed")  # dispatch outcomes with no work to show for them
@@ -1722,19 +1737,50 @@ def _review_target(st, task):
     return n, _where(st, lane), lane["start"], st["base"]
 
 
-def tamper_check(cwd, run_id, task, allow=(), approval=None, now=None, ruling=None):
+# How open flags close on a task with a reviewer (RV8.4); {0} is the run, {1} the task.
+_REVIEW_FLAGS = ("or have the task's reviewer judge it: give the reviewer the open flags, then `temper_run.py dispose "
+                 "{0} {1} --verdict <file>` and `temper_run.py reviewed {0} {1} --round <r>` (with nothing open, it "
+                 "accepts them, unless a finding that matters has unverified evidence: resume the reviewer for a "
+                 "corrected quote, then dispose and record that verdict)")
+
+
+def _still_accepted(st, commit):
+    """{path: flags accepted}. An acceptance whose file is at another version at `commit` is
+    forgotten for good (RV8.5)."""
+    import temper_tamper
+    memory = st.get("tamper_accepted", {})
+    for path in [p for p, a in memory.items() if a["blob"] != temper_tamper.blob_at(st["checkout"], commit, p)]:
+        del memory[path]
+    return {path: list(a["flags"]) for path, a in memory.items()}
+
+
+def _accept_flags(st, tag, tam, ruling, now=None):
+    """Accept a scan's open flags, with the version of each flagged file (RV8.5), and record the ruling."""
+    import temper_tamper
+    memory = st.setdefault("tamper_accepted", {})
+    for f in tam["flags"]:
+        blob = temper_tamper.blob_at(st["checkout"], tam["head"], f["path"])
+        if memory.get(f["path"], {}).get("blob") != blob:
+            memory[f["path"]] = {"blob": blob, "flags": []}
+        memory[f["path"]]["flags"].append([f["kind"], f.get("detail")])
+    tam["open"] = False
+    event = {"ev": "ruling", "ruling": _clip(ruling),
+             "summary": _clip("accepted tamper flags: %s" % ", ".join(sorted({f["kind"] for f in tam["flags"]})))}
+    if tag != "final":
+        event["task"] = tag
+    _ev(st, event, now)
+
+
+def tamper_check(cwd, run_id, task, approval=None, now=None):
     """Tamper-scan a task's committed diff (or the whole change, for 'final').
 
     Tamper flags don't go through disposition. An open flag on a task blocks
-    finishing it until a re-scan of the task's diff is clean (the worker
-    reverted or fixed it) or the orchestrator accepts it with `tamper-ack` (a
-    ruling). Every scan of a task, and any flagged final scan, is recorded as a
-    `tamper` event (kind `clean` when nothing is flagged)."""
+    finishing it until a re-scan has none open: the edit was reverted, or the
+    flag accepted (RV8.4). `flags` holds the open ones, `accepted` those
+    accepted before in a file unchanged since. Every scan of a task, and a final
+    scan with a flag to report or clear, is recorded as a `tamper` event (kind
+    `clean` when none is open)."""
     import temper_tamper
-    allow = list(allow)
-    if allow and not (ruling or "").strip():
-        raise RunError("--allow accepts edits to existing tests; give the reason with --ruling <why> "
-                       "(it is recorded as a ruling and shown in the PR)")
     with _locked(cwd, run_id) as st:
         tag, where, start, _base = _review_target(st, task)
         root = st["root"]
@@ -1747,52 +1793,53 @@ def tamper_check(cwd, run_id, task, allow=(), approval=None, now=None, ruling=No
                 approval = orig
     try:
         amend = temper_tamper.load_amendments(run_id, root)
-        res = temper_tamper.scan(where, start, head, approval=approval, amendments=amend, allow=list(allow))
+        res = temper_tamper.scan(where, start, head, approval=approval, amendments=amend)
     except temper_tamper.TamperError as exc:
         raise RunError(str(exc))
-    flags = res["flags"]
     with _locked(cwd, run_id) as st:
+        left, flags, accepted = _still_accepted(st, head), [], []
+        for f in res["flags"]:
+            known, flag = left.get(f["path"], []), [f["kind"], f["detail"]]
+            if flag in known:
+                known.remove(flag)  # one acceptance covers one of several equal flags
+                accepted.append(f)
+            else:
+                flags.append(f)
         holder = st.setdefault("tamper_final", {}) if tag == "final" else _task(st, tag)
         prior = holder.get("tamper") or {}
-        holder["tamper"] = {"open": bool(flags), "head": head, "acked": False,
-                            "flags": [{"kind": f["kind"], "path": f["path"]} for f in flags]}
-        task_field = {} if tag == "final" else {"task": tag}
-        if allow:
-            _ev(st, dict({"ev": "tamper", "kind": "allowed", "paths": sorted(p[:300] for p in allow)},
-                         **task_field), now)
-            _ev(st, dict({"ev": "ruling", "ruling": _clip("tamper allow: %s" % ruling),
-                          "summary": _clip("accepted edits to existing tests: %s" % ", ".join(allow))},
-                         **task_field), now)
+        holder["tamper"] = {"open": bool(flags), "head": head, "flags": flags}
         if flags or (tag != "final") or prior.get("open"):
             event = {"ev": "tamper", "kind": _clip(",".join(sorted({f["kind"] for f in flags})) or "clean"),
                      "paths": sorted({f["path"][:300] for f in flags})}
             if tag != "final":
                 event["task"] = tag
             _ev(st, event, now)
-    return {"task": tag, "open": bool(flags), "flags": flags, "spec_changes": res["spec_changes"]}
+    return {"task": tag, "open": bool(flags), "flags": flags, "accepted": accepted, "spec_changes": res["spec_changes"]}
 
 
 def tamper_ack(cwd, run_id, task, ruling, now=None):
-    """Accept a task's open tamper flags (e.g. a legitimate test rename), recorded as a ruling."""
+    """Accept open tamper flags at final review, or on a task without a reviewer (RV8.4), as a ruling."""
     if not (ruling or "").strip():
         raise RunError("tamper-ack needs --ruling <why the flagged edit is legitimate>")
     with _locked(cwd, run_id) as st:
         if str(task) == "final":
+            running = [k for k, v in st["tasks"].items() if v["status"] == RUNNING]
+            if running:  # its flags are its reviewer's to accept
+                raise RunError("task %s is still running; finish it (`temper_run.py finish %s %s`) or block it "
+                               "(`temper_run.py block %s %s --summary <why>`), scan `final` again, then accept"
+                               % (running[0], run_id, running[0], run_id, running[0]))
             holder, tag = st.setdefault("tamper_final", {}), "final"
         else:
             tag = int(task)
             holder = _task(st, tag)
+            if _needs_review(st, tag):
+                raise RunError("task %d has a reviewer, so its tamper flags aren't yours to accept; have the worker "
+                               "revert the edit, %s" % (tag, _REVIEW_FLAGS.format(run_id, tag)))
         tam = holder.get("tamper") or {}
         if not tam.get("open"):
             raise RunError("task %s has no open tamper flags; run `temper_run.py tamper %s %s` first"
                            % (tag, run_id, tag))
-        tam.update(open=False, acked=True)
-        event = {"ev": "ruling", "ruling": _clip("tamper ack: %s" % ruling),
-                 "summary": _clip("accepted tamper flags: %s"
-                                  % ", ".join(sorted({f["kind"] for f in tam.get("flags", [])})))}
-        if tag != "final":
-            event["task"] = tag
-        _ev(st, event, now)
+        _accept_flags(st, tag, tam, "tamper ack: %s" % ruling, now)
         return {"task": tag, "acked": True}
 
 
@@ -1834,7 +1881,7 @@ def dispose_review(cwd, run_id, task, verdict, area=None, defer=(), now=None, re
     older code inside the plan's area, a staged `defer` per deferral, and a
     `stop` on a real fork. `verdict` is the verdict, or the path of its file. A task's
     last disposition (its HEAD and open count) is kept for `reviewed`; an invalid
-    verdict leaves none."""
+    verdict leaves none. With the tamper gate on, a task's HEAD must be scanned first (RV8.4)."""
     import temper_dispose
     if reviewer is not None and str(task) != "final":
         raise RunError("--reviewer is for final review; drop it, or pass task `final`")
@@ -1847,6 +1894,7 @@ def dispose_review(cwd, run_id, task, verdict, area=None, defer=(), now=None, re
             _check_checkout(st)
             tag, where = "merge", st["checkout"]
             merge_sha, base = _merge_commit(where, merge)
+            start = base
             state_name = "dispose-merge.json"
             if not area:
                 raise RunError("the merge review needs the files it covered; pass --area <file> for each "
@@ -1862,9 +1910,14 @@ def dispose_review(cwd, run_id, task, verdict, area=None, defer=(), now=None, re
                                    "pass only the files the merge resolved or edited"
                                    % (a, ", ".join(sorted(changed)[:5]) or "none"))
         else:
-            tag, where, _start, base = _review_target(st, task)
+            tag, where, start, base = _review_target(st, task)
             if tag != "final":
-                _task(st, tag)["disposed"] = None  # until this verdict proves valid
+                lane = _task(st, tag)
+                if st.get("tamper_gate") and (lane.get("tamper") or {}).get("head") != _out(where, "rev-parse", "HEAD"):
+                    raise RunError("task %d's latest commit has no tamper scan; run `temper_run.py tamper %s %d`, then "
+                                   "resume the reviewer with the open flags and dispose its new verdict"
+                                   % (tag, run_id, tag))
+                lane["disposed"] = None  # until this verdict proves valid
             state_name = ("dispose-final-%s.json" % (reviewer or "main")) if tag == "final" else \
                 "dispose-%s.json" % tag
             if st.get("klass") == "follow-up":
@@ -1889,7 +1942,7 @@ def dispose_review(cwd, run_id, task, verdict, area=None, defer=(), now=None, re
                            "for another)" % (state_name, prior["sha"][:12], merge_sha[:12]))
     try:
         out = temper_dispose.dispose(verdict, where, base, area=area,
-                                     state_path=state_path, defer=list(defer))
+                                     state_path=state_path, defer=list(defer), since=start)
     except temper_dispose.DisposeError as exc:
         raise RunError(str(exc))
     if tag == "merge":  # merge-scope checks the reviewed merge, its parents and its area
@@ -1939,7 +1992,8 @@ def dispose_review(cwd, run_id, task, verdict, area=None, defer=(), now=None, re
     if task_field:  # an open real fork holds the task too, until it is fixed or the user keeps it (`block`)
         out["open"] = sum(r["outcome"] in MERGE_BLOCKING for r in out["dispositions"])
         with _locked(cwd, run_id) as st:
-            _task(st, tag)["disposed"] = {"head": head, "open": out["open"]}
+            _task(st, tag)["disposed"] = {"head": head, "open": out["open"], "unverified": any(
+                r["unverified"] and (r["security"] or r["matters"] != "no") for r in out["dispositions"])}
     return out
 
 
@@ -2746,8 +2800,6 @@ def main(argv=None):
     p = sub.add_parser("tamper")
     p.add_argument("run")
     p.add_argument("task")
-    p.add_argument("--allow", action="append", default=[])
-    p.add_argument("--ruling", default=None, help="required with --allow: why the test edits are legitimate")
     p.add_argument("--approval", default=None)
     p = sub.add_parser("tamper-ack")
     p.add_argument("run")
@@ -2845,7 +2897,7 @@ def main(argv=None):
             else:
                 r = test_harness_check(cwd)
         elif c == "tamper":
-            r = tamper_check(cwd, a.run, a.task, a.allow, a.approval, ruling=a.ruling)
+            r = tamper_check(cwd, a.run, a.task, a.approval)
         elif c == "tamper-ack":
             r = tamper_ack(cwd, a.run, a.task, a.ruling)
         elif c == "dispose":

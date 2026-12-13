@@ -107,11 +107,6 @@ class TamperTests(unittest.TestCase):
         self.assertEqual(kinds(result), ["loosened-threshold"])  # the test edit is not amended
         self.assertEqual(sorted(c["kind"] for c in result["spec_changes"]), ["edited-acceptance", "spec-edit"])
 
-    def test_allowed_test_path_is_not_flagged(self):
-        write(self.repo, "tests/test_x.py", TEST_OLD.replace("), 3)", "), 4)"))
-        commit(self.repo)
-        self.assertEqual(self.scan(allow=["tests/test_x.py"])["flags"], [])
-
     def test_cli_reads_amendments_from_run_and_exit_codes(self):
         import temper_record
         script = os.path.join(ROOT, "scripts", "temper_tamper.py")
@@ -228,20 +223,6 @@ class TamperFixRoundTests(TamperFixRoundBase):
         amend = [{"ev": "plan.amend", "path": "tests/test_x.py"}, {"ev": "spec.change", "path": "jest.config.js"}]
         self.assertEqual(sorted(kinds(self.scan(amendments=amend))), ["edited-assertion", "loosened-threshold"])
 
-    def test_allow_exempts_assertion_edits_only(self):
-        self.edit("tests/test_x.py", "), 3)", "), 4)")
-        self.assertEqual(self.scan(allow=["tests/test_x.py"])["flags"], [])
-        self.edit("tests/test_x.py", "def test_a(self):", "@unittest.skip('x')\n    def test_a(self):")
-        self.assertEqual(kinds(self.scan(allow=["tests/test_x.py"])), ["skipped-test"])
-
-    def test_bad_allow_paths_error(self):
-        self.edit("tests/test_x.py", "), 3)", "), 4)")
-        for bad in ("tests/test_nothing.py", "docs/temper/specs/s.md"):
-            with self.subTest(bad=bad):
-                with self.assertRaises(temper_tamper.TamperError) as ctx:
-                    self.scan(allow=[bad])
-                self.assertIn("--allow", str(ctx.exception))
-
     def test_identifier_tokens_not_substrings(self):
         with open(os.path.join(self.repo, "tests/test_x.py")) as fh:
             old = fh.read()
@@ -338,6 +319,62 @@ class TamperFixRound2Tests(TamperFixRoundBase):
         self.assertEqual([(f["kind"], f["path"]) for f in self.scan()["flags"]], [("deleted-test", name)])
 
 
+class DeletedTestTests(TamperFixRoundBase):
+    """RV8.2: a deleted test is one flag, and hides nothing outside its old body."""
+
+    OLD = ("class TestA(unittest.TestCase):\n"
+           "    def test_one(self):\n        self.assertEqual(f(1), 1)\n\n        self.assertEqual(f(2), 2)\n"
+           "        self.assertEqual(f(3), 3)\n"
+           "    LIMIT = 5\n"
+           "    def test_two(self):\n        self.assertEqual(g(1), 1)\n"
+           "\n\nclass TestB(unittest.TestCase):\n"
+           "    def test_two(self):\n        self.assertEqual(h(1), 1)\n")
+
+    def flags_after(self, *edits):
+        """(kind, what the detail says of the line) for TestA and TestB edited by each (old, new) pair."""
+        write(self.repo, "tests/test_d.py", self.OLD)
+        self.base = commit(self.repo)
+        new = self.OLD
+        for old, text in edits:
+            self.assertIn(old, new)
+            new = new.replace(old, text)
+        write(self.repo, "tests/test_d.py", new)
+        commit(self.repo)
+        return [(f["kind"], f["detail"].split(": ", 1)[-1]) for f in self.scan()["flags"]]
+
+    ONE = OLD[OLD.index("    def test_one"):OLD.index("    LIMIT")]
+
+    def test_a_deleted_test_is_one_flag(self):
+        self.assertEqual(self.flags_after((self.ONE, "")), [("deleted-test", "def test_one(self):")])
+
+    def test_changes_outside_its_body_are_still_flagged(self):
+        self.assertEqual(self.flags_after((self.ONE, ""), ("LIMIT = 5", "LIMIT = 9"), ("g(1), 1", "g(1), 2")),
+                         [("deleted-test", "def test_one(self):"), ("loosened-threshold", "LIMIT = 5 -> LIMIT = 9"),
+                          ("edited-assertion", "self.assertEqual(g(1), 1)")])
+
+    def test_every_test_of_a_deleted_class_is_flagged(self):
+        self.assertEqual(self.flags_after((self.OLD[:self.OLD.index("class TestB")], "")),
+                         [("deleted-test", "class TestA(unittest.TestCase):"), ("deleted-test", "def test_one(self):"),
+                          ("edited-assertion", "LIMIT = 5"), ("deleted-test", "def test_two(self):"),
+                          ("edited-assertion", "self.assertEqual(g(1), 1)")])  # TestB still has a test_two
+
+    def test_deleted_tests_with_the_same_name_are_each_flagged(self):
+        a, b = ("    def test_two(self):\n        self.assertEqual(%s(1), 1)\n" % f for f in "gh")
+        self.assertEqual(self.flags_after((a, ""), (b, "")), [("deleted-test", "def test_two(self):")] * 2)
+
+    def test_a_deleted_test_hides_no_edit_to_a_live_one_of_the_same_name(self):
+        gone = "    def test_two(self):\n        self.assertEqual(h(1), 1)\n"
+        flags = self.flags_after((gone, "    pass\n"), ("def test_two(self):\n        self.assertEqual(g(1), 1)",
+                                                       "def test_two(self, x=1):\n        self.assertEqual(g(1), 2)"))
+        self.assertIn(("edited-assertion", "self.assertEqual(g(1), 1)"), flags)
+        self.assertEqual([k for k, _ in flags].count("deleted-test"), 1)
+
+    def test_a_renamed_class_hides_no_edit_in_its_tests(self):
+        self.assertEqual(self.flags_after(("class TestA", "class TestC"), ("f(2), 2", "f(2), 3")),
+                         [("deleted-test", "class TestA(unittest.TestCase):"),
+                          ("edited-assertion", "self.assertEqual(f(2), 2)")])
+
+
 class TamperFollowOnTests(TamperFixRoundBase):
     def test_f_gitattributes_cannot_hide_test_edits(self):
         write(self.repo, ".gitattributes", "tests/* -diff\n")
@@ -361,7 +398,7 @@ class TamperFollowOnTests(TamperFixRoundBase):
         with open(os.path.join(self.repo, "tests/test_bin.py"), "wb") as fh:
             fh.write(b"\x00def test_b():\n    pass\n")
         commit(self.repo)
-        self.assertIn("edited-assertion", kinds(self.scan()))  # --text reads NUL-containing files as text
+        self.assertEqual(kinds(self.scan()), ["deleted-test"])  # --text reads NUL-containing files as text
 
     def test_f_added_runner_config(self):
         write(self.repo, "sub/pytest.ini", "[pytest]\naddopts = --deselect a::b\n")

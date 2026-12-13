@@ -123,6 +123,29 @@ class EvidenceGateTest(DisposeTestBase):
         self.assertTrue(d["evidence_ok"])
         self.assertEqual(d["disposition"], "fix-ruling")
 
+    def test_a_quote_of_lines_the_change_removed_is_evidence(self):
+        write(self.repo, OLD_IN_AREA, OLD_TEXT.replace("        total += i\n", "        pass\n"))
+        _, d = self.one(finding(OLD_IN_AREA + ":1", "total += i"))  # the file is still there
+        self.assertEqual((d["evidence_ok"], d["outcome"]), (True, "fix"))
+        _, d = self.one(finding(OLD_IN_AREA + ":4", "total += x"))  # never in the file
+        self.assertEqual(d["outcome"], "advisory")
+        os.remove(os.path.join(self.repo, OLD_OUTSIDE))
+        _, d = self.one(finding(OLD_OUTSIDE + ":3", "for i in range(x):\n    total += i"))
+        self.assertEqual((d["evidence_ok"], d["outcome"]), (True, "fix"))
+
+    def test_a_removed_line_does_not_vouch_for_an_unchanged_one(self):
+        text = "".join("line_%d = %d\n" % (i, i) for i in range(1, 30))
+        write(self.repo, OLD_IN_AREA, text)
+        git(self.repo, "commit", "-q", "-am", "longer")
+        since = git(self.repo, "rev-parse", "HEAD")
+        write(self.repo, OLD_IN_AREA, text.replace("line_20 = 20\n", "").replace("line_22 = 22\n", ""))
+        for quote, ok in (("line_20 = 20", True), ("line_2 = 2", False), ("line_20 = 20\nline_22 = 22", False),
+                          ("for i in range(x):", False)):  # the last was removed before `since`
+            with self.subTest(quote=quote):
+                out = td.dispose({"findings": [finding(OLD_IN_AREA + ":25", quote)]}, self.repo, self.base, AREA,
+                                 since=since)
+                self.assertEqual(out["dispositions"][0]["evidence_ok"], ok)
+
     def test_uses_file_on_disk_not_commit(self):
         write(self.repo, BRANCH_FILE, "def feature(items):\n    return items[-1]\n")
         _, d = self.one(finding(BRANCH_FILE + ":3", "return items[0]"))

@@ -76,6 +76,19 @@ Then, for each task:
 - **Problems that matter are fixed.** A problem matters when it breaks something the change must do, makes things worse than before, or could do real harm in normal use. Security problems always matter. The rest are listed on the PR, each with the reviewer's reason, instead of holding up the work.
 - **One agent writes at a time.** Tasks run one after another in the run checkout, so two agents never change the same code at once and every commit is checked before the next task builds on it. Agents that only read, such as reviewers, can work at the same time. Letting several agents build at once usually gains little and can cost much more ([evidence](evidence/parallel-execution.md)).
 
+### How your tests are protected
+
+Tests are how you know the work is right, and the easiest way to make a failing test pass is to change the test. Agents do this when a test is hard to pass honestly ([evidence](evidence/test-gaming.md)). So after each task, a scan flags every edit that could weaken a check: a deleted or skipped test, a changed expected value, a looser limit.
+
+Many of those edits are right: when you ask for different behaviour, its tests change too. The scan can't tell, so the task's reviewer compares each flagged edit with what the spec asks for. An edit the spec doesn't call for is undone before the task can finish. The agent running the build can't approve one itself when the task has a reviewer.
+
+**What you see.** Flagged edits lead **Needs your attention** in the pull request, with the files. There is one line each time flags were accepted, and one for any still open, so the same file can appear more than once. An accepted edit stays listed even if it was undone later:
+- *accepted by the task review*: the reviewer found that the spec calls for these edits.
+- *accepted*, with another reason: a small task had no reviewer, or the edit was flagged again at the final check.
+- *open*: nobody accepted it. Treat it as a problem until you've looked.
+
+**What to do.** Look at the open ones first, then at deleted tests and changed values in areas you care about. If an edit looks wrong, ask for it back in your own words: "put back the test for empty input in `tests/test_orders.py`". That is follow-up work on the same pull request.
+
 ### If work is interrupted
 
 You don't lose finished work. What happens depends on what stopped:
@@ -92,7 +105,7 @@ Edits that were set aside are saved as a patch file in `.temper/runs/<run id>/sa
 The whole change is checked once more, as one piece, because problems hide in the seams between tasks. This includes:
 - a security review of anything sensitive ([evidence](evidence/security-pass.md));
 - the full test suite, and your project's CI commands if it has them;
-- a scan for tests that were weakened or skipped ([evidence](evidence/test-gaming.md)).
+- a scan of the whole change for weakened tests, which shows only what no task review accepted, or what changed since.
 
 What matters is fixed and checked again. After two rounds of this on a pull request, counted across all the work on it, temper stops if something that matters is still open. It shows you what is open and how much the code has grown since the first check, and recommends one of three choices: **ship it** (what is open leads the PR), **cut it down** (remove or simplify the part that keeps failing), or **rethink it** (change the spec). You can also ask for one more round of fixes.
 
@@ -129,7 +142,7 @@ If something is still blocked, the pull request opens as a **draft**, which GitH
 The PR is ordered so you can tell within seconds whether it needs a close look:
 
 1. **What changed, and how to try it,** in plain terms.
-2. **Needs your attention:** anything blocked, anything only you can do, security fixes outside the plan, changes to sensitive areas, and anything it couldn't check. **If this section is empty, you know at a glance.**
+2. **Needs your attention:** edits to existing tests ([what they mean](#how-your-tests-are-protected)), anything blocked, anything only you can do, security fixes outside the plan, changes to sensitive areas, and anything it couldn't check. **If this section is empty, you know at a glance.**
 3. **Decisions made on your behalf,** each with its reason.
 4. **Spec changes since you approved it.**
 5. **Suggestions** (collapsed): problems the reviewers judged don't matter, each with the reason, and ones whose evidence didn't check out. Say "fix these" if you want them done.

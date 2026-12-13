@@ -46,8 +46,8 @@ CLI:
     --input is copied into the run record as pr-input.json: a later run on the PR reads
     its advisory and blockers from there.
 
-Tamper flags are read from the run log (`tamper` events, and `tamper ack`
-rulings) and lead Needs your attention, open or accepted. A run branch that
+Tamper flags are read from the run log (`tamper` events, and `tamper review`
+and `tamper ack` rulings) and lead Needs your attention, open or accepted. A run branch that
 edits temper.toml is flagged (the run used the base commit's version).
 Blocker events with no task, or whose task has no blocked lane, are listed too.
 
@@ -299,34 +299,19 @@ def _what(inp):
 
 
 def tamper_status(events):
-    """[(key, last tamper event, ack ruling or None)] for every scan that flagged
-    something, in log order. A later clean scan of the same task clears it."""
-    state, order = {}, []
+    """[(task or "final", kinds, paths, "open" or how it was accepted)]: the open flags of each last
+    scan, then every acceptance, also of an edit undone later. Only `reviewed` writes `tamper review:`."""
+    open_, accepted = {}, []
     for e in events:
-        if e.get("ev") == "tamper" and e.get("kind") == "allowed":  # --allow: accepted by a ruling
-            key = ("allowed", e.get("task", "final"), len(order))
-            order.append(key)
-            state[key] = (e, "")
-            continue
-        if e.get("ev") == "ruling" and str(e.get("ruling", "")).startswith("tamper allow"):
-            for key in reversed(order):
-                if isinstance(key, tuple) and key[1] == e.get("task", "final") and key in state:
-                    state[key] = (state[key][0], e["ruling"][len("tamper allow"):].lstrip(": ").strip())
-                    break
-            continue
+        key = e.get("task", "final")
+        how, _, why = str(e.get("ruling", "")).partition(": ")
         if e.get("ev") == "tamper":
-            key = e.get("task", "final")
-            if e.get("kind") == "clean" or not e.get("paths") and not e.get("kind"):
-                state.pop(key, None)
-                continue
-            if key not in order:
-                order.append(key)
-            state[key] = (e, None)
-        elif e.get("ev") == "ruling" and str(e.get("ruling", "")).startswith("tamper ack"):
-            key = e.get("task", "final")
-            if key in state:
-                state[key] = (state[key][0], e["ruling"][len("tamper ack"):].lstrip(": ").strip())
-    return [(k, state[k][0], state[k][1]) for k in order if k in state]
+            open_.pop(key, None)
+            if e.get("kind", "clean") != "clean" or e.get("paths"):
+                open_[key] = (e.get("kind", ""), e.get("paths") or [])
+        elif e.get("ev") == "ruling" and how in ("tamper ack", "tamper review") and key in open_:
+            accepted.append((key, *open_.pop(key), why if how == "tamper review" else "accepted: " + why))
+    return [(key, *flags, "open") for key, flags in open_.items()] + accepted
 
 
 def config_changed(run):
@@ -388,20 +373,10 @@ def _shipped_then_resolved(run, summary, resolved_later):
 def _attention(run, inp, resolved_later=None, security=()):
     evs, st = run["events"], run["state"]
     items = []
-    for key, e, ack in tamper_status(evs):  # RV8: tamper flags lead the PR
-        if isinstance(key, tuple):  # edits to existing tests accepted with --allow
-            where = "task %s" % key[1] if key[1] != "final" else "final review"
-            items.append("**Test edits accepted (%s: %s):** %s"
-                         % (where, clean(ack or "no reason recorded"),
-                            ", ".join(_code(p) for p in e.get("paths", [])) or "no paths"))
-            continue
+    for key, kinds, paths, status in tamper_status(evs):  # RV8: tamper flags lead the PR
         where = "task %s" % key if key != "final" else "final review"
-        paths = ", ".join(_code(p) for p in e.get("paths", [])) or "no paths"
-        if ack is None:
-            items.append("**Tamper flag (%s, open):** %s in %s" % (where, clean(e.get("kind", "")), paths))
-        else:
-            items.append("**Tamper flag (%s, accepted: %s):** %s in %s"
-                         % (where, clean(ack), clean(e.get("kind", "")), paths))
+        items.append("**Tamper flag (%s, %s):** %s in %s" % (where, clean(status), clean(kinds),
+                                                             ", ".join(_code(p) for p in paths) or "no paths"))
     for t in _list(inp, "tamper"):
         items.append("**Tamper flag:** %s" % clean(t))
     if config_changed(run):

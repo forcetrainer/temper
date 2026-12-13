@@ -600,22 +600,6 @@ class TaskLoopTests(unittest.TestCase):
             with self.assertRaises(tr.RunError):
                 tr.finish_task(f.repo, run, 1)
 
-    def test_allow_needs_a_ruling_and_records_it(self):
-        loosened = self.TESTS_FILE.replace("assertEqual(2, 2)", "assertTrue(True)")
-        with Fixture(plan=self.PLAN1, extra={"tests/test_two.py": self.TESTS_FILE}) as f:
-            run, lane = self.start(f, gate=True)
-            write(os.path.join(lane["path"], "tests/test_two.py"), loosened)
-            tr.commit_task(f.repo, run, 1, "feat", "loosen", ["tests/test_two.py"])
-            self.assertTrue(tr.tamper_check(f.repo, run, 1)["open"])
-            with self.assertRaises(tr.RunError) as cm:
-                tr.tamper_check(f.repo, run, 1, allow=["tests/test_two.py"])
-            self.assertIn("--ruling", str(cm.exception))
-            res = tr.tamper_check(f.repo, run, 1, allow=["tests/test_two.py"], ruling="the spec changed this check")
-            self.assertFalse(res["open"])
-            self.assertEqual(events(f.repo, run, "ruling")[-1]["ruling"], "tamper allow: the spec changed this check")
-            self.assertIn({"kind": "allowed", "paths": ["tests/test_two.py"]},
-                          [{"kind": e["kind"], "paths": e["paths"]} for e in events(f.repo, run, "tamper")])
-
     def test_deferrals_are_recorded_as_staged_defer_events(self):
         with Fixture(plan=self.PLAN1, extra={"src/old/legacy.py": "def legacy():\n    return None  # bug\n"}) as f:
             run, lane = self.start(f, {"src/alpha/two.py": "def two():\n    return 2\n"})

@@ -7,6 +7,7 @@ to the real repo, touches the network or reads user config.
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -241,15 +242,39 @@ class PRBodyTests(unittest.TestCase):
             att = section(r.body(), 2)
             self.assertTrue(att.startswith("- **Tamper flag (task 1, accepted: renamed the test):**"), att)
             r.ev({"ev": "tamper", "task": 1, "kind": "clean", "paths": []})
-            self.assertNotIn("Tamper flag", r.body())
+            self.assertEqual(section(r.body(), 2), att)  # an accepted flag stays
+            r.ev({"ev": "tamper", "task": 2, "kind": "deleted-test", "paths": ["tests/test_two.py"]})
+            self.assertIn("(task 2, open)", r.body())
+            r.ev({"ev": "tamper", "task": 2, "kind": "clean", "paths": []})
+            self.assertNotIn("(task 2", r.body())  # an open one goes when the edit is reverted
 
-    def test_allowed_test_edits_show_as_accepted(self):
+    def test_each_acceptance_is_listed_once_whatever_happens_to_the_file_later(self):
         with RunRepo() as r:
-            r.ev({"ev": "tamper", "task": 1, "kind": "allowed", "paths": ["tests/test_one.py"]})
-            r.ev({"ev": "ruling", "task": 1, "ruling": "tamper allow: spec changed the check", "summary": "x"})
-            r.ev({"ev": "tamper", "task": 1, "kind": "clean", "paths": []})
-            att = section(r.body(), 2)
-            self.assertIn("**Test edits accepted (task 1: spec changed the check):** `tests/test_one.py`", att)
+            def flags(*events):
+                for e in events:
+                    r.ev(e)
+                return re.findall(r"\*\*Tamper flag \((.*?)\):\*\* (.*)", r.body())
+
+            a, b = "tests/test_a.py", "tests/test_b.py"
+            by_review = ("task 1, accepted by the task review", "deleted-test,edited-assertion in `%s`, `%s`" % (a, b))
+            self.assertEqual(flags(
+                {"ev": "tamper", "task": 1, "kind": "deleted-test,edited-assertion", "paths": [a, b]},
+                {"ev": "ruling", "task": 1, "ruling": "tamper review: accepted by the task review", "summary": "x"}),
+                [by_review])
+            self.assertEqual(flags({"ev": "tamper", "task": 2, "kind": "clean", "paths": []}), [by_review])
+            # task 2 edited test_a.py, so final review raises its flag again
+            self.assertEqual(flags({"ev": "tamper", "kind": "deleted-test", "paths": [a]}),
+                             [("final review, open", "deleted-test in `%s`" % a), by_review])
+            at_final = ("final review, accepted: in the spec", "deleted-test in `%s`" % a)
+            self.assertEqual(flags({"ev": "ruling", "ruling": "tamper ack: in the spec", "summary": "x"}),
+                             [by_review, at_final])
+            self.assertEqual(flags({"ev": "tamper", "kind": "clean", "paths": []}), [by_review, at_final])
+
+    def test_an_ack_never_reads_like_a_review(self):
+        with RunRepo() as r:
+            r.ev({"ev": "tamper", "task": 1, "kind": "deleted-test", "paths": ["t.py"]})
+            r.ev({"ev": "ruling", "task": 1, "ruling": "tamper ack: accepted by the task review", "summary": "x"})
+            self.assertNotIn("(task 1, accepted by the task review)", r.body())
 
     def test_non_numeric_issues_name_the_fix(self):
         with RunRepo() as r:

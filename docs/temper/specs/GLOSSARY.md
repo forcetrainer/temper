@@ -6,7 +6,7 @@
 - **As built:** a spec section describing existing behaviour, taken from the code. It's descriptive, not approved: reviewers use it as context, not rules.
 - **Blocker:** a defect that matters, still open at a task's review cap, after a non-converging acceptance loop, or when the user chose to ship with it open. It leads the PR.
 - **Deferral:** a defect that matters, deliberately left for later and filed as an issue. Only allowed in older code outside the plan's area.
-- **Evidence (of a finding):** file, line, a snippet quoted from the file on disk, and the trigger (the input or situation that makes it go wrong).
+- **Evidence (of a finding):** file, line, a snippet quoted from the file on disk or from lines the change removed, and the trigger (the input or situation that makes it go wrong).
 - **Finish line:** a change's two lists, Must do and May miss, approved at gate 1. Reviewers work from them.
 - **Fork (real):** a choice that passes the ADR bar (hard to reverse, surprising, a real trade-off), can't be settled by any run, and changes what the user would see at the PR.
 - **Gate:** a point where the run waits for the user's approval. Gate 1 is the spec; gate 2 is the PR.

@@ -15,7 +15,7 @@ If the project has no runnable tests, temper asks one question at gate 1 (or at 
    - **Spec:** the sections it delivers (`[spec#section]`), which its reviewer checks against, including the section that holds the finish line ([docs-model](docs-model.md) DM2.6);
    - **Files:** expected paths (informational, not enforced);
    - **Tests:** behaviours to prove, with expected values from the spec (guidance, not contract items);
-   - **Acceptance:** commands in a fenced block, one per line, exit code 0 = pass;
+   - **Acceptance:** commands in a fenced block, one per line, exit code 0 = pass. They include the project's full test suite, when it has one; a plan that runs only part of it says why in its decisions (item 3);
    - **Tier:** trivial, standard or complex, with a one-line reason; standard is the default, complex needs a stated reason;
    - **Depends:** task numbers that must finish first; only real dependencies.
 3. Plans carry contracts, not code. Decisions made while planning are listed at the end of the plan.
@@ -37,7 +37,7 @@ For each task, in turn (BU5):
    - don't edit or delete existing tests, unless the task's spec sections change the behaviour they check;
    - if the plan or spec looks wrong, stop and report it; don't invent a workaround.
 2. **Worker:** a native subagent at the task's pinned model and effort. It writes code and tests and runs the touched tests. It never commits and never runs git or `gh`.
-3. **Orchestrator checks:** run the acceptance commands on the run checkout's uncommitted tree; on a pass, commit the task (BU7), so a failing attempt is never committed; then run the tamper scan ([review](review.md) RV8) on the committed task. The task can only finish once its latest commit has a clean scan (the finish gate, BU6.2).
+3. **Orchestrator checks:** run the acceptance commands on the run checkout's uncommitted tree; on a pass, commit the task (BU7), so a failing attempt is never committed; then run the tamper scan ([review](review.md) RV8) on the committed task. The task can only finish once its latest commit has no open flags (the finish gate, BU6.2).
 4. **Review:** a cold reviewer ([review](review.md) RV2). Trivial-tier tasks skip it.
 5. **Disposition:** the script decides ([review](review.md) RV4).
 6. **Fix:** the worker is **resumed** with the fix list; the orchestrator commits the fix; the reviewer is **resumed** and checks only the new changes. At most 2 review rounds per task.
@@ -67,7 +67,7 @@ For each task, in turn (BU5):
 ## BU6. Finishing a task
 
 1. A task finishes when its review has no open real defect (or its tier skips review) and the run checkout is clean.
-2. **Finish gate:** `temper_run.py finish` refuses a task unless its latest commit has a clean tamper scan, or its flags were accepted with a `tamper-ack` ruling ([review](review.md) RV8). Acceptance is checked earlier, at commit: with the accept gate (on by default from the CLI), a task commit needs a passing acceptance run on exactly the tree being committed (BU3.3). With the review gate (also on by default from the CLI), `finish` also refuses a task whose tier needs review unless its last recorded review covered the current HEAD with no open real defect; a commit after that review needs a new review first. The open count comes from the disposition the script recorded for that HEAD ([review](review.md) RV4), never from the orchestrator: recording a review is refused when no verdict has been disposed for the current HEAD, or when that disposition already backs an earlier round. A real fork counts as open until a later review finds it fixed, or the user keeps the behaviour and the task is blocked, naming it.
+2. **Finish gate:** `temper_run.py finish` refuses a task unless its latest commit was tamper-scanned and no flag is open ([review](review.md) RV8). Acceptance is checked earlier, at commit: with the accept gate (on by default from the CLI), a task commit needs a passing acceptance run on exactly the tree being committed (BU3.3). With the review gate (also on by default from the CLI), `finish` also refuses a task whose tier needs review unless its last recorded review covered the current HEAD with no open real defect; a commit after that review needs a new review first. The open count comes from the disposition the script recorded for that HEAD ([review](review.md) RV4), never from the orchestrator: recording a review is refused when no verdict has been disposed for the current HEAD, or when that disposition already backs an earlier round. A real fork counts as open until a later review finds it fixed, or the user keeps the behaviour and the task is blocked, naming it.
 3. **Agent runs are recorded:** `finish` also refuses a task with no recorded `dispatch` of a builder that reported, or, when its tier needs review, none of a reviewer. The refusal names the event to record.
 4. There is no landing step: tasks commit straight onto the run branch, so the commits that were reviewed are the branch's commits.
 

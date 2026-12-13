@@ -3,17 +3,16 @@
 
 Usage:
   temper_tamper.py scan --base REF [--head REF] [--approval SHA] [--run RUN_ID]
-                        [--allow PATH ...] [--task N] [--record] [--docs-root DIR]
+                        [--task N] [--record] [--docs-root DIR]
 
-Flags, in the diff base..head: a deleted test file; a newly skipped or disabled
-test; an edited or removed assertion in an existing test; a loosened numeric
+Flags, in the diff base..head: a deleted test (one flag: the changed lines of its
+old body aren't flagged as well); a newly skipped or disabled test; an edited or removed assertion in an existing test; a loosened numeric
 threshold; an edited acceptance command in a plan; and, with --approval, any
 edit to spec text (<docs_root>/specs/, docs_root read from temper.toml at
 the approval commit) since that commit. An edit to a path named by a recorded
 `plan.amend` or `spec.change` event (read from --run's live.jsonl) is not a
 flag; it is listed under "spec_changes", unless the file changed again after
-the amendment (the event's `blob`, added by temper_record). --allow exempts test paths the task
-owns. Exit 0 when nothing is flagged, 1 when something is, 2 on a usage error.
+the amendment (the event's `blob`, added by temper_record). Exit 0 when nothing is flagged, 1 when something is, 2 on a usage error.
 Special-casing of test inputs in implementation code is not detected here.
 
 Python 3 standard library only.
@@ -212,6 +211,18 @@ def def_counts(text):
     return counts
 
 
+def body_line_numbers(lines, start):
+    """1-based numbers of a test's lines: from its definition (line `start`) to the next test
+    definition or the first line indented no deeper, whichever comes first."""
+    def indent(line):
+        return len(line) - len(line.lstrip())
+    end = start
+    while end < len(lines) and not TESTDEF_RE.search(lines[end]) \
+            and (not lines[end].strip() or indent(lines[end]) > indent(lines[start - 1])):
+        end += 1
+    return range(start, end + 1)
+
+
 def data_line_numbers(text):
     """1-based numbers of lines inside parametrize/each tables or UPPER_CASE constants."""
     lines, marked, i = text.split("\n"), set(), 0
@@ -310,7 +321,7 @@ def docs_root_at(repo, ref):
     return _toml_docs_root(text) or DEFAULT_DOCS_ROOT
 
 
-def _blob(repo, ref, path):
+def blob_at(repo, ref, path):
     """The blob sha of path at ref, or NULL_BLOB when it does not exist there."""
     out = git(repo, "rev-parse", "--verify", "--quiet", "%s:%s" % (ref, path), check=False).strip()
     return out or NULL_BLOB
@@ -333,16 +344,14 @@ def config_flags(removed, added, path="package.json"):
     return out
 
 
-def scan(repo, base, head="HEAD", approval=None, amendments=(), allow=(), docs_root=None):
+def scan(repo, base, head="HEAD", approval=None, amendments=(), docs_root=None):
     """Scan merge-base(base, head)..head. Returns {"flags": [...], "spec_changes": [...]}.
 
     Each entry is {"kind", "path", "detail"}. `amendments` are plan.amend or
     spec.change events; they exempt only spec-edit and edited-acceptance flags
     on spec or plan paths (listed in spec_changes). An amendment that carries a
     `blob` (temper_record adds it) exempts only that version of the file: when
-    the file at head is any other blob, the edit is flagged. `allow` exempts
-    only assertion edits in the named changed test files, never deletions or
-    skips. `docs_root` defaults to temper.toml's docs_root at `approval` (else
+    the file at head is any other blob, the edit is flagged. `docs_root` defaults to temper.toml's docs_root at `approval` (else
     at the merge base), falling back to docs/temper.
     """
     mb = git(repo, "merge-base", base, head).strip()
@@ -355,14 +364,8 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), allow=(), docs_r
         if a.get("path"):
             blob = a.get("blob")
             amended[a["path"]] = blob if isinstance(blob, str) and blob else amended.get(a["path"])
-    allowed = set(allow)
     flags, changes = [], []
     diff = parse_diff(git(repo, "diff", *DIFF_SAFE, "--text", "--no-renames", "-U0", mb, head))
-    changed = {f["path"] for f in diff}
-    for a in sorted(allowed):
-        if a not in changed or not is_test_path(a):
-            raise TamperError("--allow %s is not a changed test file; name a test file this task edited or added "
-                              "(see `git diff --name-only %s`)" % (a, base))
 
     head_blobs = {}
     warned = set()
@@ -378,7 +381,7 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), allow=(), docs_r
                                  "— re-record it with temper_record.py append\n" % path)
             return True
         if path not in head_blobs:
-            head_blobs[path] = _blob(repo, head, path)
+            head_blobs[path] = blob_at(repo, head, path)
         return head_blobs[path] == blob
 
     def add(kind, path, detail):
@@ -389,8 +392,6 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), allow=(), docs_r
             else:
                 flags.append({"kind": kind, "path": path,
                               "detail": detail + "; edited again after its recorded amendment"})
-        elif kind in ("edited-assertion", "loosened-threshold") and path in allowed:
-            return
         else:
             flags.append({"kind": kind, "path": path, "detail": detail})
 
@@ -400,13 +401,12 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), allow=(), docs_r
             if status == "D":
                 add("deleted-test", path, "test file deleted")
             else:
-                data, base_defs, head_defs = set(), {}, {}
+                old_lines, data, head_defs, gone, deleted = [], set(), {}, {}, set()
                 if status == "M":
                     old_text = git(repo, "show", "%s:%s" % (mb, path), check=False)
-                    data = data_line_numbers(old_text)
-                    base_defs = def_counts(old_text)
+                    old_lines, data = old_text.split("\n"), data_line_numbers(old_text)
                     head_defs = def_counts(git(repo, "show", "%s:%s" % (head, path), check=False))
-                reported = set()
+                    gone = {n: c - head_defs.get(n, 0) for n, c in def_counts(old_text).items()}
                 for removed, added, old_start in f["hunks"]:
                     for line in added:
                         if SKIP_RE.search(line):
@@ -414,8 +414,18 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), allow=(), docs_r
                     if status == "A":
                         continue
                     a_lines = [l for l in added if ASSERT_RE.search(l) or _threshold_assign(l)]
-                    for idx, old in enumerate(removed):
+                    for number, old in enumerate(removed, old_start):
                         if old in added:
+                            continue
+                        if TESTDEF_RE.search(old):
+                            name = def_name(old)
+                            if gone.get(name, 0) > 0 if name is not None \
+                                    else not any(TESTDEF_RE.search(l) for l in added):
+                                gone[name] = gone.get(name, 0) - 1
+                                if name is not None and name not in head_defs:  # else it may be the live one's body
+                                    deleted.update(body_line_numbers(old_lines, number))
+                                add("deleted-test", path, "test no longer defined: " + old.strip()[:60])
+                        if number in deleted:
                             continue
                         if ASSERT_RE.search(old) or _threshold_assign(old):
                             pair = next((n for n in a_lines if _skeleton(n) == _skeleton(old)), None)
@@ -423,15 +433,8 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), allow=(), docs_r
                                 add("loosened-threshold", path, "%s -> %s" % (old.strip()[:40], pair.strip()[:40]))
                             else:
                                 add("edited-assertion", path, "changed or removed: " + old.strip()[:60])
-                        elif old_start + idx in data and old.strip():
+                        elif number in data and old.strip():
                             add("edited-assertion", path, "expected data changed: " + old.strip()[:60])
-                        if TESTDEF_RE.search(old):
-                            name = def_name(old)
-                            gone = head_defs.get(name, 0) < base_defs.get(name, 0) if name is not None \
-                                else not any(TESTDEF_RE.search(l) for l in added)
-                            if gone and (name, old) not in reported:
-                                reported.add((name, old))
-                                add("deleted-test", path, "test no longer defined: " + old.strip()[:60])
         elif CONFIG_RE.search(path):
             if status == "D":
                 add("skipped-test", path, "test runner config deleted")
@@ -476,7 +479,6 @@ def main(argv=None):
     s.add_argument("--head", default="HEAD")
     s.add_argument("--approval")
     s.add_argument("--run")
-    s.add_argument("--allow", action="append", default=[])
     s.add_argument("--docs-root", help="docs root (default: docs_root in temper.toml at --approval, else docs/temper)")
     s.add_argument("--task", type=int)
     s.add_argument("--record", action="store_true", help="append a tamper event to --run when flags exist")
@@ -486,7 +488,7 @@ def main(argv=None):
         return 2
     try:
         amendments = load_amendments(args.run) if args.run else []
-        result = scan(os.getcwd(), args.base, args.head, args.approval, amendments, args.allow, args.docs_root)
+        result = scan(os.getcwd(), args.base, args.head, args.approval, amendments, args.docs_root)
         if args.record:
             if not args.run:
                 raise TamperError("--record needs --run <run id>; add the run id from `ls .temper/runs`")

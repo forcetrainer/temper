@@ -6,7 +6,7 @@ For each finding in a verdict it:
 
 1. runs the evidence gate (RV3): the file exists, the line is in range, and the
    quoted snippet matches the file on disk at or near that line (whitespace is
-   normalised);
+   normalised), or matches lines the change under review removed;
 2. applies the disposition table (RV4), first match wins, in table order:
    evidence gate -> human_action (alert, then the rows below) -> security and
    breaks_relied_behaviour (fork) -> security (fix) -> doesn't matter
@@ -203,7 +203,8 @@ def _names(out):
 class RepoView:
     """What git says about the repo: its top level, what changed since base, what existed at base."""
 
-    def __init__(self, repo, base):
+    def __init__(self, repo, base, since=None):
+        self.since = since or base  # where the change under review starts (RV3)
         if not os.path.isdir(repo):
             raise DisposeError("repo %s does not exist; pass the repo path with --repo" % repo)
         self.top = _git(repo, "rev-parse", "--show-toplevel").strip()
@@ -222,7 +223,10 @@ class RepoView:
                 "--base %s is not an ancestor of HEAD in %s; pass the branch's merge base "
                 "(git -C %s merge-base <default-branch> HEAD)" % (base, self.top, self.top)
             )
-        self.diff = _names(_git(self.top, "diff", "--no-color", "--no-ext-diff", "--no-relative", "--name-only", "--no-renames", "-z", base, "--"))
+        self.diff = set()  # changed since base, or since the start of the change under review
+        for start in {base, self.since}:
+            self.diff |= _names(_git(self.top, "diff", "--no-color", "--no-ext-diff", "--no-relative", "--name-only",
+                                     "--no-renames", "-z", start, "--"))
         self.untracked = _names(_git(self.top, "ls-files", "--others", "--exclude-standard", "-z"))
         self.at_base = _names(_git(self.top, "ls-tree", "-r", "--name-only", "-z", base))
         self.tracked = _names(_git(self.top, "ls-files", "-z"))
@@ -351,8 +355,8 @@ def _tokens(text):
     return re.findall(r"\w+|[^\w\s]", text)
 
 
-def quote_matches(lines, line, quote):
-    """Return (ok, reason) for a quote against file `lines` near 1-based `line`.
+def quote_matches(lines, line, quote, near=NEAR_LINES):
+    """Return (ok, reason) for a quote against file `lines` within `near` lines of 1-based `line`.
 
     Whitespace is normalised and blank lines are dropped from both sides. A
     one-line quote must lie within one line; a multi-line quote must match
@@ -374,7 +378,7 @@ def quote_matches(lines, line, quote):
     n = len(q)
     for k in range(len(nonblank) - n + 1):
         span = nonblank[k:k + n]
-        if span[0][0] > line + NEAR_LINES or span[-1][0] < line - NEAR_LINES:
+        if span[0][0] > line + near or span[-1][0] < line - near:
             continue
         texts = [t for _, t in span]
         if short:
@@ -393,8 +397,31 @@ def quote_matches(lines, line, quote):
     return False, "the quote does not match the file at or near line %d" % line
 
 
+def removed_lines(view, path):
+    """The lines of `path` the change under review removed, with a line no quote matches between hunks."""
+    out, in_hunk = [], False
+    for text in _git(view.top, "--literal-pathspecs", "diff", "--no-color", "--no-ext-diff", "--no-textconv",
+                     "--no-relative", "--no-renames", "--text", "-U0", view.since, "--", path).split("\n"):
+        if text.startswith("@@"):
+            in_hunk = True
+            out.append("\0")
+        elif in_hunk and text.startswith("-"):
+            out.append(text[1:])
+    return out
+
+
 def check_evidence(view, path, line, finding):
-    """Return (ok, reason). ok is False when the finding fails the evidence gate."""
+    """Return (ok, reason). ok is False when the finding fails the evidence gate: its quote is
+    neither on disk near its line nor in lines the change under review removed."""
+    ok, reason = _on_disk(view, path, line, finding)
+    if not ok:
+        removed = removed_lines(view, path)
+        if quote_matches(removed, 1, finding["evidence"]["quote"], near=len(removed))[0]:
+            return True, "%s: the quote matches lines this change removed" % path
+    return ok, reason
+
+
+def _on_disk(view, path, line, finding):
     full = os.path.join(view.top, *path.split("/"))
     real = os.path.realpath(full)
     if not real.startswith(view.real_top + os.sep):
@@ -713,8 +740,11 @@ def mark_resolved(state, fid):
 # --------------------------------------------------------------------------
 
 
-def dispose(verdict, repo, base, area=(), state_path=None, defer=()):
+def dispose(verdict, repo, base, area=(), state_path=None, defer=(), since=None):
     """Dispose every finding in `verdict`. Returns the output document.
+
+    `since` is the commit the change under review starts at (default `base`): a quote may match
+    lines removed since it (RV3).
 
     `defer` lists finding ids the caller asks to defer. A deferral is allowed
     only where the table itself defers (older code outside the plan's area);
@@ -728,7 +758,7 @@ def dispose(verdict, repo, base, area=(), state_path=None, defer=()):
         )
     area = _check_area(area)
     state = load_state(state_path)
-    view = RepoView(repo, base)
+    view = RepoView(repo, base, since)
     records = [dispose_finding(view, f, area) for f in verdict["findings"]]
     _assign_ids(state, records)
     by_id = {r["id"]: r for r in records}
