@@ -1,6 +1,6 @@
 # How temper works, step by step
 
-*Draft, 2026-12-10.*
+*Draft, 2026-12-12.*
 
 You're needed at two points: **agreeing what to build** and **checking the result**. Everything between runs without you, and anything decided on your behalf is written down for you to see.
 
@@ -23,6 +23,13 @@ Describe what you want in your own words, or point at a GitHub issue ("work on #
 Every run works in its own copy of your code, the **run checkout**, on its own branch. On Claude Code, temper makes it with Claude Code's own worktree tool and moves your session into it. It then checks straight away that it can still save its run records from there. If it can't, the run stops before any design work, tells you which setting is in the way, and leaves nothing behind. Your session stays in the run checkout until the run ends or you stop it, then goes back to where it was. The copy and its branch are kept, so follow-up work on the pull request picks up where it left off.
 
 **Tidying up.** On Claude Code: temper never merges, so it doesn't know when you have. At the start of your next run, it asks GitHub about each earlier run's pull request. When one has been merged, temper removes that run's copy and the branch it made, and tells you in one line per run what it removed. It leaves a copy with unsaved changes, and branches it didn't make. A branch with commits made after the merge is kept, though its copy is still removed if it has no unsaved changes. If GitHub can't be reached, it skips the tidy-up and carries on. If Claude Code's sandbox would stop the removal halfway, temper leaves everything as it was and asks you to approve each command instead.
+
+**What it leaves for you.** Temper tidies up on Claude Code only (not yet on Codex), and only runs whose copy of the code is still there and whose pull request was merged. These stay until you delete them:
+- a run whose pull request you closed without merging, in case you still want the work;
+- branches temper didn't make, such as release branches;
+- a branch whose run copy is already gone.
+
+To keep GitHub tidy as well, turn on **"Automatically delete head branches"** in the repository's settings, or run `gh repo edit --delete-branch-on-merge` in your project. GitHub then deletes each branch when its pull request merges. It's a one-time setting, and it doesn't touch branches merged earlier or the ones on your machine.
 
 Other ways in:
 - **"This is broken"**: a bug. Temper first shows the bug happening in a test that fails, then fixes it.
@@ -67,7 +74,18 @@ Then, for each task:
 - **One agent builds it** and writes tests that prove it works.
 - **A different agent reviews it.** It never reviews its own work ([evidence](evidence/independent-review.md)), and every problem it reports must point to the exact code and explain what goes wrong.
 - **Problems that matter are fixed.** A problem matters when it breaks something the change must do, makes things worse than before, or could do real harm in normal use. Security problems always matter. The rest are listed on the PR, each with the reviewer's reason, instead of holding up the work.
-- **Tasks run one at a time,** in the run checkout ([evidence](evidence/parallel-execution.md)).
+- **One agent writes at a time.** Tasks run one after another in the run checkout, so two agents never change the same code at once and every commit is checked before the next task builds on it. Agents that only read, such as reviewers, can work at the same time. Letting several agents build at once usually gains little and can cost much more ([evidence](evidence/parallel-execution.md)).
+
+### If work is interrupted
+
+You don't lose finished work. What happens depends on what stopped:
+
+- **An agent stalls or takes too long** (30 minutes by default). Temper stops it, sets its unfinished edits aside, and gives the task to a fresh agent, which starts from the last commit. If that one fails the same way, the task is marked blocked. Temper carries on with tasks that don't depend on it, and the blocked one leads the PR.
+- **The session ends partway,** because it crashed, hit a usage limit or you stopped it. Next time you ask temper for something, it lists the stopped run and asks whether to **resume** or **abandon** it. Resuming keeps every finished task and continues the unfinished one from its last commit. Abandoning ends the run but keeps its branch.
+
+Edits that were set aside are saved as a patch file in `.temper/runs/<run id>/salvage/` in your project's main folder, in case you want something from them. Temper doesn't build on them.
+
+**Don't delete a stopped run's copy of the code if you want to resume it.** Without that folder in `.claude/worktrees/` (`.temper/worktrees/` on Codex), the run can only be abandoned.
 
 ## 6. Final check
 

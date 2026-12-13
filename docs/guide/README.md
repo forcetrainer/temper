@@ -43,7 +43,7 @@ Every claim in this guide links to its evidence: research, vendor data, and our 
 ## Planned sections
 
 1. **Quick start** (planned)
-2. **[The flow, step by step](flow.md):** the gears, the two decision points, what it decides vs. asks, and reading the pull request, setup, `/export` and the known limits
+2. **[The flow, step by step](flow.md):** the gears, the two decision points, what it decides vs. asks, reading the pull request, what happens if work is interrupted, tidying up, setup, `/export` and the known limits
 3. **Configuration and swappable defaults** (planned): explanations, approval classes and the security file, issues, models, harness setup
 4. **Run records and auditing** (planned)
 5. **For skeptics: why not just use the agent directly?** (planned)
