@@ -30,7 +30,7 @@
 
 **May miss:**
 - a failure partway through a removal that the write check passed (a full disk, say): the remaining commands are named, as before;
-- a spike's checkout, or a side-by-side worktree, half removed under the sandbox: running the same removal again with `--force`, through the harness's approval, finishes it.
+- a spike's checkout half removed under the sandbox: running the same removal again with `--force`, through the harness's approval, finishes it.
 
 ## FL2. Gear 1
 
@@ -93,7 +93,7 @@ Each stop states the condition, the options, a recommended answer, and what happ
 
 temper classifies what the user said, and states the classification:
 1. **Clarification** that fits the spec: a ruling; work continues.
-2. **Spec change:** no new task starts; the current task finishes its loop; side-by-side workers are stopped and their work not yet brought in is discarded, recorded as a ruling naming the tasks; the amendment goes to the user for approval; affected tasks are re-planned; committed work that conflicts is fixed by new tasks, never by rewriting history.
+2. **Spec change:** no new task starts; the current task finishes its loop; the amendment goes to the user for approval; affected tasks are re-planned; committed work that conflicts is fixed by new tasks, never by rewriting history.
 3. **Stop:** the branch is kept, the reason recorded, and the run is resumable. On Claude Code the session leaves the run checkout (FL1.6).
 
 ## FL10. Spike
