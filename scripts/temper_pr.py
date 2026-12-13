@@ -299,22 +299,23 @@ def _what(inp):
 
 
 def tamper_status(events):
-    """[(task or "final", {"<kind> <path>", ...}, why it was accepted or None)]: the open flags of
-    each last scan, then the accepted ones. A later scan of the same task, or of the whole change,
-    drops an accepted flag it no longer lists as accepted: the edit was reverted, or is open again."""
+    """[(task or "final", kinds, paths, "open" or how it was accepted)]: the open flags of each last
+    scan, then the accepted ones. An accepted file is dropped once a scan no longer lists it under
+    `accepted`: the edit was reverted, or is open again. Only `reviewed` writes `tamper review:`."""
     open_, accepted = {}, []
     for e in events:
         key = e.get("task", "final")
+        how, _, why = str(e.get("ruling", "")).partition(": ")
         if e.get("ev") == "tamper":
-            for where, flags, _ in accepted:
-                if key in ("final", where):
-                    flags &= set(e.get("accepted") or [])
+            kept = e.get("accepted") or []
+            accepted = [(k, kinds, [p for p in paths if p in kept], s) for k, kinds, paths, s in accepted]
+            accepted = [a for a in accepted if a[2]]
             open_.pop(key, None)
             if e.get("kind", "clean") != "clean" or e.get("paths"):
-                open_[key] = {"%s %s" % (k, p) for k in e.get("kind", "").split(",") for p in e.get("paths") or [""]}
-        elif e.get("ev") == "ruling" and str(e.get("ruling", "")).startswith("tamper ack") and key in open_:
-            accepted.append((key, open_.pop(key), e["ruling"][len("tamper ack"):].lstrip(": ").strip()))
-    return [(key, flags, None) for key, flags in open_.items()] + [a for a in accepted if a[1]]
+                open_[key] = (e.get("kind", ""), e.get("paths") or [])
+        elif e.get("ev") == "ruling" and how in ("tamper ack", "tamper review") and key in open_:
+            accepted.append((key, *open_.pop(key), why if how == "tamper review" else "accepted: " + why))
+    return [(key, *flags, "open") for key, flags in open_.items()] + accepted
 
 
 def config_changed(run):
@@ -376,12 +377,10 @@ def _shipped_then_resolved(run, summary, resolved_later):
 def _attention(run, inp, resolved_later=None, security=()):
     evs, st = run["events"], run["state"]
     items = []
-    for key, flags, why in tamper_status(evs):  # RV8: tamper flags lead the PR
+    for key, kinds, paths, status in tamper_status(evs):  # RV8: tamper flags lead the PR
         where = "task %s" % key if key != "final" else "final review"
-        kinds, paths = (sorted(set(x)) for x in zip(*(f.split(" ", 1) for f in flags)))
-        status = "open" if why is None else why if why.startswith("accepted by") else "accepted: " + why
-        items.append("**Tamper flag (%s, %s):** %s in %s" % (where, clean(status), clean(",".join(kinds)),
-                                                             ", ".join(_code(p) for p in paths if p) or "no paths"))
+        items.append("**Tamper flag (%s, %s):** %s in %s" % (where, clean(status), clean(kinds),
+                                                             ", ".join(_code(p) for p in paths) or "no paths"))
     for t in _list(inp, "tamper"):
         items.append("**Tamper flag:** %s" % clean(t))
     if config_changed(run):

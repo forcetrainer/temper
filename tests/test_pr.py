@@ -255,20 +255,34 @@ class PRBodyTests(unittest.TestCase):
             by_review = ("task 1, accepted by the task review", "deleted-test,edited-assertion in `%s`, `%s`" % (a, b))
             self.assertEqual(flags(
                 {"ev": "tamper", "task": 1, "kind": "deleted-test,edited-assertion", "paths": [a, b]},
-                {"ev": "ruling", "task": 1, "ruling": "tamper ack: accepted by the task review", "summary": "x"}),
+                {"ev": "ruling", "task": 1, "ruling": "tamper review: accepted by the task review", "summary": "x"}),
                 [by_review])
-            kept = ["deleted-test " + a, "edited-assertion " + b]
+            kept = [a, b]
             self.assertEqual(flags({"ev": "tamper", "task": 1, "kind": "clean", "paths": [], "accepted": kept}),
                              [by_review])
-            self.assertEqual(flags({"ev": "tamper", "task": 2, "kind": "clean", "paths": []}), [by_review])
+            self.assertEqual(flags({"ev": "tamper", "task": 2, "kind": "clean", "paths": [], "accepted": kept}), [by_review])
             # final review: not listed again; only what is new there is added
             self.assertEqual(flags({"ev": "tamper", "kind": "spec-edit", "paths": ["s.md"], "accepted": kept}),
                              [("final review, open", "spec-edit in `s.md`"), by_review])
             self.assertEqual(flags({"ev": "ruling", "ruling": "tamper ack: a typo", "summary": "x"}),
                              [by_review, ("final review, accepted: a typo", "spec-edit in `s.md`")])
-            # a final fix puts test_a.py back
+            # a final fix puts test_a.py back, and s.md
             self.assertEqual(flags({"ev": "tamper", "kind": "clean", "paths": [], "accepted": kept[1:]}),
-                             [("task 1, accepted by the task review", "edited-assertion in `%s`" % b)])
+                             [("task 1, accepted by the task review", "deleted-test,edited-assertion in `%s`" % b)])
+
+    def test_an_ack_never_reads_like_a_review(self):
+        with RunRepo() as r:
+            r.ev({"ev": "tamper", "task": 1, "kind": "deleted-test", "paths": ["t.py"]})
+            r.ev({"ev": "ruling", "task": 1, "ruling": "tamper ack: accepted by the task review", "summary": "x"})
+            self.assertNotIn("(task 1, accepted by the task review)", r.body())
+
+    def test_an_accepted_flag_survives_a_clipped_list_of_kinds(self):
+        kinds = "deleted-test,diff-hidden,edited-acceptance,edited-assertion,loosened-threshold,skipped-test,spec-edit"
+        with RunRepo() as r:
+            r.ev({"ev": "tamper", "kind": tr._clip(kinds), "paths": ["docs/s.md", "t.py"]})
+            r.ev({"ev": "ruling", "ruling": "tamper ack: in the spec", "summary": "x"})
+            r.ev({"ev": "tamper", "kind": "clean", "paths": [], "accepted": ["docs/s.md"]})
+            self.assertRegex(r.body(), r"accepted: in the spec\):\*\* .* in `docs/s.md`")
 
     def test_non_numeric_issues_name_the_fix(self):
         with RunRepo() as r:

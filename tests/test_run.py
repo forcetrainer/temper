@@ -1850,7 +1850,7 @@ class TamperAcceptanceTests(unittest.TestCase):
             self.assertEqual(events(r.repo, r.run, "ruling"), [])
             r.review(1, 1, 0)
             ruling = events(r.repo, r.run, "ruling")
-            self.assertEqual([(e["task"], e["ruling"]) for e in ruling], [(1, "tamper ack: accepted by the task review")])
+            self.assertEqual([(e["task"], e["ruling"]) for e in ruling], [(1, "tamper review: accepted by the task review")])
             self.assertEqual(self.scan(r, 1), ([], [self.A]))
             tr.finish_task(r.repo, r.run, 1)
             self.assertEqual(self.scan(r, "final"), ([], [self.A]))
@@ -1912,6 +1912,8 @@ class TamperAcceptanceTests(unittest.TestCase):
             review("assert f(1) is one, not five", matters="worse")
             self.assertEqual(events(r.repo, r.run, "ruling"), [])
             self.refused("corrected quote", tr.finish_task, r.repo, r.run, 1)
+            review("assert f(1) is one, not five", matters="no", security=True)
+            self.assertEqual(events(r.repo, r.run, "ruling"), [])
             review("# Plan: fixture", loc="docs/plan.md:1", matters="worse")  # older code: a deferral, not an objection
             self.assertEqual(tr.finish_task(r.repo, r.run, 1)["status"], "finished")
 
@@ -1969,6 +1971,30 @@ class TamperAcceptanceTests(unittest.TestCase):
             tr.tamper_ack(r.repo, r.run, 1, "the spec removed it")
             self.assertEqual(self.build(r, 1, {"f1.txt": "one\n"}), ([], [("deleted-test", "test file deleted")]))
             self.assertEqual(self.build(r, 1, {self.T: self.NEW}), ([self.A], []))
+            os.remove(os.path.join(r.repo, self.T))
+            tr.commit_task(r.repo, r.run, 1, "feat", "drop it again", [self.T])
+            self.assertEqual(self.scan(r, 1), ([("deleted-test", "test file deleted")], []))
+
+    def test_an_accepted_edit_to_a_test_this_run_added_stays_in_the_pr(self):
+        new = "tests/test_new.py"
+        with self.repo("trivial", "trivial") as r:
+            self.build(r, 1, {new: self.OLD})
+            tr.finish_task(r.repo, r.run, 1)
+            self.build(r, 2, {new: self.NEW})
+            tr.tamper_ack(r.repo, r.run, 2, "the spec changed it")
+            tr.finish_task(r.repo, r.run, 2)
+            self.assertEqual(self.scan(r, "final"), ([], []))  # the run's base has no such file
+            self.assertEqual(temper_pr.tamper_status(events(r.repo, r.run)),
+                             [(2, "edited-assertion", [new], "accepted: the spec changed it")])
+
+    def test_a_restart_forgets_what_was_accepted(self):
+        with self.repo("standard") as r:
+            self.build(r, 1, {self.T: self.NEW})
+            tr.block_task(r.repo, r.run, 1, "review cap")
+            self.scan(r, "final")
+            tr.tamper_ack(r.repo, r.run, "final", "the spec changed it")
+            tr.restart_task(r.repo, r.run, 1)
+            self.assertEqual(self.scan(r, "final"), ([self.A], []))
 
 
 class FinalReviewRound3Tests(unittest.TestCase):

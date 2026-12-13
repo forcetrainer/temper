@@ -355,11 +355,19 @@ class DeletedTestTests(TamperFixRoundBase):
     def test_every_test_of_a_deleted_class_is_flagged(self):
         self.assertEqual(self.flags_after((self.OLD[:self.OLD.index("class TestB")], "")),
                          [("deleted-test", "class TestA(unittest.TestCase):"), ("deleted-test", "def test_one(self):"),
-                          ("edited-assertion", "LIMIT = 5"), ("deleted-test", "def test_two(self):")])
+                          ("edited-assertion", "LIMIT = 5"), ("deleted-test", "def test_two(self):"),
+                          ("edited-assertion", "self.assertEqual(g(1), 1)")])  # TestB still has a test_two
 
     def test_deleted_tests_with_the_same_name_are_each_flagged(self):
         a, b = ("    def test_two(self):\n        self.assertEqual(%s(1), 1)\n" % f for f in "gh")
         self.assertEqual(self.flags_after((a, ""), (b, "")), [("deleted-test", "def test_two(self):")] * 2)
+
+    def test_a_deleted_test_hides_no_edit_to_a_live_one_of_the_same_name(self):
+        gone = "    def test_two(self):\n        self.assertEqual(h(1), 1)\n"
+        flags = self.flags_after((gone, "    pass\n"), ("def test_two(self):\n        self.assertEqual(g(1), 1)",
+                                                       "def test_two(self, x=1):\n        self.assertEqual(g(1), 2)"))
+        self.assertIn(("edited-assertion", "self.assertEqual(g(1), 1)"), flags)
+        self.assertEqual([k for k, _ in flags].count("deleted-test"), 1)
 
     def test_a_renamed_class_hides_no_edit_in_its_tests(self):
         self.assertEqual(self.flags_after(("class TestA", "class TestC"), ("f(2), 2", "f(2), 3")),

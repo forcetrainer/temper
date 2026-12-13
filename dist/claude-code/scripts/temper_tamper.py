@@ -401,7 +401,7 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), docs_root=None):
             if status == "D":
                 add("deleted-test", path, "test file deleted")
             else:
-                old_lines, data, gone, deleted = [], set(), {}, set()
+                old_lines, data, head_defs, gone, deleted = [], set(), {}, {}, set()
                 if status == "M":
                     old_text = git(repo, "show", "%s:%s" % (mb, path), check=False)
                     old_lines, data = old_text.split("\n"), data_line_numbers(old_text)
@@ -422,7 +422,8 @@ def scan(repo, base, head="HEAD", approval=None, amendments=(), docs_root=None):
                             if gone.get(name, 0) > 0 if name is not None \
                                     else not any(TESTDEF_RE.search(l) for l in added):
                                 gone[name] = gone.get(name, 0) - 1
-                                deleted.update(body_line_numbers(old_lines, number))
+                                if name is not None and name not in head_defs:  # else it may be the live one's body
+                                    deleted.update(body_line_numbers(old_lines, number))
                                 add("deleted-test", path, "test no longer defined: " + old.strip()[:60])
                         if number in deleted:
                             continue
