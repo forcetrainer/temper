@@ -44,7 +44,7 @@ Times are seconds from run start; defaults omitted; enum values short-coded. `te
 1. Before writing, it shows what the bundle contains (runs, fields, sample lines).
 2. Options: strip finding summaries; strip paths (replaced by stable hashes).
 3. It never uploads or sends anything. The user sends the file.
-4. The audit tool reads both local records and bundles (RC8). The timeline line survives both strip options (times, codes, roles, task numbers and durations only; the run id already carries the date).
+4. The audit tool reads both local records and bundles (RC8). The timeline line survives both strip options (times, codes, roles, task numbers, durations and waits only; the run id already carries the date).
 
 ## RC7. What makes later measurement possible
 
