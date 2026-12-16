@@ -1,6 +1,6 @@
-# Contributing to temper
+# Contributing to Temper
 
-How to build and test temper is in [AGENTS.md](AGENTS.md) and the [README](README.md). This file covers
+How to build and test Temper is in [AGENTS.md](AGENTS.md) and the [README](README.md). This file covers
 releases.
 
 ## Releasing
@@ -19,9 +19,9 @@ have installed (harness spec, HA1.5).
 
    ```bash
    git fetch origin
-   git tag -a v<version> origin/main -m "temper <version>"
+   git tag -a v<version> origin/main -m "Temper <version>"
    git push origin v<version>
-   gh release create v<version> --verify-tag --title "temper <version>" --notes-file <notes>
+   gh release create v<version> --verify-tag --title "Temper <version>" --notes-file <notes>
    ```
 
    The notes say what changed for users. Say so when a release changes the Codex agents: users must

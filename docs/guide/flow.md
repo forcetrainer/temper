@@ -1,4 +1,4 @@
-# How temper works, step by step
+# How Temper works, step by step
 
 *Draft, 2026-12-12.*
 
@@ -10,7 +10,7 @@ You're needed at two points: **agreeing what to build** and **checking the resul
 
 ## 0. Set up (once per project)
 
-Run `setup` first. It adds temper's folders and settings to your project, and checks that your machine can do what a run needs. It shows you what it will add before it adds it, and it never merges anything.
+Run `setup` first. It adds Temper's folders and settings to your project, and checks that your machine can do what a run needs. It shows you what it will add before it adds it, and it never merges anything.
 
 On Claude Code, setup also tells git to ignore `.claude/worktrees/`, where each run's copy of your code lives. It names the one setting a run needs, and never changes it for you: your project's main folder must be in the sandbox's write roots.
 
@@ -18,15 +18,15 @@ On Claude Code, setup also tells git to ignore `.claude/worktrees/`, where each 
 
 ## 1. You ask
 
-Describe what you want in your own words, or point at a GitHub issue ("work on #123"). It doesn't need to be precise. Working out what's unclear is temper's job.
+Describe what you want in your own words, or point at a GitHub issue ("work on #123"). It doesn't need to be precise. Working out what's unclear is Temper's job.
 
-Every run works in its own copy of your code, the **run checkout**, on its own branch. On Claude Code, temper makes it with Claude Code's own worktree tool and moves your session into it. It then checks straight away that it can still save its run records from there. If it can't, the run stops before any design work, tells you which setting is in the way, and leaves nothing behind. Your session stays in the run checkout until the run ends or you stop it, then goes back to where it was. The copy and its branch are kept, so follow-up work on the pull request picks up where it left off.
+Every run works in its own copy of your code, the **run checkout**, on its own branch. On Claude Code, Temper makes it with Claude Code's own worktree tool and moves your session into it. It then checks straight away that it can still save its run records from there. If it can't, the run stops before any design work, tells you which setting is in the way, and leaves nothing behind. Your session stays in the run checkout until the run ends or you stop it, then goes back to where it was. The copy and its branch are kept, so follow-up work on the pull request picks up where it left off.
 
-**Tidying up.** On Claude Code: temper never merges, so it doesn't know when you have. At the start of your next run, it asks GitHub about each earlier run's pull request. When one has been merged, temper removes that run's copy and the branch it made, and tells you in one line per run what it removed. It leaves a copy with unsaved changes, and branches it didn't make. A branch with commits made after the merge is kept, though its copy is still removed if it has no unsaved changes. If GitHub can't be reached, it skips the tidy-up and carries on. If Claude Code's sandbox would stop the removal halfway, temper leaves everything as it was and asks you to approve each command instead.
+**Tidying up.** On Claude Code: Temper never merges, so it doesn't know when you have. At the start of your next run, it asks GitHub about each earlier run's pull request. When one has been merged, Temper removes that run's copy and the branch it made, and tells you in one line per run what it removed. It leaves a copy with unsaved changes, and branches it didn't make. A branch with commits made after the merge is kept, though its copy is still removed if it has no unsaved changes. If GitHub can't be reached, it skips the tidy-up and carries on. If Claude Code's sandbox would stop the removal halfway, Temper leaves everything as it was and asks you to approve each command instead.
 
 **What it leaves for you.** Temper tidies up on Claude Code only (not yet on Codex), and only runs whose copy of the code is still there and whose pull request was merged. These stay until you delete them:
 - a run whose pull request you closed without merging, in case you still want the work;
-- branches temper didn't make, such as release branches;
+- branches Temper didn't make, such as release branches;
 - a branch whose run copy is already gone.
 
 To keep GitHub tidy as well, turn on **"Automatically delete head branches"** in the repository's settings, or run `gh repo edit --delete-branch-on-merge` in your project. GitHub then deletes each branch when its pull request merges. It's a one-time setting, and it doesn't touch branches merged earlier or the ones on your machine.
@@ -34,7 +34,7 @@ To keep GitHub tidy as well, turn on **"Automatically delete head branches"** in
 Other ways in:
 - **"This is broken"**: a bug. Temper first shows the bug happening in a test that fails, then fixes it.
 - **"Address the comments on my PR"** or **"CI failed"**: follow-up work on an open pull request.
-- **"Try whether X works"**: an experiment (spike). No spec and no checks, on a branch that is never merged. You get a short write-up of what was learned. On Claude Code, when it ends, temper removes its copy of the code but keeps the branch. The write-up tells you how to delete the branch.
+- **"Try whether X works"**: an experiment (spike). No spec and no checks, on a branch that is never merged. You get a short write-up of what was learned. On Claude Code, when it ends, Temper removes its copy of the code but keeps the branch. The write-up tells you how to delete the branch.
 
 ## 2. Temper sizes the work
 
@@ -46,7 +46,7 @@ It picks one of three sizes, called *gears*, and tells you which and why. You ca
 | **2** | A change to something that already exists | It writes a short amendment to the spec and shows it to you. Once you approve it, it builds. |
 | **3** | Something new, or a change to how things fit together | The full flow below. |
 
-If the code has no spec yet, temper first writes a short **"as built"** description of the part it's about to change, so there's something to work from. That description is labelled as just a description: it informs the work but isn't treated as your rules.
+If the code has no spec yet, Temper first writes a short **"as built"** description of the part it's about to change, so there's something to work from. That description is labelled as just a description: it informs the work but isn't treated as your rules.
 
 ## 3. Design (gear 3)
 
@@ -68,7 +68,7 @@ The agent splits the spec into small tasks and chooses how much model power each
 
 A quick **preflight** check runs right away, while you're still there: can it save work and reach GitHub? If it needs a permission, it asks now rather than at 2 a.m. (Whether the run checkout works was already checked when the run started.)
 
-Temper does the building on its own branch, named `temper/pr-<run id>`, so your own work is never touched. The run id is the short name temper gives that run.
+Temper does the building on its own branch, named `temper/pr-<run id>`, so your own work is never touched. The run id is the short name Temper gives that run.
 
 Then, for each task:
 - **One agent builds it** and writes tests that prove it works.
@@ -94,7 +94,7 @@ Many of those edits are right: when you ask for different behaviour, its tests c
 You don't lose finished work. What happens depends on what stopped:
 
 - **An agent stalls or takes too long** (30 minutes by default). Temper stops it, sets its unfinished edits aside, and gives the task to a fresh agent, which starts from the last commit. If that one fails the same way, the task is marked blocked. Temper carries on with tasks that don't depend on it, and the blocked one leads the PR.
-- **The session ends partway,** because it crashed, hit a usage limit or you stopped it. Next time you ask temper for something, it lists the stopped run and asks whether to **resume** or **abandon** it. Resuming keeps every finished task and continues the unfinished one from its last commit. Abandoning ends the run but keeps its branch.
+- **The session ends partway,** because it crashed, hit a usage limit or you stopped it. Next time you ask Temper for something, it lists the stopped run and asks whether to **resume** or **abandon** it. Resuming keeps every finished task and continues the unfinished one from its last commit. Abandoning ends the run but keeps its branch.
 
 Edits that were set aside are saved as a patch file in `.temper/runs/<run id>/salvage/` in your project's main folder, in case you want something from them. Temper doesn't build on them.
 
@@ -107,9 +107,9 @@ The whole change is checked once more, as one piece, because problems hide in th
 - the full test suite, and your project's CI commands if it has them;
 - a scan of the whole change for weakened tests, which shows only what no task review accepted, or what changed since.
 
-What matters is fixed and checked again. After two rounds of this on a pull request, counted across all the work on it, temper stops if something that matters is still open. It shows you what is open and how much the code has grown since the first check, and recommends one of three choices: **ship it** (what is open leads the PR), **cut it down** (remove or simplify the part that keeps failing), or **rethink it** (change the spec). You can also ask for one more round of fixes.
+What matters is fixed and checked again. After two rounds of this on a pull request, counted across all the work on it, Temper stops if something that matters is still open. It shows you what is open and how much the code has grown since the first check, and recommends one of three choices: **ship it** (what is open leads the PR), **cut it down** (remove or simplify the part that keeps failing), or **rethink it** (change the spec). You can also ask for one more round of fixes.
 
-Every fix made here must pass the full test suite before it is committed. If the suite fails twice in the same way, temper asks you: **commit it anyway** (the failing suite then leads the PR) or **drop it** (the problem it was fixing stays open).
+Every fix made here must pass the full test suite before it is committed. If the suite fails twice in the same way, Temper asks you: **commit it anyway** (the failing suite then leads the PR) or **drop it** (the problem it was fixing stays open).
 
 The spec is then updated with anything settled during the build. It's never rewritten to match what got built: if the two disagree, that's a problem reported to you.
 
@@ -117,7 +117,7 @@ The spec is then updated with anything settled during the build. It's never rewr
 
 This is your second decision point. Temper opens the pull request and never merges it.
 
-If something is still blocked, the pull request opens as a **draft**, which GitHub won't merge, with `[Blocked]` at the start of its title. To merge it anyway, press "Ready for review" on GitHub. Otherwise ask for follow-up work: once nothing is blocked, temper takes the tag off and marks the pull request ready. It never marks one ready that you made a draft yourself.
+If something is still blocked, the pull request opens as a **draft**, which GitHub won't merge, with `[Blocked]` at the start of its title. To merge it anyway, press "Ready for review" on GitHub. Otherwise ask for follow-up work: once nothing is blocked, Temper takes the tag off and marks the pull request ready. It never marks one ready that you made a draft yourself.
 
 ## What it decides, and what it asks
 
@@ -165,5 +165,5 @@ Every run leaves a short record on your machine. `/export` (on Codex, `temper-ex
 Temper is honest about what it can't guarantee yet.
 
 - **Reviewers are told not to change your files, but nothing forces them.** On Codex, an agent can't set its own safety limits. On Claude Code, reviewers are allowed to run commands. So "read-only" depends on the reviewer's instructions alone.
-- **Agents can write to temper's run files.** The files that track a run's state sit in your project folder, where an agent could change them. Temper checks the records afterwards, but it can't stop the change.
-- **A clean merge can't shrink a follow-up's review.** When you ask for follow-up work on an open pull request and the latest main merges in with no conflicts, temper still can't tell which parts of the merge need less checking. It reviews the whole change again.
+- **Agents can write to Temper's run files.** The files that track a run's state sit in your project folder, where an agent could change them. Temper checks the records afterwards, but it can't stop the change.
+- **A clean merge can't shrink a follow-up's review.** When you ask for follow-up work on an open pull request and the latest main merges in with no conflicts, Temper still can't tell which parts of the merge need less checking. It reviews the whole change again.

@@ -1,4 +1,4 @@
-# temper: user guide
+# Temper: user guide
 
 *Draft. Sections marked (planned) are written as the design settles.*
 

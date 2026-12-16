@@ -7,7 +7,7 @@
 
 <p align="center">
   <strong>Hand an AI coding agent a request. Get back a pull request you can trust.</strong><br>
-  You make the two decisions that matter. temper plans, builds, reviews and tests everything in between.
+  You make the two decisions that matter. Temper plans, builds, reviews and tests everything in between.
 </p>
 
 <p align="center">
@@ -30,17 +30,17 @@
 
 ---
 
-temper is a plugin for **Claude Code** and **Codex CLI**. You describe what you want in plain words, or point it at a GitHub issue. temper works out with you what "done" means, then hands the work to separate agents that build it, review it and test it, and opens a pull request written to be read in a minute. It never merges anything itself.
+Temper is a plugin for **Claude Code** and **Codex CLI**. You describe what you want in plain words, or point it at a GitHub issue. Temper works out with you what "done" means, then hands the work to separate agents that build it, review it and test it, and opens a pull request written to be read in a minute. It never merges anything itself.
 
 ```
  you ask ─► sized ─► design ─► ✋ approve the spec ─► plan ─► build ─► final check ─► ✋ approve the PR
 ```
 
-## Why temper
+## Why Temper
 
-AI coding agents are capable, but left alone they have habits that cost you later. temper puts a check exactly where each one does damage.
+AI coding agents are capable, but left alone they have habits that cost you later. Temper puts a check exactly where each one does damage.
 
-| Left alone, an agent… | So temper… |
+| Left alone, an agent… | So Temper… |
 |---|---|
 | **stops when the work *looks* done** | agrees a checkable finish line with you before any code is written |
 | **grades its own work kindly** | has every piece of work reviewed by a fresh agent that didn't write it |
@@ -102,11 +102,11 @@ Problems hide in the seams between tasks, so the finished change is reviewed aga
 > ### ✋ Decision 2: approve the pull request
 > The pull request opens with **what changed and how to try it**, then **what needs your attention**. If that section is empty, you know at a glance. Below are the decisions made for you, each with its reason. Merge it, ask for changes, or close it.
 
-temper stops early only for something that can't be undone, a real choice that changes what you'd see, a problem it can't get past, or an environment it can't fix. Anything urgent that only you can act on, like a leaked password, reaches you straight away while the work continues.
+Temper stops early only for something that can't be undone, a real choice that changes what you'd see, a problem it can't get past, or an environment it can't fix. Anything urgent that only you can act on, like a leaked password, reaches you straight away while the work continues.
 
 ## The method
 
-temper is built on a small set of principles. Each links to its evidence.
+Temper is built on a small set of principles. Each links to its evidence.
 
 - **Agree on "done" before building.** A checkable finish line beats an agent's sense that it's finished. ([evidence](docs/guide/evidence/checks-and-verification.md))
 - **Nobody grades their own work.** Reviews are done by fresh agents that didn't write the code. ([evidence](docs/guide/evidence/independent-review.md))
@@ -117,11 +117,11 @@ temper is built on a small set of principles. Each links to its evidence.
 - **One writer at a time.** Two agents never change the same code at once; reviewers work side by side. ([evidence](docs/guide/evidence/parallel-execution.md))
 - **Scripts for what should be certain.** Whether a finding must be fixed, whether a test was weakened and what runs next are decided by code, not judgement.
 
-## Where temper comes from
+## Where Temper comes from
 
-temper grew out of [**forge**](https://github.com/forcetrainer/forge), an earlier workflow for coding agents: brainstorm, spec, plan and test-first building, with your approval at each step. forge works well and is still in use. temper isn't a correction of it, but a different approach to the same goal.
+Temper grew out of [**forge**](https://github.com/forcetrainer/forge), an earlier workflow for coding agents: brainstorm, spec, plan and test-first building, with your approval at each step. forge works well and is still in use. Temper isn't a correction of it, but a different approach to the same goal.
 
-That approach was shaped by two things: forge's own run records (84 runs and 239 tasks across 7 projects, plus 330 review findings from 4 of them, each traced back to its cause), and published research on how coding agents behave. Where forge asks you to approve the design, the spec and the plan, temper asks for two decisions and writes down the rest. Every choice it makes differently is linked to its sources in [the evidence](docs/guide/evidence/README.md), with how strong the support is.
+That approach was shaped by two things: forge's own run records (84 runs and 239 tasks across 7 projects, plus 330 review findings from 4 of them, each traced back to its cause), and published research on how coding agents behave. Where forge asks you to approve the design, the spec and the plan, Temper asks for two decisions and writes down the rest. Every choice it makes differently is linked to its sources in [the evidence](docs/guide/evidence/README.md), with how strong the support is.
 
 ## Get started
 
@@ -193,33 +193,33 @@ Setup shows what it will add before adding it, checks your machine, and prints t
 
 **What it costs:** more time and tokens than asking an agent directly, because every piece of work is independently reviewed. Each run keeps a record on your machine of where the time and cost went, and the pull request ends with a summary.
 
-**What it needs from your project:** tests it can run. temper trusts them to say when something works. If your project has none, it offers to set up a small suite first.
+**What it needs from your project:** tests it can run. Temper trusts them to say when something works. If your project has none, it offers to set up a small suite first.
 
 ## Documentation
 
 | | |
 |---|---|
 | [**Quick start**](docs/guide/quick-start.md) | From install to your first pull request |
-| [**How temper works**](docs/guide/flow.md) | Every stage, what it decides and what it asks, reading the pull request, interrupted work, tidying up |
+| [**How Temper works**](docs/guide/flow.md) | Every stage, what it decides and what it asks, reading the pull request, interrupted work, tidying up |
 | [**The evidence**](docs/guide/evidence/README.md) | Why each part of the method exists, and how strong the support is |
 | [**Releases**](https://github.com/forcetrainer/temper/releases) | What changed in each version |
 
 ## Status
 
-temper is young and changing quickly, and temper itself is built with temper. It is honest about what it can't guarantee yet: reviewers are *told* not to change your files but nothing technically stops them, and agents could edit temper's run records (it checks them afterwards). See [known limits](docs/guide/flow.md#known-limits).
+Temper is young and changing quickly, and Temper itself is built with Temper. It is honest about what it can't guarantee yet: reviewers are *told* not to change your files but nothing technically stops them, and agents could edit Temper's run records (it checks them afterwards). See [known limits](docs/guide/flow.md#known-limits).
 
 Found a problem or have an idea? [Open an issue](https://github.com/forcetrainer/temper/issues).
 
 ## License
 
-temper is free to use, change and share for **non-commercial purposes**, under the [PolyForm Noncommercial License 1.0.0](LICENSE.md). Personal projects, study, hobby work, charities, schools and public bodies are all covered. When you share it, keep the license and its `Required Notice` line with it.
+Temper is free to use, change and share for **non-commercial purposes**, under the [PolyForm Noncommercial License 1.0.0](LICENSE.md). Personal projects, study, hobby work, charities, schools and public bodies are all covered. When you share it, keep the license and its `Required Notice` line with it.
 
-Using temper for a business, including on your employer's code, needs a commercial license. To ask for one, [open an issue](https://github.com/forcetrainer/temper/issues).
+Using Temper for a business, including on your employer's code, needs a commercial license. To ask for one, [open an issue](https://github.com/forcetrainer/temper/issues).
 
-The temper name and logo aren't covered by the license. Please don't use them for your own products.
+The Temper name and logo aren't covered by the license. Please don't use them for your own products.
 
 <details>
-<summary><strong>Developing temper</strong></summary>
+<summary><strong>Developing Temper</strong></summary>
 
 Run the plugin from your checkout, so you always use the code in front of you:
 
