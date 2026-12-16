@@ -14,7 +14,7 @@ Temper trusts your tests to tell it when something works. If your project has no
 
 ## 1. Install temper
 
-Follow [Install](../../README.md#install) for your tool, then start a new session in your project.
+Follow [Install](../../README.md#get-started) for your tool, then start a new session in your project.
 
 ## 2. Set up your project (once)
 
