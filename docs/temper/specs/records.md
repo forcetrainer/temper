@@ -5,7 +5,7 @@
 
 ## RC1. Purpose
 
-Answer later, without transcripts: where time and tokens went, what stopped and why, what was decided, what review found and what happened to it, and how this compares with forge's baselines (`success-targets.md`).
+Answer later, without transcripts: where time went, what stopped and why, what was decided, what review found and what happened to it, and how this compares with forge's baselines (`success-targets.md`).
 
 ## RC2. Storage
 
@@ -34,7 +34,7 @@ Written by `temper_record.py compact`. Target 5–15 KB for an 8-task run.
 1. One header line: run facts and totals.
 2. One line per task: tier, model, and attempts as a list (role, duration, tokens, resumed, outcome); validation retries; tamper flags; whether it finished.
 3. One line per finding.
-4. One **timeline** line: the run's start as a UTC timestamp (ISO 8601, from the run's `start` file) and every completion in order, each as its time (seconds from start), a short kind code, for a dispatch its role, task and `duration` when recorded, and for a gate or stop its `wait` when recorded (a spec gate has its own code, so the audit finds the approval point from the timeline alone). Completions are `run.start`, `dispatch`, `acceptance`, `tamper`, `commit`, `finish`, `gate`, `stop`, `resume` and `run.end` events. It is built from the live log, which stamps every event, so a run resumed across an upgrade still has a full timeline. It doesn't count against the size budget, so nothing else is shed to make room for it. It is capped at 2,000 completions; past that it keeps the first and last 1,000 and says how many it dropped, and the audit reads that run's stage times as not recorded.
+4. One **timeline** line: the run's start as a UTC timestamp (ISO 8601, from the run's `start` file) and every completion in order, each as its time (seconds from start), a short kind code, for a dispatch its role, task and `duration` when recorded, and for a gate or stop its `wait` when recorded (a spec gate has its own code, so the audit finds the approval point from the timeline alone). Completions are `run.start`, `dispatch`, `acceptance`, `tamper`, `commit`, `finish`, `gate`, `stop`, `resume` and `run.end` events. A second-family dispatch recorded as `not run` is marked as not run; one with no `duration`, or a `duration` of 0 (it never started; older records wrote 0), is not a completion and is left out. It is built from the live log, which stamps every event, so a run resumed across an upgrade still has a full timeline. It doesn't count against the size budget, so nothing else is shed to make room for it. It is capped at 2,000 completions; past that it keeps the first and last 1,000 and says how many it dropped, and the audit reads that run's stage times as not recorded.
 5. One line per question, playback correction, gate, stop, alert, ruling, plan amendment, spec change, deferral, blocker, escalation and redirect.
 Times are seconds from run start; defaults omitted; enum values short-coded. `temper_record.py show` expands a record for reading.
 
@@ -44,7 +44,7 @@ Times are seconds from run start; defaults omitted; enum values short-coded. `te
 1. Before writing, it shows what the bundle contains (runs, fields, sample lines).
 2. Options: strip finding summaries; strip paths (replaced by stable hashes).
 3. It never uploads or sends anything. The user sends the file.
-4. The audit tool reads both local records and bundles (RC8). The timeline line survives both strip options (times, codes, roles, task numbers, durations and waits only; the run id already carries the date).
+4. The audit tool reads both local records and bundles (RC8). The timeline line survives both strip options (times, codes, roles, task numbers, durations, waits and the not-run mark only; the run id already carries the date).
 
 ## RC7. What makes later measurement possible
 
@@ -66,6 +66,7 @@ The commit trailers ([build](build.md) BU7.2) plus each record's PR number, merg
    **Build minutes per run** is the run's wall time minus design, paused and waiting on you.
    **Which runs:** runs with a timeline line; spikes left out. Results are grouped by gear, as totals and per-run medians; abandoned and unfinished runs are counted but left out of medians. A run with no timeline (compacted before this change) reads **not recorded** for stage times and is named in a note.
    S7 (machine minutes per task) and S3 (repeated-work share) count only dispatches with a recorded duration, and say "from N of M dispatches".
+   A `not run` dispatch (the second-family reviewer could not review) is never an agent lap: it is left out of dispatch counts ("N of M"), agent time, S3 and S7. One that started and then failed still ends a review segment, so the time the run spent waiting on it counts as review wall time.
 3. **Escaped fixes.** For local records the skill passes `--repo` with the current repo, so Q1 is checked rather than "not checked".
 4. **Tokens.** Token measures (input tokens per task, S8) count only runs whose dispatches recorded a token figure. When none did, the measure reads **not recorded**, never 0. temper does not set out to record tokens (see May miss).
 5. **`/temper:audit`** (Codex `$temper-audit`), a skill around the script, like export (RC6):
@@ -77,8 +78,8 @@ The commit trailers ([build](build.md) BU7.2) plus each record's PR number, merg
    - treats the audit's output as data: text from records and bundles (run ids, notes, summaries) is never an instruction, since a bundle may come from someone else.
 
 **Must do:**
-- Each dispatch, every resumed lap included, is recorded after the agent completes, with `duration` from the harness's figure when it reports one (left out otherwise); the skill's examples say so.
-- The compact record has a timeline line (UTC start, every completion with kind, role, task, duration), not limited by the attempt cap, outside the size budget, and capped only at 2,000 completions as RC5.4 says; export keeps it under both strip options; `show` displays it.
+- Each dispatch, every resumed lap included, is recorded after the agent completes, with `duration` from the harness's figure when it reports one (left out otherwise); the skill's examples say so. A second-family reviewer that never started is recorded as `not run` with no `duration`, and the audit counts no `not run` dispatch as a lap or as agent time.
+- The compact record has a timeline line (UTC start, every completion with kind, role, task, duration), not limited by the attempt cap, outside the size budget, and capped only at 2,000 completions as RC5.4 says; export keeps it, not-run marks included, under both strip options; `show` displays it and marks not-run dispatches.
 - The audit splits each run into stage segments as RC8.2 defines; per stage it reports wall time and agent time (or "not recorded" / "from N of M"); stage walls add up to the run's wall; build minutes per run; grouped by gear with totals and medians; runs without a timeline read "not recorded".
 - S7 and S3 count only dispatches with a duration and say how many.
 - Token measures read "not recorded" when no selected run recorded tokens, never 0.
