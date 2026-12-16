@@ -78,7 +78,7 @@ The commit trailers ([build](build.md) BU7.2) plus each record's PR number, merg
 
 **Must do:**
 - Each dispatch, every resumed lap included, is recorded after the agent completes, with `duration` from the harness's figure when it reports one (left out otherwise); the skill's examples say so.
-- The compact record has a timeline line (UTC start, every completion with kind, role, task, duration), uncapped and outside the size budget; export keeps it under both strip options; `show` displays it.
+- The compact record has a timeline line (UTC start, every completion with kind, role, task, duration), not limited by the attempt cap, outside the size budget, and capped only at 2,000 completions as RC5.4 says; export keeps it under both strip options; `show` displays it.
 - The audit splits each run into stage segments as RC8.2 defines; per stage it reports wall time and agent time (or "not recorded" / "from N of M"); stage walls add up to the run's wall; build minutes per run; grouped by gear with totals and medians; runs without a timeline read "not recorded".
 - S7 and S3 count only dispatches with a duration and say how many.
 - Token measures read "not recorded" when no selected run recorded tokens, never 0.
