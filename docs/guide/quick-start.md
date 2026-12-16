@@ -1,6 +1,6 @@
 # Quick start
 
-From nothing to your first pull request. You'll set temper up once per project, then ask for a small change and watch it through.
+From nothing to your first pull request. You'll set Temper up once per project, then ask for a small change and watch it through.
 
 ## Before you start
 
@@ -12,7 +12,7 @@ You need:
 
 Temper trusts your tests to tell it when something works. If your project has none, it will ask whether to set up a small test suite first.
 
-## 1. Install temper
+## 1. Install Temper
 
 Follow [Install](../../README.md#get-started) for your tool, then start a new session in your project.
 
@@ -53,7 +53,7 @@ This is your first decision, and the one most worth your time. Look at two short
 - **Must do:** what has to be true for the work to count as done.
 - **May miss:** the gaps it accepts.
 
-Say what's wrong in plain words and temper will change it. Not sure what something means? Ask **"explain this simply"**.
+Say what's wrong in plain words and Temper will change it. Not sure what something means? Ask **"explain this simply"**.
 
 Once you approve, you can leave it to work. It comes back early only if it needs a decision from you or hits something it can't get past.
 
@@ -65,11 +65,11 @@ This is your second decision. Read the first two sections:
 
 Then choose:
 - **Happy with it?** Merge it. Temper never merges a pull request itself.
-- **Want changes?** Comment on the pull request, then ask temper to "address the comments on my PR".
+- **Want changes?** Comment on the pull request, then ask Temper to "address the comments on my PR".
 - **Don't want it?** Close it. The branch and its copy of the code stay until you delete them.
 
 ## After that
 
-- **Start the next piece of work the same way.** On Claude Code, temper first clears away its copies of work you've merged.
-- **Got interrupted?** Ask temper for anything, and it offers to resume the run that stopped. See [If work is interrupted](flow.md#if-work-is-interrupted).
-- **Want the detail?** [How temper works, step by step](flow.md) explains each stage.
+- **Start the next piece of work the same way.** On Claude Code, Temper first clears away its copies of work you've merged.
+- **Got interrupted?** Ask Temper for anything, and it offers to resume the run that stopped. See [If work is interrupted](flow.md#if-work-is-interrupted).
+- **Want the detail?** [How Temper works, step by step](flow.md) explains each stage.
