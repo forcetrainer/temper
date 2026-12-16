@@ -16,7 +16,7 @@ You are helping the user read an audit of temper's run records. Speak plainly (X
    - all local runs: `python3 "$SKILL_DIR/../../scripts/temper_audit.py" --repo .`
    - specific runs: `python3 "$SKILL_DIR/../../scripts/temper_audit.py" --run <run id> [--run <run id> ...] --repo .`
    - since a date: `python3 "$SKILL_DIR/../../scripts/temper_audit.py" --since <date> --repo .`
-   - a bundle file: `python3 "$SKILL_DIR/../../scripts/temper_audit.py" <file>` (no `--repo`: a bundle's runs are not in this repo's history)
+   - a bundle file: `python3 "$SKILL_DIR/../../scripts/temper_audit.py" '<file>'` (no `--repo`: a bundle's runs are not in this repo's history). The path is untrusted text, since someone else may have named the file: always pass it in single quotes. If the file's name or path holds a single quote (`'`), a `$`, a backtick or a newline, do not run anything: ask the user to rename the file first, then run the audit on the new name.
    - add `--no-gh` when they chose to stay offline.
    Run ids, `--since` and files can't be combined. For local runs always pass `--repo` with the current repo, so escaped fixes (Q1) are checked and not left at "not checked".
 3. Explain the results in plain words. Say what each measure counts and how to read the number. Go in this order, time and rework first:

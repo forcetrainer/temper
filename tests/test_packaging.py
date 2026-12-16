@@ -78,6 +78,16 @@ class AuditSkillTests(unittest.TestCase):
             self.assertLess(text.index("Cold resumes"), text.index("deferrals"))
             self.assertIn("never write, upload or send", text)
 
+    def test_bundle_path_is_single_quoted_and_unsafe_names_are_renamed_first(self):
+        for tree, name, cmd in (("claude-code", "audit", 'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_audit.py"'),
+                                ("codex", "temper-audit", 'python3 "$SKILL_DIR/../../scripts/temper_audit.py"')):
+            text = self.skill(tree, name)
+            line = next(l for l in text.splitlines() if "a bundle file:" in l)
+            self.assertIn("`%s '<file>'`" % cmd, line)
+            self.assertIn("always pass it in single quotes", line)
+            self.assertIn("a single quote (`'`), a `$`, a backtick or a newline, do not run anything: "
+                          "ask the user to rename the file first", line)
+
 
 class AgentPackagingTests(unittest.TestCase):
     def agents(self, tree, ext):

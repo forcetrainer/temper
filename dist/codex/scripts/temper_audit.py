@@ -36,6 +36,7 @@ Nothing is uploaded, written, or changed. Python 3 standard library only
 
 import datetime
 import json
+import math
 import os
 import re
 import statistics
@@ -126,8 +127,21 @@ def _clean_pr(v):
     return None
 
 
+# No time, count or token figure in a record comes near this; a larger one (or a
+# JSON number too big for a float, which parses as inf) is corrupt or hostile.
+MAX_FIGURE = 1e12
+
+
 def _num(v):
-    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+    """A figure from untrusted record data: a finite number of sane size, else None
+    (so it reads as not recorded, never a crash)."""
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return None
+    try:
+        ok = math.isfinite(v) and abs(v) <= MAX_FIGURE
+    except OverflowError:  # an int too large to compare as a float
+        return None
+    return v if ok else None
 
 
 # Stage times (RC8.2). A timeline entry is [t, code, ...] (temper_record.timeline_line):

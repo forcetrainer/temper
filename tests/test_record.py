@@ -129,6 +129,17 @@ class DispatchTimingTextTests(unittest.TestCase):
                       "for the lap (left out when there is none, never 0 or estimated), and another for each lap "
                       "it is resumed", loop)
 
+    SOON = ("as soon as the agent's completion arrives, before `accept`, `dispose` or any other step, "
+            "so each completion's time marks that step")
+
+    def test_every_dispatch_step_records_before_the_next_step(self):
+        for n in (4, 9, 10, 12):
+            self.assertIn(self.SOON, self.step(n), "build.md section 4, step %d" % n)
+        loop = self.build.split("**The fix loop.**", 1)[1].split("\n", 1)[0]
+        self.assertIn(self.SOON, loop)
+        line = next(l for l in self.skill.splitlines() if l.startswith("**Recording.**"))
+        self.assertIn(self.SOON, line)
+
     def test_skill_recording_list_says_it_in_one_line(self):
         line = next(l for l in self.skill.splitlines() if l.startswith("**Recording.**"))
         self.assertIn("recorded only once the agent's completion has arrived, one per lap, resumed laps included, "

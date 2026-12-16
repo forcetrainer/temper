@@ -712,5 +712,42 @@ class RetryMeasuresTest(unittest.TestCase):
         self.assertIn("verdict_retries=1", rec.render_lines(lines)[0] + "\n".join(rec.render_lines(lines)))
 
 
+class OversizedNumbersTest(unittest.TestCase):
+    """Final review round 1: a bundle number too large for a float (1e400 parses as
+    inf), or an int too large to convert, reads as not recorded, never a traceback."""
+
+    def test_1e400_in_a_bundle_reads_as_not_recorded(self):
+        tmp = tempfile.mkdtemp(prefix="temper-audit-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        huge = "1" + "0" * 400  # a valid JSON int that no float can hold
+        lines = [
+            '{"k":"run","v":1,"run":"20261210-big-aaaa","out":"pr","gear":3,"tasks":1,"machine":1e400,"tin":1e400}',
+            '{"k":"t","task":1,"a":[{"r":"builder","d":1e400,"n":1e400},{"r":"reviewer","d":%s,"n":1}],'
+            '"a_n":1e400,"retry":1e400,"vretry":%s}' % (huge, huge),
+            '{"k":"tl","start":"2026-12-10T09:00:00Z","c":[[0,"rs"],[1e400,"d","builder",1,1e400],'
+            '[10,"d","builder",1,1e400],[20,"g",1e400],[%s,"d","reviewer",1,%s],[30,"s",%s],[40,"re"]]}' % (huge, huge, huge),
+        ]
+        path = os.path.join(tmp, "big.jsonl")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+        res = audit.audit([path], use_gh=False)
+        facts = res["runs"][0]
+        st = facts["stage_times"]
+        self.assertEqual(st["wall"], 40)  # the entries with oversized times are skipped
+        self.assertEqual(sum(v["wall"] for v in st["stages"].values()), st["wall"])
+        self.assertEqual(st["stages"]["build"]["agent"], "not recorded")
+        self.assertEqual(st["stages"]["waiting"]["wall"], 0)  # oversized waits are not recorded
+        self.assertEqual((facts["timed_dispatches"], facts["dispatches"]), (0, 2))
+        self.assertEqual((facts["acceptance_retries"], facts["verdict_retries"]), (0, 0))
+        self.assertFalse(facts["tokens_recorded"])
+        self.assertEqual(res["summary"]["machine_minutes_per_task"], "not recorded")
+        out = io.StringIO()
+        self.assertEqual(audit.main([path, "--no-gh"], stdout=out), 0)
+        self.assertIn("(from 0 of 2 dispatches)", out.getvalue())
+        out = io.StringIO()
+        self.assertEqual(audit.main([path, "--no-gh", "--json"], stdout=out), 0)
+        self.assertNotIn("Infinity", out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
