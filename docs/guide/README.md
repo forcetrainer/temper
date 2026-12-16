@@ -43,7 +43,7 @@ Every claim in this guide links to its evidence: research, vendor data, and our 
 ## What's in the guide
 
 1. **[Quick start](quick-start.md):** from install to your first pull request
-2. **[The flow, step by step](flow.md):** the gears, the two decision points, what it decides vs. asks, reading the pull request, what happens if work is interrupted, tidying up, setup, `/export` and the known limits
+2. **[The flow, step by step](flow.md):** the gears, the two decision points, what it decides vs. asks, reading the pull request, what happens if work is interrupted, tidying up, setup, `/export`, `/audit` and the known limits
 3. **Configuration and swappable defaults** (planned): explanations, approval classes and the security file, issues, models, harness setup
 4. **Run records and auditing** (planned)
 5. **For skeptics: why not just use the agent directly?** (planned)

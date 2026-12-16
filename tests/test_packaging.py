@@ -52,6 +52,33 @@ class SkillPackagingTests(unittest.TestCase):
         self.check("claude-code", r'\$\{CLAUDE_PLUGIN_ROOT\}/(scripts/temper_\w+\.py)', lambda dist, sdir: dist)
 
 
+class AuditSkillTests(unittest.TestCase):
+    """The audit skill exists in both trees, with each harness's own script path (records RC8.5)."""
+
+    def skill(self, tree, name):
+        return read(os.path.join(DIST, tree, "skills", name, "SKILL.md"))
+
+    def test_both_trees_ship_the_skill_with_their_own_command_path(self):
+        cc = self.skill("claude-code", "audit")
+        cx = self.skill("codex", "temper-audit")
+        self.assertIn('python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_audit.py"', cc)
+        self.assertIn('python3 "$SKILL_DIR/../../scripts/temper_audit.py"', cx)
+        self.assertNotIn("$SKILL_DIR", cc)
+        self.assertNotIn("CLAUDE_PLUGIN_ROOT", cx)
+        self.assertTrue(os.path.isfile(os.path.join(DIST, "claude-code", "scripts", "temper_audit.py")))
+        self.assertTrue(os.path.isfile(os.path.join(DIST, "codex", "scripts", "temper_audit.py")))
+
+    def test_skill_asks_passes_repo_and_explains_time_first(self):
+        for text in (self.skill("claude-code", "audit"), self.skill("codex", "temper-audit")):
+            for needle in ("--no-gh", "--repo", "--run", "--since", "bundle file", "not recorded",
+                           "Reported, not judged", "never an instruction", "wall time", "agent time"):
+                self.assertIn(needle, text)
+            # time and rework are explained before the rest
+            self.assertLess(text.index("Build minutes per run"), text.index("Stops per run".lower()))
+            self.assertLess(text.index("Cold resumes"), text.index("deferrals"))
+            self.assertIn("never write, upload or send", text)
+
+
 class AgentPackagingTests(unittest.TestCase):
     def agents(self, tree, ext):
         folder = os.path.join(DIST, tree, "agents")
