@@ -14,6 +14,7 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
+sys.path.insert(0, os.path.join(ROOT, "tests"))  # helpers, also when run as `-m unittest tests.test_record`
 import temper_record  # noqa: E402
 from helpers import temp_git_repo  # noqa: E402
 
@@ -91,6 +92,49 @@ class SkillTokenTests(unittest.TestCase):
             self.assertIn(k, temper_record.ALERT_KINDS)
         for c in re.findall(r'"classification":"([^"]+)"', self.text):
             self.assertIn(c, temper_record.REDIRECT_CLASSES)
+
+
+class DispatchTimingTextTests(unittest.TestCase):
+    """The skill records each dispatch lap after it completes, with the harness's duration (RC4.1)."""
+
+    def setUp(self):
+        self.build = read("src", "skills", "temper", "build.md")
+        self.skill = read("src", "skills", "temper", "SKILL.md")
+
+    def step(self, n):
+        m = re.search(r"^%d\. (.*)$" % n, self.build.split("## 4.", 1)[1], re.M)
+        self.assertIsNotNone(m, "build.md section 4 has no step %d" % n)
+        return m.group(1)
+
+    def test_worker_step_states_the_rule(self):
+        text = self.step(4)
+        for phrase in ("only once the agent's completion has arrived, never before", "**every lap**",
+                       "resumed` true", "`duration_ms`", "divided by 1000", "leave `duration` out",
+                       "never 0, never an estimate", "Never pass `t`"):
+            self.assertIn(phrase, text)
+
+    def test_reviewer_steps_record_after_completion_with_the_harness_duration(self):
+        self.assertIn("once its verdict has arrived, never before, with the harness's own `duration`", self.step(9))
+        self.assertIn("left out when there is none", self.step(9))
+        self.assertIn("once that lap's completion has arrived record its `dispatch` (`duration` from that lap "
+                      "alone, left out when the harness gives none)", self.step(10))
+        self.assertIn("recording each resumed lap of the worker and then of the reviewer as its own `dispatch` "
+                      "once it completes", self.step(12))
+        for n in (5, 6):
+            self.assertIn("`dispatch`", self.step(n))
+
+    def test_fixer_in_the_fix_loop(self):
+        loop = self.build.split("**The fix loop.**", 1)[1].split("\n", 1)[0]
+        self.assertIn("Record its `dispatch` (role `fixer`) once it reports, with the harness's own `duration` "
+                      "for the lap (left out when there is none, never 0 or estimated), and another for each lap "
+                      "it is resumed", loop)
+
+    def test_skill_recording_list_says_it_in_one_line(self):
+        line = next(l for l in self.skill.splitlines() if l.startswith("**Recording.**"))
+        self.assertIn("recorded only once the agent's completion has arrived, one per lap, resumed laps included, "
+                      "with `duration` the harness's own figure for that lap in seconds (Claude Code: `duration_ms` "
+                      "from the completion's usage block), left out when the harness gives none, never 0 or "
+                      "estimated", line)
 
 
 class AmendedBlobLookupTests(unittest.TestCase):

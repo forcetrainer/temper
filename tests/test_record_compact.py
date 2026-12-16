@@ -69,7 +69,8 @@ class CompactTest(unittest.TestCase):
                          "spec.change", "defer", "blocker", "escalate", "redirect"}
             n_dec = sum(1 for e in live if e["ev"] in decisions)
             self.assertEqual(kinds.count("e"), n_dec)
-            self.assertEqual(len(lines), 1 + 8 + n_findings + n_dec)
+            self.assertEqual(kinds.count("tl"), 1)  # the timeline line (RC5.4)
+            self.assertEqual(len(lines), 1 + 8 + n_findings + 1 + n_dec)
             task3 = next(l for l in lines if l["k"] == "t" and l["task"] == 3)
             self.assertEqual(len(task3["a"]), 3)  # two builder attempts and a review
             self.assertEqual(task3["retry"], 1)
@@ -252,8 +253,11 @@ class CompactTest(unittest.TestCase):
             ev.append({"v": 1, "t": i, "ev": "ruling", "ruling": "r" * 100, "summary": "z" * 100})
         ev.append({"v": 1, "t": 9999, "ev": "tamper", "task": 2, "paths": ["p/" + "q" * 290] * 800})
         lines = temper_record.compact_events(ev, "20260101-x-abcd")
-        size = sum(len(json.dumps(l, separators=(",", ":"), ensure_ascii=False).encode()) + 1 for l in lines)
+        # the timeline is outside the size budget (RC5.4), and kept whole
+        size = sum(len(json.dumps(l, separators=(",", ":"), ensure_ascii=False).encode()) + 1
+                   for l in lines if l["k"] != "tl")
         self.assertLessEqual(size, 15 * 1024)
+        self.assertEqual(len(next(l for l in lines if l["k"] == "tl")["c"]), 402)
         self.assertEqual(lines[0]["k"], "run")
         self.assertTrue(lines[0].get("dropped"))
         with temp_git_repo() as repo:
@@ -264,7 +268,9 @@ class CompactTest(unittest.TestCase):
                 fh.write('{"v":1,"t":3,"ev":"blo')  # a crash mid-write
             self.assertEqual(cli(repo, "compact", rid).returncode, 0)
             out = os.path.join(rdir(repo, rid), "run.jsonl")
-            self.assertLessEqual(os.path.getsize(out), 15 * 1024)
+            with open(out, encoding="utf-8") as fh:
+                budgeted = [l for l in fh if not l.startswith('{"k":"tl"')]
+            self.assertLessEqual(sum(len(l.encode()) for l in budgeted), 15 * 1024)
             self.assertEqual(read(out)[0]["skipped"], 1)
 
     def test_small_run_header_totals(self):
@@ -277,6 +283,192 @@ class CompactTest(unittest.TestCase):
             self.assertEqual(head["out"], "pr-open")
             self.assertEqual(head["pr"], 17)
             self.assertEqual(head["tasks"], 8)
+
+
+START = 1765800000.0  # 2025-12-15T12:00:00Z
+START_ISO = "2025-12-15T12:00:00Z"
+
+
+def timeline_events():
+    """Every completion kind, plus events that are not completions."""
+    return [
+        {"v": 1, "t": 0, "ev": "run.start", "gear": 3, "class": "feature", "harness": "claude"},
+        {"v": 1, "t": 5, "ev": "question", "answer": "yes"},
+        {"v": 1, "t": 40, "ev": "gate", "which": "spec", "wait": 12, "outcome": "approved"},
+        {"v": 1, "t": 41, "ev": "spec.change", "path": "docs/s.md", "summary": "tweak"},
+        {"v": 1, "t": 100, "ev": "dispatch", "task": 1, "role": "builder", "duration": 55.5, "outcome": "ok"},
+        {"v": 1, "t": 110, "ev": "acceptance", "task": 1, "exit": 0, "duration": 3},
+        {"v": 1, "t": 115, "ev": "commit", "task": 1, "sha": "abc1234"},
+        {"v": 1, "t": 116, "ev": "tamper", "task": 1, "kind": "skip"},
+        {"v": 1, "t": 150, "ev": "dispatch", "task": 1, "role": "reviewer", "duration": 30, "outcome": "ok"},
+        {"v": 1, "t": 151, "ev": "verdict", "task": 1, "findings": []},
+        {"v": 1, "t": 152, "ev": "ruling", "ruling": "r", "summary": "s"},
+        {"v": 1, "t": 170, "ev": "dispatch", "task": 1, "role": "reviewer", "resumed": True, "outcome": "ok"},
+        {"v": 1, "t": 171, "ev": "finish", "task": 1},
+        {"v": 1, "t": 200, "ev": "stop", "condition": "c", "wait": 20},
+        {"v": 1, "t": 900, "ev": "resume", "mode": "warm"},
+        {"v": 1, "t": 950, "ev": "dispatch", "role": "reviewer", "duration": 40, "outcome": "ok"},
+        {"v": 1, "t": 990, "ev": "gate", "which": "pr", "outcome": "opened"},
+        {"v": 1, "t": 1000, "ev": "run.end", "outcome": "pr-open", "pr": 3},
+    ]
+
+
+EXPECTED_TIMELINE = [
+    [0, "rs"], [40, "gs", 12], [100, "d", "builder", 1, 55.5], [110, "a"], [115, "c"], [116, "tp"],
+    [150, "d", "reviewer", 1, 30], [170, "d", "reviewer", 1], [171, "f"], [200, "s", 20], [900, "r"],
+    [950, "d", "reviewer", 0, 40], [990, "g"], [1000, "re"],
+]
+
+
+def make_timed_run(repo, events):
+    rid = make_run(repo, events)
+    with open(os.path.join(rdir(repo, rid), "start"), "w", encoding="utf-8") as fh:
+        fh.write("%.3f\n" % START)
+    return rid
+
+
+def timeline_of(lines):
+    found = [l for l in lines if l["k"] == "tl"]
+    assert len(found) == 1, found
+    return found[0]
+
+
+class TimelineTest(unittest.TestCase):
+    """The compact record's timeline line (records RC5.4, RC6.4)."""
+
+    def test_compact_writes_every_completion_in_order(self):
+        with temp_git_repo() as repo:
+            rid = make_timed_run(repo, timeline_events())
+            self.assertEqual(cli(repo, "compact", rid).returncode, 0)
+            lines = read(os.path.join(rdir(repo, rid), "run.jsonl"))
+            tl = timeline_of(lines)
+            self.assertEqual(tl["start"], START_ISO)
+            self.assertEqual(tl["c"], EXPECTED_TIMELINE)
+            self.assertNotIn("cut", tl)
+            # RC5 order: header, tasks, findings, timeline, one-line events
+            kinds = [l["k"] for l in lines]
+            self.assertEqual(kinds.index("tl"), len(kinds) - kinds.count("e") - 1)
+            self.assertEqual(kinds[kinds.index("tl") + 1:], ["e"] * kinds.count("e"))
+
+    def test_start_tracks_the_start_file(self):
+        lines = temper_record.compact_events(timeline_events(), "20260101-x-abcd", start=START + 3600)
+        self.assertEqual(timeline_of(lines)["start"], "2025-12-15T13:00:00Z")
+        self.assertNotIn("start", timeline_of(temper_record.compact_events(timeline_events(), "20260101-x-abcd")))
+
+    def test_attempt_cap_does_not_trim_the_timeline(self):
+        n = temper_record.CAP_ATTEMPTS + 7
+        ev = [{"v": 1, "t": i, "ev": "dispatch", "task": 1, "role": "builder", "duration": 2, "outcome": "fail"}
+              for i in range(n)]
+        lines = temper_record.compact_events(ev, "20260101-x-abcd")
+        task = next(l for l in lines if l["k"] == "t")
+        self.assertEqual(len(task["a"]), temper_record.CAP_ATTEMPTS)
+        self.assertEqual(timeline_of(lines)["c"], [[i, "d", "builder", 1, 2] for i in range(n)])
+
+    def test_budget_never_sheds_or_counts_the_timeline(self):
+        ev = [{"v": 1, "t": i, "ev": "commit", "task": 1 + i % 8, "sha": "%07x" % (i + 1)} for i in range(1500)]
+        ev += [{"v": 1, "t": 1500 + i, "ev": "question", "answer": "a" * 100} for i in range(300)]
+        lines = temper_record.compact_events(ev, "20260101-x-abcd")
+        self.assertIn("events", lines[0]["dropped"])  # other lines were shed
+        tl = timeline_of(lines)
+        self.assertEqual(len(tl["c"]), 1500)
+        self.assertGreater(len(json.dumps(tl)), temper_record.MAX_COMPACT_BYTES)
+        budgeted = sum(len(json.dumps(l, separators=(",", ":"), ensure_ascii=False).encode()) + 1
+                       for l in lines if l["k"] != "tl")
+        self.assertLessEqual(budgeted, temper_record.MAX_COMPACT_BYTES)
+        # nothing else was shed to make room for it: with no timeline the same lines survive
+        without = [l for l in lines if l["k"] != "tl"]
+        with mock.patch.object(temper_record, "timeline_line", lambda events, start=None: {"k": "tl", "c": []}):
+            alone = [l for l in temper_record.compact_events(ev, "20260101-x-abcd") if l["k"] != "tl"]
+        self.assertEqual(without, alone)
+        with temp_git_repo() as repo:
+            rid = make_timed_run(repo, ev)
+            proc = cli(repo, "compact", rid)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertGreater(os.path.getsize(os.path.join(rdir(repo, rid), "run.jsonl")),
+                               temper_record.MAX_COMPACT_BYTES)
+            self.assertEqual(len(timeline_of(read(os.path.join(rdir(repo, rid), "run.jsonl")))["c"]), 1500)
+
+    def test_more_than_2000_completions_keep_first_and_last_1000(self):
+        ev = [{"v": 1, "t": i, "ev": "commit", "task": 1, "sha": "%07x" % (i + 1)} for i in range(2345)]
+        ev.insert(10, {"v": 1, "t": 10, "ev": "ruling", "ruling": "r"})  # not a completion
+        tl = timeline_of(temper_record.compact_events(ev, "20260101-x-abcd"))
+        self.assertEqual(len(tl["c"]), 2000)
+        self.assertEqual(tl["cut"], 345)
+        self.assertEqual([e[0] for e in tl["c"]], list(range(1000)) + list(range(1345, 2345)))
+        exact = [{"v": 1, "t": i, "ev": "finish", "task": 1} for i in range(2000)]
+        tl = timeline_of(temper_record.compact_events(exact, "20260101-x-abcd"))
+        self.assertEqual((len(tl["c"]), "cut" in tl), (2000, False))
+
+    def test_show_displays_the_timeline(self):
+        with temp_git_repo() as repo:
+            rid = make_timed_run(repo, timeline_events())
+            for stage in ("live", "compact"):
+                if stage == "compact":
+                    self.assertEqual(cli(repo, "compact", rid).returncode, 0)
+                proc = cli(repo, "show", rid)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                text = proc.stdout
+                self.assertIn("Timeline: start %s UTC, 14 completion(s)" % START_ISO, text)
+                block = text.split("Timeline:", 1)[1]
+                rows = [r.strip() for r in block.splitlines()[1:15]]
+                self.assertEqual(rows[0], "t=0s run.start")
+                self.assertEqual(rows[1], "t=40s gate spec wait=12s")
+                self.assertEqual(rows[2], "t=100s dispatch role=builder task=1 duration=55.5s")
+                self.assertEqual(rows[7], "t=170s dispatch role=reviewer task=1 duration=not recorded")
+                self.assertEqual(rows[11], "t=950s dispatch role=reviewer duration=40s")
+                self.assertEqual(rows[13], "t=1000s run.end")
+
+    def test_show_marks_a_cut_timeline(self):
+        ev = [{"v": 1, "t": i, "ev": "finish", "task": 1} for i in range(2003)]
+        text = "\n".join(temper_record.render_lines(temper_record.compact_events(ev, "20260101-x-abcd")))
+        self.assertIn("2000 completion(s), 3 more cut from the middle", text)
+        self.assertIn("t=999s finish\n  ... 3 completion(s) cut ...\n  t=1003s finish", text)
+
+    def test_export_keeps_the_timeline_under_both_strip_options(self):
+        with temp_git_repo() as repo:
+            rid = make_timed_run(repo, timeline_events())
+            self.assertEqual(cli(repo, "compact", rid).returncode, 0)
+            for i, opts in enumerate((["--strip-summaries"], ["--strip-paths"],
+                                      ["--strip-summaries", "--strip-paths"], [])):
+                out = os.path.join(repo, "b%d.jsonl" % i)
+                proc = cli(repo, "export", rid, "--out", out, "--no-gh", *opts)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                tl = timeline_of(read(out)[1:])
+                self.assertEqual(tl["c"], EXPECTED_TIMELINE, opts)
+                if opts:
+                    self.assertEqual(sorted(tl), ["c", "k"], opts)  # no start time: the run id carries the date
+                else:
+                    self.assertEqual(tl["start"], START_ISO)
+
+    def test_strip_scrubs_unknown_timeline_values(self):
+        h = temper_record._hasher("0123456789abcdef")
+        line = {"k": "tl", "start": START_ISO, "cut": 4, "secret": "SECRET",
+                "c": [[1, "d", "SECRET-role", 2, 3], [2, "SECRET"], [3, "gs", "SECRET"], "SECRET", [4, "d", "fixer", 1]]}
+        for flags in ((True, False), (False, True)):
+            out = temper_record.strip_line(line, h, *flags)
+            self.assertNotIn("SECRET", json.dumps(out))
+            self.assertEqual(out["c"], [[1, "d", "x", 2, 3], [2, "x"], [3, "gs", "x"], "x", [4, "d", "fixer", 1]])
+            self.assertEqual(out["cut"], 4)
+
+    def test_record_without_a_timeline_still_loads_shows_and_exports(self):
+        with temp_git_repo() as repo:
+            rid = make_timed_run(repo, timeline_events())
+            self.assertEqual(cli(repo, "compact", rid).returncode, 0)
+            path = os.path.join(rdir(repo, rid), "run.jsonl")
+            old = [l for l in read(path) if l["k"] != "tl"]
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("".join(json.dumps(l) + "\n" for l in old))
+            self.assertEqual(temper_record._load_target(rid, cwd=repo), old)
+            proc = cli(repo, "show", rid)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertNotIn("Timeline", proc.stdout)
+            self.assertIn("Task 1", proc.stdout)
+            for i, opts in enumerate((["--strip-summaries", "--strip-paths"], [])):
+                out = os.path.join(repo, "old%d.jsonl" % i)
+                proc = cli(repo, "export", rid, "--out", out, "--no-gh", *opts)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual([l for l in read(out) if l["k"] == "tl"], [])
+                self.assertEqual(len(read(out)), 1 + len(old))
 
 
 class ExportTest(unittest.TestCase):
