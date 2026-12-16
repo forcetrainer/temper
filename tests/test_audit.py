@@ -1,3 +1,4 @@
+import contextlib
 import io
 import json
 import os
@@ -411,6 +412,280 @@ class RealBundleTests(unittest.TestCase):
             res = audit.audit([out], gh=gh, repo=[repo])
             self.assertEqual(res["runs"][0]["merged"], "beef0002")
 
+
+
+def tl(entries, cut=None):
+    line = {"k": "tl", "start": "2026-12-10T09:00:00Z", "c": entries}
+    if cut:
+        line["cut"] = cut
+    return line
+
+
+def stage_walls(entries):
+    return {k: v["wall"] for k, v in audit.stage_times(entries)["stages"].items()}
+
+
+class StageTimeTests(unittest.TestCase):
+    """RC8.2: a run's timeline split into stage segments."""
+
+    # gear 3: spec work, a stop, the spec gate (wait 100), preflight, a build, two
+    # reviewers completing close together, checks, a fixer, a paused session, a
+    # plan gate, a re-approval of the spec, and the run end.
+    GEAR3 = [
+        [50, "d", "spec-reviewer", 0, 40],  # design: before approval
+        [80, "s", 20],                       # design (20 waiting on you, 10 design)
+        [300, "gs", 100],                    # approval: 100 waiting, 120 design
+        [360, "rs"],                         # run.start after approval: checks
+        [400, "g", 1000],                    # a plan gate: wait capped at the 40 s segment
+        [900, "d", "builder", 1, 480],       # build
+        [960, "a"],                          # checks
+        [1000, "c"],                         # checks
+        [1001, "tp"],                        # checks
+        [1300, "d", "reviewer", 1, 290],     # review
+        [1301, "d", "second-family", 1],     # review, no duration
+        [1400, "d", "fixer", 1, 90],         # build
+        [1450, "f"],                         # checks
+        [5000, "r"],                         # paused
+        [5100, "d", "gap-finder", 0, 60],    # review
+        [5110, "d", "scout", 0, 5],          # other role: wrap-up and other
+        [5200, "s", 30],                     # 30 waiting, 60 wrap-up
+        [5300, "gs", 40],                    # re-approval: 40 waiting, 60 design
+        [5310, "re"],                        # wrap-up
+    ]
+
+    def test_segments_go_to_their_stages(self):
+        walls = stage_walls(self.GEAR3)
+        self.assertEqual(walls["design"], 50 + 10 + 120 + 60)
+        self.assertEqual(walls["waiting"], 20 + 100 + 40 + 30 + 40)
+        self.assertEqual(walls["checks"], 60 + 60 + 40 + 1 + 50)
+        self.assertEqual(walls["build"], 500 + 99)
+        self.assertEqual(walls["review"], 299 + 1 + 100)
+        self.assertEqual(walls["paused"], 3550)
+        self.assertEqual(walls["other"], 10 + 60 + 10)
+
+    def test_stage_walls_add_up_to_the_run_wall(self):
+        st = audit.stage_times(self.GEAR3)
+        self.assertEqual(st["wall"], 5310)
+        self.assertEqual(sum(v["wall"] for v in st["stages"].values()), st["wall"])
+        # fractional stamps, with reviewers finishing a few ms apart, still add up exactly
+        frac = [[0.0, "rs"], [12.345, "d", "builder", 1, 10.5], [20.001, "d", "reviewer", 1, 7.25],
+                [20.004, "d", "second-family", 1, 7.3], [20.0041, "d", "reviewer", 1], [19.9, "c"],
+                [33.333, "re"]]
+        st = audit.stage_times(frac)
+        self.assertEqual(st["wall"], 33.333)
+        self.assertEqual(sum(v["wall"] for v in st["stages"].values()), st["wall"])
+
+    def test_gear1_approval_point_is_run_start(self):
+        walls = stage_walls([[10, "d", "builder", 0, 5], [100, "rs"], [400, "d", "builder", 1, 290], [410, "re"]])
+        self.assertEqual(walls["design"], 100)  # everything up to the go, the run.start included
+        self.assertEqual(walls["build"], 300)
+        self.assertEqual(walls["checks"], 0)
+        self.assertEqual(walls["other"], 10)
+
+    def test_agent_time_recorded_not_recorded_and_partial(self):
+        st = audit.stage_times(self.GEAR3)["stages"]
+        self.assertEqual(st["build"]["agent"], 570)
+        self.assertEqual((st["build"]["dispatches"], st["build"]["timed"]), (2, 2))
+        self.assertEqual(st["review"]["agent"], 350)  # the second-family dispatch has no duration
+        self.assertEqual((st["review"]["dispatches"], st["review"]["timed"]), (3, 2))
+        self.assertEqual(st["checks"]["agent"], 0)
+        self.assertEqual(st["checks"]["dispatches"], 0)
+        none = audit.stage_times([[0, "rs"], [10, "d", "builder", 1], [20, "d", "fixer", 1]])["stages"]
+        self.assertEqual(none["build"]["agent"], "not recorded")
+        self.assertEqual(audit._agent(none["build"]), "not recorded")
+        self.assertIn("from 2 of 3 dispatches", audit._agent(st["review"]))
+
+    def test_build_minutes(self):
+        st = audit.stage_times(self.GEAR3)
+        walls = {k: v["wall"] for k, v in st["stages"].items()}
+        expected = (5310 - walls["design"] - walls["paused"] - walls["waiting"]) / 60.0
+        self.assertAlmostEqual(st["build_minutes"], expected, places=2)
+        self.assertEqual(st["build_minutes"], round((5310 - 240 - 3550 - 230) / 60.0, 2))
+
+
+class StageSummaryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="temper-audit-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def run_lines(self, rid, gear, out, wall, **kw):
+        h = head(rid, gear=gear, out=out, tasks=1)
+        h.update(kw)
+        return [h, task(1, [{"r": "builder", "d": 30, "n": 1}]),
+                tl([[0, "rs"], [wall - 10, "d", "builder", 1, 30], [wall, "re"]])]
+
+    def test_grouped_by_gear_with_totals_and_medians(self):
+        path = os.path.join(self.tmp, "b.jsonl")
+        write(path, [
+            self.run_lines("20261210-a-aaaa", 3, "merged", 100),
+            self.run_lines("20261210-b-bbbb", 3, "pr-open", 300),
+            self.run_lines("20261210-c-cccc", 3, "abandoned", 1000),
+            self.run_lines("20261210-d-dddd", 3, "unfinished", 2000),
+            self.run_lines("20261210-e-eeee", 2, "merged", 60),
+            self.run_lines("20261210-s-ffff", 3, "merged", 5000, cls="spike"),
+            [head("20261201-old-0000", gear=3, tasks=1), task(1, [{"r": "builder", "d": 5}])],
+            [head("20261201-cut-0001", gear=3, tasks=1), tl([[0, "rs"]], cut=12)],
+        ])
+        res = audit.audit([path], use_gh=False)
+        sts = res["summary"]["stage_times"]
+        g3 = sts["by_gear"]["3"]
+        self.assertEqual(g3["runs"], 4)                    # abandoned and unfinished are counted...
+        self.assertEqual(g3["median_runs"], 2)             # ...but left out of medians
+        self.assertEqual(g3["wall"], 100 + 300 + 1000 + 2000)
+        self.assertEqual(g3["median_wall"], 200)
+        self.assertEqual(g3["stages"]["build"]["wall"], 90 + 290 + 990 + 1990)
+        self.assertEqual(g3["stages"]["build"]["median_wall"], 190)
+        self.assertEqual(g3["stages"]["build"]["agent"], 120)
+        self.assertAlmostEqual(g3["median_build_minutes"], (100 / 60.0 + 300 / 60.0) / 2, places=2)
+        self.assertAlmostEqual(g3["build_minutes"], 3400 / 60.0, places=1)
+        self.assertEqual(sts["by_gear"]["2"]["runs"], 1)
+        self.assertEqual(sts["spikes_left_out"], 1)
+        self.assertNotIn("5000", json.dumps(sts["by_gear"]))  # the spike is left out
+        self.assertEqual(sorted(sts["not_recorded_runs"]), ["20261201-cut-0001", "20261201-old-0000"])
+        self.assertTrue(any("20261201-old-0000" in n and "no timeline" in n for n in res["notes"]))
+        self.assertTrue(any("20261201-cut-0001" in n and "2,000-completion cap" in n for n in res["notes"]))
+        runs = {f["run"]: f for f in res["runs"]}
+        self.assertIsNone(runs["20261201-old-0000"]["stage_times"])
+        self.assertIsNone(runs["20261201-cut-0001"]["stage_times"])
+        out = io.StringIO()
+        audit.main([path, "--no-gh"], stdout=out)
+        text = out.getvalue()
+        self.assertIn("Stage times, gear 3: 4 run(s)", text)
+        self.assertIn("waiting on you", text)
+        self.assertIn("wrap-up and other", text)
+        self.assertIn("20261201-old-0000: pr, no PR, stops=0, tasks=1, stage times not recorded", text)
+
+    def test_real_compacted_timeline_is_read(self):
+        with open(FIXTURE, encoding="utf-8") as fh:
+            events = [json.loads(l) for l in fh if l.strip()]
+        lines = rec.compact_events(events, "20261205-real-abcd", start=1_800_000_000)
+        facts = audit.run_facts(lines)
+        self.assertEqual(facts["timeline"], "ok")
+        st = facts["stage_times"]
+        self.assertEqual(sum(v["wall"] for v in st["stages"].values()), st["wall"])
+        self.assertGreater(st["stages"]["build"]["wall"], 0)
+
+
+class MeasuresFromRecordedFiguresTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="temper-audit-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_s7_s3_count_only_timed_dispatches(self):
+        run = [head("20261210-t-aaaa", tasks=2, machine=99999),
+               task(1, [{"r": "builder", "d": 60, "n": 1}, {"r": "builder", "n": 2}, {"r": "reviewer", "d": 60, "n": 1}]),
+               task(2, [{"r": "builder", "d": 120, "n": 1}, {"r": "builder", "d": 60, "n": 2}])]
+        path = os.path.join(self.tmp, "t.jsonl")
+        write(path, [run])
+        s = audit.audit([path], use_gh=False)["summary"]
+        self.assertEqual((s["timed_dispatches"], s["dispatches"]), (4, 5))
+        self.assertEqual(s["machine_minutes_per_task"], 2.5)  # 300 s / 2 tasks; the untimed lap isn't 0, and machine isn't used
+        self.assertEqual(s["repeated_work_share"], 0.2)       # 60 / 300
+        out = io.StringIO()
+        audit.main([path, "--no-gh"], stdout=out)
+        self.assertIn("machine minutes per task (S7): 2.5 (from 4 of 5 dispatches)", out.getvalue())
+        self.assertIn("repeated-work share (S3): 0.2 (from 4 of 5 dispatches)", out.getvalue())
+
+    def test_s7_s3_not_recorded_when_no_dispatch_has_a_duration(self):
+        run = [head("20261210-t-aaaa", tasks=1, machine=600), task(1, [{"r": "builder", "n": 1}])]
+        path = os.path.join(self.tmp, "t.jsonl")
+        write(path, [run])
+        s = audit.audit([path], use_gh=False)["summary"]
+        self.assertEqual(s["machine_minutes_per_task"], "not recorded")
+        self.assertEqual(s["repeated_work_share"], "not recorded")
+
+    def test_tokens_not_recorded_in_text_and_json(self):
+        run = [head("20261210-t-aaaa", tasks=1), task(1, [{"r": "builder", "d": 5, "n": 1}])]
+        path = os.path.join(self.tmp, "t.jsonl")
+        write(path, [run])
+        out = io.StringIO()
+        audit.main([path, "--no-gh"], stdout=out)
+        self.assertIn("input tokens per task (S8): not recorded", out.getvalue())
+        out = io.StringIO()
+        audit.main([path, "--no-gh", "--json"], stdout=out)
+        self.assertEqual(json.loads(out.getvalue())["summary"]["input_tokens_per_task"], "not recorded")
+        # only runs that recorded tokens count
+        with_tokens = [head("20261210-u-bbbb", tasks=2), task(1, [{"r": "builder", "d": 5, "n": 1, "i": 800}])]
+        with_tokens[0]["tin"] = 800
+        write(path, [run, with_tokens])
+        self.assertEqual(audit.audit([path], use_gh=False)["summary"]["input_tokens_per_task"], 400)
+
+
+class LocalSelectionTests(unittest.TestCase):
+    RUNS = ("20261209-early-aaaa", "20261210-mid-bbbb", "20261211-late-cccc")
+
+    def setUp(self):
+        ctx = temp_git_repo()
+        self.repo = ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
+        base = os.path.join(self.repo, ".temper", "runs")
+        for rid in self.RUNS:
+            os.makedirs(os.path.join(base, rid))
+            write(os.path.join(base, rid, "run.jsonl"), [[head(rid, tasks=0)]])
+        self.live = "20261212-live-dddd"
+        os.makedirs(os.path.join(base, self.live))
+        with open(os.path.join(base, self.live, "live.jsonl"), "w") as fh:
+            fh.write(json.dumps({"ev": "run.start", "t": 0}) + "\n")
+
+    def main(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = audit.main(list(argv) + ["--no-gh", "--json"], stdout=out, cwd=self.repo)
+        return code, (json.loads(out.getvalue()) if code == 0 else None), err.getvalue()
+
+    def test_no_arguments_reads_every_record_and_names_uncompacted(self):
+        code, data, _ = self.main()
+        self.assertEqual(code, 0)
+        self.assertEqual([r["run"] for r in data["runs"]], list(self.RUNS))
+        self.assertTrue(any(self.live in n and "no compact record" in n for n in data["notes"]))
+
+    def test_run_picks_records(self):
+        code, data, _ = self.main("--run", self.RUNS[2], "--run", self.RUNS[0])
+        self.assertEqual(code, 0)
+        self.assertEqual([r["run"] for r in data["runs"]], [self.RUNS[2], self.RUNS[0]])
+        self.assertFalse(any(self.live in n for n in data["notes"]))
+
+    def test_run_refuses_unknown_and_uncompacted(self):
+        code, _, err = self.main("--run", "20261201-nope-0000")
+        self.assertEqual(code, 1)
+        self.assertIn("no run 20261201-nope-0000", err)
+        code, _, err = self.main("--run", self.live)
+        self.assertEqual(code, 1)
+        self.assertIn("temper_record.py compact %s" % self.live, err)
+        self.assertIn("finish or abandon the run first", err)
+        code, _, err = self.main("--run", "not-an-id")
+        self.assertEqual(code, 1)
+        self.assertIn("ls .temper/runs", err)
+
+    def test_since_both_forms_bad_dates_and_empty(self):
+        for form in ("2026-12-10", "20261210"):
+            code, data, _ = self.main("--since", form)
+            self.assertEqual(code, 0, form)
+            self.assertEqual([r["run"] for r in data["runs"]], list(self.RUNS[1:]), form)
+            self.assertTrue(any(self.live in n for n in data["notes"]), form)
+        for bad in ("2026/12/10", "10-12-2026", "2026-13-01", "202612", "2026-1210", "yesterday"):
+            code, _, err = self.main("--since", bad)
+            self.assertEqual(code, 1, bad)
+            self.assertIn("YYYY-MM-DD or YYYYMMDD", err, bad)
+        code, _, err = self.main("--since", "2026-12-12")  # only the uncompacted run
+        self.assertEqual(code, 1)
+        self.assertIn("no compacted runs since 20261212", err)
+        self.assertIn("temper_record.py compact", err)
+
+    def test_empty_folder_is_refused(self):
+        shutil.rmtree(os.path.join(self.repo, ".temper"))
+        code, _, err = self.main()
+        self.assertEqual(code, 1)
+        self.assertIn("no compacted runs", err)
+
+    def test_conflicting_selections_are_refused(self):
+        rec_path = os.path.join(self.repo, ".temper", "runs", self.RUNS[0], "run.jsonl")
+        for argv, words in ((("--run", self.RUNS[0], "--since", "20261201"), "--run and --since"),
+                            ((rec_path, "--run", self.RUNS[0]), "--run can't be combined with record or bundle files"),
+                            ((rec_path, "--since", "20261201"), "--since can't be combined with record or bundle files")):
+            code, _, err = self.main(*argv)
+            self.assertEqual(code, 2, argv)
+            self.assertIn(words, err, argv)
 
 
 class RetryMeasuresTest(unittest.TestCase):
