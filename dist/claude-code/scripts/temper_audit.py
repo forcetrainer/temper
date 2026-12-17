@@ -317,6 +317,10 @@ def run_facts(lines):
         # a second-family reviewer recorded "not run" is never a lap: out of the counts, S3 and S7 (RC8.2)
         not_run = len([a for a in attempts if is_not_run(a.get("r"), a.get("y"))])
         attempts = [a for a in attempts if not is_not_run(a.get("r"), a.get("y"))]
+        # a record past the attempt cap counts its not-run laps over every attempt (nr_n);
+        # older records have only the kept attempts to go by
+        if t.get("a_n") is not None and _num(t.get("nr_n")) is not None:
+            not_run = max(not_run, _num(t.get("nr_n")))
         # attempts past the record's cap are counted (a_n) but have no duration here
         dispatches += max(len(attempts), (_num(t.get("a_n")) or 0) - not_run)
         for a in attempts:

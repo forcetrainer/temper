@@ -804,6 +804,11 @@ def compact_events(events, run_id, skipped=0, start=None):
             row["a"] = attempts[:CAP_ATTEMPTS]
             if len(attempts) > CAP_ATTEMPTS:
                 row["a_n"] = len(attempts)
+                # not-run laps are counted over every attempt, before the cap trims them,
+                # so the audit can leave all of them out of the lap count (RC8.2)
+                nr = len([a for a in attempts if is_not_run(a.get("r"), a.get("y"))])
+                if nr:
+                    row["nr_n"] = nr
         if row.get("acc"):
             row["retry"] = row["acc"]
         row.pop("acc", None)
@@ -1263,7 +1268,7 @@ KEEP_RULES = {
         "k": _enum("t"), "task": _count, "tier": _enum(*TIERS), "m": _model, "eff": _enum(*EFFORTS),
         "a": _list_of(_dict_of(r=_enum(*ROLES), d=_count, i=_count, o=_count, x=_count, y=_attempt_outcome,
                                n=_count, tr=_enum(*TIERS), m=_model, eff=_enum(*EFFORTS))),
-        "a_n": _count, "retry": _count, "vretry": _count, "env": _count, "commits": _list_of(_sha), "c_n": _count,
+        "a_n": _count, "nr_n": _count, "retry": _count, "vretry": _count, "env": _count, "commits": _list_of(_sha), "c_n": _count,
         "tamper": _list_of(_dict_of(kind=_enum(), paths=_list_of(_path), n=_count)),
         "fin": _flag,
     },

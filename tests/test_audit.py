@@ -681,6 +681,36 @@ class NotRunDispatchTests(unittest.TestCase):
         self.assertEqual((review["dispatches"], review["timed"], review["agent"]), (1, 1, 30))
         self.assertEqual(facts["stage_times"]["wall"], 210)
 
+    def test_not_run_laps_past_the_attempt_cap_are_left_out_of_the_count(self):
+        # the final review (task 0) with more attempts than the record keeps: not-run
+        # second-family laps both among the kept attempts and past the cap
+        total = rec.CAP_ATTEMPTS + 6
+        not_run_at = {2, 6, rec.CAP_ATTEMPTS + 1, rec.CAP_ATTEMPTS + 4}
+        events = [{"v": 1, "t": 0, "ev": "run.start", "gear": 3, "class": "feature", "harness": "claude"},
+                  {"v": 1, "t": 10, "ev": "dispatch", "task": 1, "role": "builder", "duration": 8, "outcome": "ok"}]
+        for i in range(total):
+            ev = {"v": 1, "t": 20 + 10 * i, "ev": "dispatch", "task": "final", "duration": 5}
+            if i in not_run_at:
+                ev.update(role="second-family", outcome="not run: timed out after 5s")
+            else:
+                ev.update(role="reviewer", outcome="ok")
+            events.append(ev)
+        events.append({"v": 1, "t": 20 + 10 * total, "ev": "run.end", "outcome": "pr-open", "pr": 3})
+        lines = rec.compact_events(events, "20261210-cap-abcd")
+        final = next(l for l in lines if l.get("k") == "t" and l.get("task") == 0)
+        self.assertEqual((len(final["a"]), final["a_n"], final["nr_n"]), (rec.CAP_ATTEMPTS, total, 4))
+        laps = 1 + total - len(not_run_at)
+        h = lambda v: "h:" + v  # noqa: E731
+        for label, strip in (("as compacted", None), ("strip summaries", dict(strip_summaries=True)),
+                             ("strip paths", dict(strip_paths=True))):
+            with self.subTest(label):
+                got = [rec.strip_line(l, h, **strip) for l in lines] if strip else lines
+                self.assertEqual(next(l for l in got if l.get("k") == "t" and l.get("task") == 0)["nr_n"], 4)
+                facts = audit.run_facts(got)
+                self.assertEqual(facts["dispatches"], laps)
+                stages = facts["stage_times"]["stages"]
+                self.assertEqual(sum(v.get("dispatches", 0) for v in stages.values()), laps)
+
 
 class GuideNotRecordedTests(unittest.TestCase):
     def test_guide_says_tokens_read_not_recorded_only_when_no_run_recorded_them(self):
