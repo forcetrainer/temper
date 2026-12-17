@@ -2214,9 +2214,14 @@ NOT_RUN, RAN = "not run", "ran"
 
 
 def _not_run(rec, reason, duration, task_field, now):
+    """Record a second-family reviewer that did not review (RV10). `duration` is None
+    when it never started (no `duration` key); the time it ran when it started and
+    then failed."""
     reason = _clip(reason, 80)
-    _ev(rec, dict({"ev": "dispatch", "role": "second-family", "duration": round(duration, 3),
-                   "outcome": _clip("not run: %s" % reason)}, **task_field), now)
+    event = {"ev": "dispatch", "role": "second-family", "outcome": _clip("not run: %s" % reason)}
+    if duration is not None:
+        event["duration"] = round(duration, 3)
+    _ev(rec, dict(event, **task_field), now)
     return {"status": NOT_RUN, "reason": reason, "verdict": None}
 
 
@@ -2291,11 +2296,11 @@ def second_family_review(cwd, run_id, specs=(), base=None, head="HEAD", task="fi
     task_field = {} if str(task) == "final" else {"task": int(task)}
     command = cfg["reviewer"]["command"]
     if not command:
-        return _not_run(rec, "not configured ([reviewer] command in %s)" % CONFIG_FILE, 0.0, task_field, now)
+        return _not_run(rec, "not configured ([reviewer] command in %s)" % CONFIG_FILE, None, task_field, now)
     try:
         with open(os.path.join(d, "preflight.json"), encoding="utf-8") as fh:
             if json.load(fh).get("reviewer_run") is False:
-                return _not_run(rec, "did not respond at preflight", 0.0, task_field, now)
+                return _not_run(rec, "did not respond at preflight", None, task_field, now)
     except (OSError, ValueError):
         pass
     if not specs and st is not None:
@@ -2318,9 +2323,9 @@ def second_family_review(cwd, run_id, specs=(), base=None, head="HEAD", task="fi
         try:
             argv = [a.replace("{diff}", diff_file).replace("{specs}", specs_file) for a in shlex.split(command)]
         except ValueError as exc:
-            return _not_run(rec, "bad command (%s)" % exc, 0.0, task_field, now)
+            return _not_run(rec, "bad command (%s)" % exc, None, task_field, now)
         if not argv:
-            return _not_run(rec, "empty command", 0.0, task_field, now)
+            return _not_run(rec, "empty command", None, task_field, now)
         env = dict(os.environ, TEMPER_DIFF_FILE=diff_file, TEMPER_SPECS_FILE=specs_file,
                    TEMPER_VERDICT_SCHEMA=temper_dispose.SCHEMA_PATH, TEMPER_RUN=run_id)
         limit = timeout or cfg["reviewer"]["timeout"]
@@ -2330,7 +2335,7 @@ def second_family_review(cwd, run_id, specs=(), base=None, head="HEAD", task="fi
             return _not_run(rec, "timed out after %ds" % limit, time.time() - t0, task_field, now)
         except OSError as exc:
             return _not_run(rec, "could not start %s (%s)" % (argv[0], exc.strerror or exc),
-                            time.time() - t0, task_field, now)
+                            None, task_field, now)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     dur = time.time() - t0

@@ -471,6 +471,66 @@ class TimelineTest(unittest.TestCase):
                 self.assertEqual(len(read(out)), 1 + len(old))
 
 
+def not_run_events():
+    """A run with second-family reviewers recorded "not run": one that started then
+    failed (a duration), one that never started (no duration) and one from an older
+    record that wrote a duration of 0."""
+    return [
+        {"v": 1, "t": 0, "ev": "run.start", "gear": 3, "class": "feature", "harness": "claude"},
+        {"v": 1, "t": 100, "ev": "dispatch", "task": 1, "role": "builder", "duration": 50, "outcome": "ok"},
+        {"v": 1, "t": 160, "ev": "dispatch", "task": 1, "role": "second-family", "duration": 42.5,
+         "outcome": "not run: timed out after 40s"},
+        {"v": 1, "t": 170, "ev": "dispatch", "task": 1, "role": "second-family",
+         "outcome": "not run: not configured ([reviewer] command in temper.toml)"},
+        {"v": 1, "t": 175, "ev": "dispatch", "role": "second-family", "duration": 0.0,
+         "outcome": "not run: empty command"},
+        {"v": 1, "t": 200, "ev": "dispatch", "role": "second-family", "duration": 20, "outcome": "ran: 0 finding(s)"},
+        {"v": 1, "t": 210, "ev": "run.end", "outcome": "pr-open", "pr": 3},
+    ]
+
+
+NOT_RUN_TIMELINE = [[0, "rs"], [100, "d", "builder", 1, 50], [160, "d", "second-family", 1, 42.5, "nr"],
+                    [200, "d", "second-family", 0, 20], [210, "re"]]
+
+
+class NotRunTimelineTest(unittest.TestCase):
+    """Not-run second-family dispatches in the timeline (records RC5.4, RC6.4; review RV10)."""
+
+    def test_started_not_run_is_marked_and_never_started_is_left_out(self):
+        tl = timeline_of(temper_record.compact_events(not_run_events(), "20260101-x-abcd"))
+        self.assertEqual(tl["c"], NOT_RUN_TIMELINE)
+
+    def test_export_keeps_the_not_run_mark_under_both_strip_options(self):
+        with temp_git_repo() as repo:
+            rid = make_timed_run(repo, not_run_events())
+            self.assertEqual(cli(repo, "compact", rid).returncode, 0)
+            for i, opts in enumerate((["--strip-summaries"], ["--strip-paths"],
+                                      ["--strip-summaries", "--strip-paths"])):
+                out = os.path.join(repo, "nr%d.jsonl" % i)
+                proc = cli(repo, "export", rid, "--out", out, "--no-gh", *opts)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(timeline_of(read(out)[1:])["c"], NOT_RUN_TIMELINE, opts)
+
+    def test_strip_drops_any_other_trailing_value(self):
+        h = temper_record._hasher("0123456789abcdef")
+        line = {"k": "tl", "c": [[1, "d", "second-family", 1, 3, "SECRET"], [2, "d", "second-family", 1, 3, "nr"]]}
+        for flags in ((True, False), (False, True)):
+            out = temper_record.strip_line(line, h, *flags)
+            self.assertEqual(out["c"], [[1, "d", "second-family", 1, 3], [2, "d", "second-family", 1, 3, "nr"]])
+
+    def test_show_displays_not_run_dispatches_as_not_run(self):
+        with temp_git_repo() as repo:
+            rid = make_timed_run(repo, not_run_events())
+            self.assertEqual(cli(repo, "compact", rid).returncode, 0)
+            proc = cli(repo, "show", rid)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            block = proc.stdout.split("Timeline:", 1)[1]
+            rows = [r.strip() for r in block.splitlines()[1:6]]
+            self.assertIn("5 completion(s)", block.splitlines()[0])
+            self.assertEqual(rows[2], "t=160s dispatch role=second-family task=1 duration=42.5s not run")
+            self.assertEqual(rows[3], "t=200s dispatch role=second-family duration=20s")
+
+
 class ExportTest(unittest.TestCase):
     def setUp(self):
         self._ctx = temp_git_repo()

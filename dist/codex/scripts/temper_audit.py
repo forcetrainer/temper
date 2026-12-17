@@ -45,7 +45,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from temper_record import TIMELINE_CAP, RecordError, runs_dir  # noqa: E402
+from temper_record import NOT_RUN_MARK, SECOND_FAMILY, TIMELINE_CAP, RecordError, is_not_run, runs_dir  # noqa: E402
 
 
 class AuditError(Exception):
@@ -146,7 +146,10 @@ def _num(v):
 
 # Stage times (RC8.2). A timeline entry is [t, code, ...] (temper_record.timeline_line):
 # a dispatch is [t, "d", role, task, duration?]; a gate, spec gate or stop is
-# [t, "g"|"gs"|"s", wait?]. Times are seconds from the run start.
+# [t, "g"|"gs"|"s", wait?]. Times are seconds from the run start. A second-family
+# reviewer recorded "not run" that started and then failed is marked
+# [t, "d", "second-family", task, duration, "nr"]: it ends a review segment but is
+# never an agent lap (RC8.2).
 STAGES = ("design", "build", "review", "checks", "paused", "waiting", "other")
 STAGE_LABELS = {"design": "design", "build": "build", "review": "review", "checks": "checks",
                 "paused": "paused", "waiting": "waiting on you", "other": "wrap-up and other"}
@@ -171,8 +174,23 @@ def read_timeline(lines):
     entries = []
     for e in tl["c"]:
         if isinstance(e, list) and len(e) >= 2 and _num(e[0]) is not None and e[0] >= 0 and isinstance(e[1], str):
+            if _never_started(e):
+                continue  # not a completion (RC5.4); records from before the not-run mark wrote these
             entries.append(e)
     return entries, "ok"
+
+
+def _never_started(e):
+    """A second-family timeline dispatch with a duration of 0 and no not-run mark:
+    a reviewer that never started, recorded before never-started ones were left
+    out of the timeline."""
+    if e[1] != "d" or len(e) < 5 or e[2] != SECOND_FAMILY or _not_run_entry(e):
+        return False
+    return _num(e[4]) == 0
+
+
+def _not_run_entry(e):
+    return e[1] == "d" and len(e) > 5 and e[5] == NOT_RUN_MARK
 
 
 def _ms(v):
@@ -215,7 +233,7 @@ def stage_times(entries):
         else:  # the rest of a stop or a non-spec gate, run.end, unknown codes
             stage = "other"
         wall[stage] += seg
-        if code == "d":
+        if code == "d" and not _not_run_entry(e):  # a not-run reviewer is never an agent lap
             count[stage] += 1
             d = _num(e[4]) if len(e) > 4 else None
             if d is not None and d >= 0:
@@ -296,8 +314,11 @@ def run_facts(lines):
         seen = {}
         has_review = False
         attempts = [a for a in (t.get("a") if isinstance(t.get("a"), list) else []) if isinstance(a, dict)]
+        # a second-family reviewer recorded "not run" is never a lap: out of the counts, S3 and S7 (RC8.2)
+        not_run = len([a for a in attempts if is_not_run(a.get("r"), a.get("y"))])
+        attempts = [a for a in attempts if not is_not_run(a.get("r"), a.get("y"))]
         # attempts past the record's cap are counted (a_n) but have no duration here
-        dispatches += max(len(attempts), _num(t.get("a_n")) or 0)
+        dispatches += max(len(attempts), (_num(t.get("a_n")) or 0) - not_run)
         for a in attempts:
             role = a.get("r", "?")
             seen[role] = seen.get(role, 0) + 1

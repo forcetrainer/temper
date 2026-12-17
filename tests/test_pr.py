@@ -5,6 +5,7 @@ Every test works in a throwaway git repo from tests/helpers.py; nothing writes
 to the real repo, touches the network or reads user config.
 """
 
+import contextlib
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import shlex
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -617,6 +619,48 @@ class SecondFamilyTests(unittest.TestCase):
             res = tr.second_family_review(r.repo, r.run)
             self.assertEqual(res["status"], "not run")
             self.assertIn("could not start", res["reason"])
+
+    def second_family_dispatch(self, r):
+        d = [e for e in events(r.repo, r.run, "dispatch") if e["role"] == "second-family"]
+        self.assertEqual(len(d), 1)
+        self.assertTrue(d[0]["outcome"].startswith("not run: "), d[0]["outcome"])
+        self.assertIn("Second-family reviewer: not run: ", section(r.body(), 7))
+        return d[0]
+
+    def test_a_reviewer_that_never_started_records_no_duration(self):
+        # RV10: not configured, no response at preflight, an unparsable or empty command, or one that can't start
+        cases = (
+            (None, None, "not configured"),
+            ('[reviewer]\ncommand = "reviewer-x"\n', {"reviewer_run": False}, "did not respond at preflight"),
+            ('[reviewer]\ncommand = "reviewer \'unterminated"\n', None, "bad command"),
+            # config strips the command, so a command that splits to nothing is reached by patching the split
+            ('[reviewer]\ncommand = "reviewer-x"\n', None, "empty command"),
+            ('[reviewer]\ncommand = "no-such-reviewer-binary-xyz"\n', None, "could not start"),
+        )
+        for config, preflight, reason in cases:
+            with self.subTest(reason=reason):
+                r = RunRepo(config=config).__enter__()
+                self.addCleanup(r.__exit__, None, None, None)
+                if preflight is not None:
+                    write(os.path.join(temper_record.run_dir(r.run, r.repo), "preflight.json"), json.dumps(preflight))
+                r.finish_one()
+                with mock.patch.object(tr.shlex, "split", return_value=[]) if reason == "empty command" \
+                        else contextlib.nullcontext():
+                    res = tr.second_family_review(r.repo, r.run, specs=["docs/temper/specs/alpha.md"])
+                self.assertEqual(res["status"], "not run")
+                self.assertIn(reason, res["reason"])
+                self.assertNotIn("duration", self.second_family_dispatch(r))
+
+    def test_a_reviewer_that_started_then_failed_records_the_time_it_ran(self):
+        for mode, reason, kw in (("sleep", "timed out", {"timeout": 0.3}), ("exit", "exit 3", {}),
+                                 ("none", "returned no verdict", {}), ("invalid", "invalid verdict", {})):
+            with self.subTest(mode=mode):
+                r, res = self.run_reviewer(mode, **kw)
+                self.assertIn(reason, res["reason"])
+                d = self.second_family_dispatch(r)
+                self.assertGreater(d["duration"], 0)
+                if mode == "sleep":
+                    self.assertGreaterEqual(d["duration"], 0.3)
 
 
 class GatedRunRepo(RunRepo):

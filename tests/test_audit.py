@@ -611,6 +611,85 @@ class MeasuresFromRecordedFiguresTests(unittest.TestCase):
         self.assertEqual(audit.audit([path], use_gh=False)["summary"]["input_tokens_per_task"], 400)
 
 
+class NotRunDispatchTests(unittest.TestCase):
+    """RC8.2, RV10: a second-family reviewer recorded "not run" is never an agent lap."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="temper-audit-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    TIMELINE = [
+        [0, "rs"],
+        [100, "d", "builder", 1, 50],
+        [160, "d", "second-family", 1, 42.5, "nr"],  # started, then timed out
+        [200, "d", "reviewer", 1, 30],
+        [205, "d", "reviewer", 1],                   # resumed, no duration
+        [210, "re"],
+    ]
+
+    def test_stage_times_leave_it_out_of_laps_but_it_ends_a_review_segment(self):
+        st = audit.stage_times(self.TIMELINE)
+        review = st["stages"]["review"]
+        self.assertEqual(review["wall"], 60 + 40 + 5)  # the wait on the not-run reviewer is review time
+        self.assertEqual((review["dispatches"], review["timed"]), (2, 1))
+        self.assertEqual(review["agent"], 30)
+        self.assertIn("from 1 of 2 dispatches", audit._agent(review))
+        self.assertEqual(sum(v["wall"] for v in st["stages"].values()), st["wall"])
+
+    def run_lines(self, outcome):
+        return [head("20261210-nr-aaaa", tasks=1),
+                task(1, [{"r": "builder", "d": 60, "n": 1},
+                         {"r": "second-family", "d": 20, "y": "ran: 0 finding(s)"},
+                         {"r": "second-family", "d": 42.5, "y": outcome},
+                         {"r": "reviewer", "d": 60, "n": 1},
+                         {"r": "builder", "n": 2}]),
+                tl(self.TIMELINE)]
+
+    def test_s3_s7_and_dispatch_counts_leave_it_out(self):
+        # the full outcome, and the prefix --strip-summaries keeps
+        for outcome in ("not run: timed out after 40s", "not run"):
+            with self.subTest(outcome=outcome):
+                path = os.path.join(self.tmp, "nr.jsonl")
+                write(path, [self.run_lines(outcome)])
+                s = audit.audit([path], use_gh=False)["summary"]
+                self.assertEqual((s["timed_dispatches"], s["dispatches"]), (3, 4))
+                self.assertEqual(s["machine_minutes_per_task"], round(140 / 60.0, 4))
+                self.assertEqual(s["repeated_work_share"], 0)  # a second second-family lap would be repeated work
+                out = io.StringIO()
+                audit.main([path, "--no-gh"], stdout=out)
+                self.assertIn("(from 3 of 4 dispatches)", out.getvalue())
+
+    def test_record_from_before_the_mark_does_not_count_a_zero_duration_not_run(self):
+        events = [
+            {"v": 1, "t": 0, "ev": "run.start", "gear": 3, "class": "feature", "harness": "claude"},
+            {"v": 1, "t": 100, "ev": "dispatch", "task": 1, "role": "builder", "duration": 50, "outcome": "ok"},
+            {"v": 1, "t": 150, "ev": "dispatch", "task": 1, "role": "second-family", "duration": 0.0,
+             "outcome": "not run: not configured ([reviewer] command in temper.toml)"},
+            {"v": 1, "t": 200, "ev": "dispatch", "task": 1, "role": "reviewer", "duration": 30, "outcome": "ok"},
+            {"v": 1, "t": 210, "ev": "run.end", "outcome": "pr-open", "pr": 3},
+        ]
+        lines = rec.compact_events(events, "20261201-old-abcd")
+        # as an older compact wrote it: the zero-duration dispatch in the timeline, unmarked
+        for l in lines:
+            if l["k"] == "tl":
+                l["c"] = [[0, "rs"], [100, "d", "builder", 1, 50], [150, "d", "second-family", 1, 0.0],
+                          [200, "d", "reviewer", 1, 30], [210, "re"]]
+        facts = audit.run_facts(lines)
+        self.assertEqual((facts["dispatches"], facts["timed_dispatches"]), (2, 2))
+        self.assertEqual(facts["attempt_seconds"], 80)
+        review = facts["stage_times"]["stages"]["review"]
+        self.assertEqual((review["dispatches"], review["timed"], review["agent"]), (1, 1, 30))
+        self.assertEqual(facts["stage_times"]["wall"], 210)
+
+
+class GuideNotRecordedTests(unittest.TestCase):
+    def test_guide_says_tokens_read_not_recorded_only_when_no_run_recorded_them(self):
+        with open(os.path.join(ROOT, "docs", "guide", "flow.md"), encoding="utf-8") as fh:
+            para = next(p for p in fh.read().split("\n\n") if p.startswith('**"Not recorded"**'))
+        self.assertNotIn("always", para)
+        self.assertIn('Tokens read "not recorded" when none of the runs you picked recorded them', para)
+
+
 class LocalSelectionTests(unittest.TestCase):
     RUNS = ("20261209-early-aaaa", "20261210-mid-bbbb", "20261211-late-cccc")
 

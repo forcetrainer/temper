@@ -177,7 +177,7 @@ Read the results from the top. Time and rework come first.
 - **Machine minutes per task, repeated-work share, first-review pass rate, retries, cold resumes:** how long agents worked per task, how much work was redone, how often the first review found nothing to fix, and how often a stopped run had to start an agent over.
 - **Stops, deferrals and escaped fixes** come after.
 
-**"Not recorded"** means temper has no figure. It does not mean zero. Tokens always read "not recorded", because temper does not record them. Stage times read "not recorded" for runs made before stage times existed. "From 3 of 5 dispatches" means only three of five agent runs reported a duration.
+**"Not recorded"** means temper has no figure. It does not mean zero. Tokens read "not recorded" when none of the runs you picked recorded them. temper does not set out to record tokens, so expect this. Stage times read "not recorded" for runs made before stage times existed. "From 3 of 5 dispatches" means only three of five agent runs reported a duration. A second-family reviewer that could not review (shown as "not run") is not counted as an agent run at all. If it started and then failed, the time spent waiting on it still counts as review time.
 
 The audit says when it only **reports** the numbers and does not **judge** them. That happens when there are too few big (gear 3) runs, or only one harness. Don't read a verdict into those numbers.
 

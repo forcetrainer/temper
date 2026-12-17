@@ -279,10 +279,8 @@ def new_run(slug, cwd=None, now=None):
 
 
 def _elapsed(path, now=None):
-    try:
-        with open(os.path.join(path, "start"), encoding="utf-8") as fh:
-            start = float(fh.read().strip())
-    except (OSError, ValueError):
+    start = read_start(path)
+    if start is None:
         raise RecordError("run folder %s has no readable 'start' file; create runs with `temper_record.py new <slug>`" % path)
     return round(max(0.0, (time.time() if now is None else now) - start), 3)
 
@@ -536,6 +534,11 @@ def _dumps(obj):
 #   [t, code]                         most completions
 #   [t, "d", role, task, duration]    a dispatch (task 0 = run level; duration left
 #                                     off when the harness reported none)
+#   [t, "d", "second-family", task, duration, "nr"]
+#                                     a second-family reviewer recorded "not run" that
+#                                     started and then failed (RV10); one that never
+#                                     started (no duration, or 0 in older records) is
+#                                     not a completion and is left out
 #   [t, "gs"|"g"|"s", wait]           a spec gate, another gate, a stop (wait left
 #                                     off when none was recorded)
 # It is built from every completion in the live log, in log order, and is outside
@@ -549,6 +552,13 @@ TIMELINE_NAMES = {"rs": "run.start", "d": "dispatch", "a": "acceptance", "tp": "
                   "f": "finish", "g": "gate", "gs": "gate spec", "s": "stop", "r": "resume", "re": "run.end"}
 TIMELINE_CAP = 2000  # completions kept: the first and last TIMELINE_CAP // 2 past this
 TIMELINE_KIND = "tl"
+NOT_RUN_MARK = "nr"  # the timeline's mark on a not-run second-family dispatch
+SECOND_FAMILY = "second-family"
+
+
+def is_not_run(role, outcome):
+    """Whether a dispatch is a second-family reviewer recorded "not run" (RV10)."""
+    return role == SECOND_FAMILY and isinstance(outcome, str) and outcome.startswith("not run")
 
 
 def _utc_iso(start):
@@ -587,7 +597,11 @@ def timeline_line(events, start=None):
             role = _clean(ev.get("role"), 40)
             entry = [t, code, role if isinstance(role, str) else "?", task]
             d = _num(ev.get("duration"))
-            if d is not None and d >= 0:
+            if is_not_run(ev.get("role"), ev.get("outcome")):
+                if d is None or d <= 0:
+                    continue  # never started: not a completion (RC5.4)
+                entry += [d, NOT_RUN_MARK]
+            elif d is not None and d >= 0:
                 entry.append(d)
         elif name in ("gate", "stop"):
             if name == "gate" and ev.get("which") == "spec":
@@ -1072,6 +1086,8 @@ def _render_timeline(l):
             if len(e) > 3 and e[3]:
                 row += " task=%s" % e[3]
             row += " duration=%s" % (_secs(e[4]) if len(e) > 4 else "not recorded")
+            if len(e) > 5 and e[5] == NOT_RUN_MARK:
+                row += " not run"
         elif code in ("g", "gs", "s") and len(e) > 2:
             row += " wait=%s" % _secs(e[2])
         out.append(row)
@@ -1289,7 +1305,7 @@ def _hash_any(value, h):
 
 def _strip_timeline(line):
     """The timeline under either strip option (RC6.4): times, codes, roles, task
-    numbers and durations only. The start timestamp goes (the run id carries
+    numbers, durations and the not-run mark only. The start timestamp goes (the run id carries
     the date); anything else becomes "x"."""
     num = lambda v: _count(v, None, False)  # noqa: E731
     out = {"k": TIMELINE_KIND}
@@ -1304,6 +1320,8 @@ def _strip_timeline(line):
         kept = [num(e[0]), code]
         if code == "d":
             kept += [e[2] if e[2:3] and e[2] in ROLES else "x"] + [num(v) for v in e[3:5]]
+            if len(e) > 5 and e[5] == NOT_RUN_MARK and len(kept) == 5:
+                kept.append(NOT_RUN_MARK)
         elif code in ("g", "gs", "s"):
             kept += [num(v) for v in e[2:3]]
         entries.append(kept)

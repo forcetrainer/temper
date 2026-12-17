@@ -8,8 +8,10 @@ check each against the allowlist, so a new token can't silently vanish.
 
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -190,6 +192,33 @@ class AmendedBlobLookupTests(unittest.TestCase):
                 fh.write("here\n")
             self.assertEqual(temper_record.amended_blob(self.RUN, "spec.md", cwd=repo), self._hash(repo))
             self.assertEqual(temper_record.amended_blob(self.RUN, "missing.md", cwd=repo), temper_record.NULL_BLOB)
+
+
+class StartFileTests(unittest.TestCase):
+    """read_start and _elapsed read a run folder's `start` file through one parser."""
+
+    def folder(self, text=None):
+        d = tempfile.mkdtemp(prefix="temper-start-")
+        self.addCleanup(shutil.rmtree, d, True)
+        if text is not None:
+            with open(os.path.join(d, "start"), "w", encoding="utf-8") as fh:
+                fh.write(text)
+        return d
+
+    def test_a_readable_start_gives_seconds_since_it(self):
+        d = self.folder("1700000000.250\n")
+        self.assertEqual(temper_record.read_start(d), 1700000000.25)
+        self.assertEqual(temper_record._elapsed(d, now=1700000005.5), 5.25)
+        self.assertEqual(temper_record._elapsed(d, now=1600000000), 0.0)  # never negative
+
+    def test_a_missing_corrupt_or_non_finite_start_is_refused_by_both(self):
+        for text in (None, "", "yesterday", "nan", "inf"):
+            with self.subTest(text=text):
+                d = self.folder(text)
+                self.assertIsNone(temper_record.read_start(d))
+                with self.assertRaises(temper_record.RecordError) as cm:
+                    temper_record._elapsed(d, now=1700000000)
+                self.assertIn("temper_record.py new", str(cm.exception))
 
 
 if __name__ == "__main__":
