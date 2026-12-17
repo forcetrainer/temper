@@ -116,4 +116,4 @@ The limits on task, spec and plan reviews (BU4, RV5, RV6) are separate and uncha
 
 ## RV10. Second-family reviewer
 
-Optional. Configured as a command that takes the diff and specs and returns a verdict in the schema. Probed at preflight. Off unless configured and responding; its absence is recorded as "not run", never as a pass. With no health command configured, preflight reports it as "found, not checked" ([harness](harness.md) HA5).
+Optional. Configured as a command that takes the diff and specs and returns a verdict in the schema. Probed at preflight. Off unless configured and responding; its absence is recorded as "not run", never as a pass. A reviewer that never started (not configured, no response at preflight, an empty or unparsable command, or a command that could not be started) is recorded with no `duration`; one that started and then failed (timeout, non-zero exit, no output or an invalid verdict) records the time it ran as `duration`. Either way the audit never counts it as an agent lap ([records](records.md) RC8.2). With no health command configured, preflight reports it as "found, not checked" ([harness](harness.md) HA5).

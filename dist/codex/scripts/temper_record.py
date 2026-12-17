@@ -279,10 +279,8 @@ def new_run(slug, cwd=None, now=None):
 
 
 def _elapsed(path, now=None):
-    try:
-        with open(os.path.join(path, "start"), encoding="utf-8") as fh:
-            start = float(fh.read().strip())
-    except (OSError, ValueError):
+    start = read_start(path)
+    if start is None:
         raise RecordError("run folder %s has no readable 'start' file; create runs with `temper_record.py new <slug>`" % path)
     return round(max(0.0, (time.time() if now is None else now) - start), 3)
 
@@ -431,11 +429,12 @@ def append_event(run_id, event, cwd=None, now=None):
 #   run  header: run facts and totals        t    one per task (0 = run level)
 #   f    one per finding per verdict         e    one per question, playback,
 #   gate, stop, alert, ruling, plan.amend, spec.change, defer, blocker,
-#   escalate, redirect.
+#   escalate, redirect.                     tl   the timeline: every completion
 # Defaults are omitted; times are seconds from run start. Nothing from the live
 # log is trusted for size: strings are clipped, lists are capped, and the whole
-# record is held under MAX_COMPACT_BYTES (lowest-priority lines are dropped and
-# counted in the header's "dropped").
+# record but the timeline is held under MAX_COMPACT_BYTES (lowest-priority lines
+# are dropped and counted in the header's "dropped"); the timeline has its own
+# cap, TIMELINE_CAP completions.
 
 MAX_COMPACT_BYTES = 15000
 TRUNC_RESERVE = 300
@@ -530,8 +529,112 @@ def _dumps(obj):
     return json.dumps(obj, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 
-def compact_events(events, run_id, skipped=0):
-    """Turn live-log events into compact lines (a list of dicts), within budget."""
+# The timeline line (RC5.4): {"k":"tl","start":<UTC ISO 8601>,"c":[entry, ...]}, with
+# "cut":<n> when the cap dropped n completions from the middle. Each entry is a list:
+#   [t, code]                         most completions
+#   [t, "d", role, task, duration]    a dispatch (task 0 = run level; duration left
+#                                     off when the harness reported none)
+#   [t, "d", "second-family", task, duration, "nr"]
+#                                     a second-family reviewer recorded "not run" that
+#                                     started and then failed (RV10); one that never
+#                                     started (no duration, or 0 in older records) is
+#                                     not a completion and is left out
+#   [t, "gs"|"g"|"s", wait]           a spec gate, another gate, a stop (wait left
+#                                     off when none was recorded)
+# It is built from every completion in the live log, in log order, and is outside
+# the size budget: it is never shed and never counted against MAX_COMPACT_BYTES.
+TIMELINE_CODES = {
+    "run.start": "rs", "dispatch": "d", "acceptance": "a", "tamper": "tp", "commit": "c",
+    "finish": "f", "gate": "g", "stop": "s", "resume": "r", "run.end": "re",
+}
+SPEC_GATE_CODE = "gs"  # a gate with which "spec": the audit's approval point (RC8.2)
+TIMELINE_NAMES = {"rs": "run.start", "d": "dispatch", "a": "acceptance", "tp": "tamper", "c": "commit",
+                  "f": "finish", "g": "gate", "gs": "gate spec", "s": "stop", "r": "resume", "re": "run.end"}
+TIMELINE_CAP = 2000  # completions kept: the first and last TIMELINE_CAP // 2 past this
+TIMELINE_KIND = "tl"
+NOT_RUN_MARK = "nr"  # the timeline's mark on a not-run second-family dispatch
+SECOND_FAMILY = "second-family"
+
+
+def is_not_run(role, outcome):
+    """Whether a dispatch is a second-family reviewer recorded "not run" (RV10)."""
+    return role == SECOND_FAMILY and isinstance(outcome, str) and outcome.startswith("not run")
+
+
+def _utc_iso(start):
+    """The run's start (epoch seconds) as UTC ISO 8601, or None."""
+    n = _num(start) if start is not None else None
+    if n is None or n < 0:
+        return None
+    try:
+        return datetime.datetime.fromtimestamp(n, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def read_start(path):
+    """The epoch seconds in a run folder's `start` file, or None when it can't be read."""
+    try:
+        with open(os.path.join(path, "start"), encoding="utf-8") as fh:
+            value = float(fh.read().strip())
+    except (OSError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def timeline_line(events, start=None):
+    """The timeline line (RC5.4) from parsed live-log events."""
+    entries = []
+    for ev in events:
+        name = ev.get("ev")
+        code = TIMELINE_CODES.get(name)
+        t = _num(ev.get("t"))
+        if code is None or t is None or t < 0:
+            continue
+        if name == "dispatch":
+            task = ev.get("task")
+            task = task if isinstance(task, int) and not isinstance(task, bool) and task >= 1 else 0
+            role = _clean(ev.get("role"), 40)
+            entry = [t, code, role if isinstance(role, str) else "?", task]
+            d = _num(ev.get("duration"))
+            if is_not_run(ev.get("role"), ev.get("outcome")):
+                if d is None or d <= 0:
+                    continue  # never started: not a completion (RC5.4)
+                entry += [d, NOT_RUN_MARK]
+            elif d is not None and d >= 0:
+                entry.append(d)
+        elif name in ("gate", "stop"):
+            if name == "gate" and ev.get("which") == "spec":
+                code = SPEC_GATE_CODE
+            entry = [t, code]
+            w = _num(ev.get("wait"))
+            if w is not None and w >= 0:
+                entry.append(w)
+        else:
+            entry = [t, code]
+        entries.append(entry)
+    line = {"k": TIMELINE_KIND}
+    iso = _utc_iso(start)
+    if iso:
+        line["start"] = iso
+    if len(entries) > TIMELINE_CAP:
+        half = TIMELINE_CAP // 2
+        line["cut"] = len(entries) - TIMELINE_CAP
+        entries = entries[:half] + entries[-half:]
+    line["c"] = entries
+    return line
+
+
+def _record_bytes(lines):
+    """Bytes the record counts against MAX_COMPACT_BYTES: every line but the timeline."""
+    return sum(len(_dumps(l).encode("utf-8")) + 1 for l in lines if l.get("k") != TIMELINE_KIND)
+
+
+def compact_events(events, run_id, skipped=0, start=None):
+    """Turn live-log events into compact lines (a list of dicts), within budget.
+
+    `start` is the run's start in epoch seconds (the run folder's `start` file),
+    written to the timeline line as a UTC timestamp."""
     events = [e for e in events if isinstance(e, dict) and isinstance(e.get("ev"), str)]
     header = {"k": "run", "v": SCHEMA_VERSION, "run": _clip(str(run_id), 80)}
     if skipped:
@@ -701,6 +804,11 @@ def compact_events(events, run_id, skipped=0):
             row["a"] = attempts[:CAP_ATTEMPTS]
             if len(attempts) > CAP_ATTEMPTS:
                 row["a_n"] = len(attempts)
+                # not-run laps are counted over every attempt, before the cap trims them,
+                # so the audit can leave all of them out of the lap count (RC8.2)
+                nr = len([a for a in attempts if is_not_run(a.get("r"), a.get("y"))])
+                if nr:
+                    row["nr_n"] = nr
         if row.get("acc"):
             row["retry"] = row["acc"]
         row.pop("acc", None)
@@ -714,7 +822,11 @@ def compact_events(events, run_id, skipped=0):
             row["tamper"] = tamper[:CAP_TAMPER]
         task_lines.append(row)
 
-    return _fit_budget(header, task_lines, findings, others)
+    lines = _fit_budget(header, task_lines, findings, others)
+    # RC5 order: header, tasks, findings, the timeline, then one-line events.
+    at = len(lines) - len([l for l in lines if l.get("k") == "e"])
+    lines.insert(at, timeline_line(events, start))
+    return lines
 
 
 PROTECTED = ("ruling", "alert", "defer", "stop", "blocker")  # blockers: a later run on the PR lists them again
@@ -853,9 +965,9 @@ def compact_run(run_id, cwd=None):
                 break
             chunks.append(chunk)
         events, bad = _parse_jsonl(b"".join(chunks).decode("utf-8", errors="replace").splitlines())
-        lines = compact_events(events, run_id, skipped=bad)
+        lines = compact_events(events, run_id, skipped=bad, start=read_start(path))
         text = "".join(_dumps(l) + "\n" for l in lines)
-        if len(text.encode("utf-8")) > MAX_COMPACT_BYTES:
+        if _record_bytes(lines) > MAX_COMPACT_BYTES:  # the timeline is outside the budget (RC5.4)
             raise RecordError("compact record for %s exceeds %d bytes; report this as a temper bug (live.jsonl kept)" % (run_id, MAX_COMPACT_BYTES))
         try:
             _write_atomic(out, text)
@@ -946,6 +1058,8 @@ def render_lines(lines):
             if SUMMARY_KEY in l:
                 row += " :: %s" % l[SUMMARY_KEY]
             out.append(row)
+        elif k == TIMELINE_KIND:
+            out.extend(_render_timeline(l))
         elif k == "e":
             row = "  %s t=%s" % (l.get("ev"), l.get("t", "?"))
             if l.get("task"):
@@ -954,6 +1068,34 @@ def render_lines(lines):
                 if key not in ("k", "ev", "t", "task"):
                     row += " %s=%s" % (key, v)
             out.append(row)
+    return out
+
+
+def _render_timeline(l):
+    """The timeline line as text: the UTC start, then one line per completion."""
+    entries = l.get("c") if isinstance(l.get("c"), list) else []
+    cut = l.get("cut")
+    out = ["Timeline: start %s UTC, %d completion(s)%s" % (
+        l.get("start", "not recorded"), len(entries),
+        ", %s more cut from the middle" % cut if cut else "")]
+    for i, e in enumerate(entries):
+        if cut and i == len(entries) // 2:
+            out.append("  ... %s completion(s) cut ..." % cut)
+        if not isinstance(e, list) or len(e) < 2:
+            out.append("  ?")
+            continue
+        code = e[1]
+        row = "  t=%s %s" % (_secs(e[0]), TIMELINE_NAMES.get(code, code))
+        if code == "d":
+            row += " role=%s" % (e[2] if len(e) > 2 else "?")
+            if len(e) > 3 and e[3]:
+                row += " task=%s" % e[3]
+            row += " duration=%s" % (_secs(e[4]) if len(e) > 4 else "not recorded")
+            if len(e) > 5 and e[5] == NOT_RUN_MARK:
+                row += " not run"
+        elif code in ("g", "gs", "s") and len(e) > 2:
+            row += " wait=%s" % _secs(e[2])
+        out.append(row)
     return out
 
 
@@ -968,7 +1110,7 @@ def _load_target(target, cwd=None):
         return _read_record(out)[0]
     if os.path.exists(live):
         events, bad = _read_jsonl(live)
-        return compact_events(events, target, skipped=bad)
+        return compact_events(events, target, skipped=bad, start=read_start(path))
     raise RecordError("run %s has no run.jsonl or live.jsonl; check the id with `ls .temper/runs`, or pass a record file path" % target)
 
 
@@ -1126,7 +1268,7 @@ KEEP_RULES = {
         "k": _enum("t"), "task": _count, "tier": _enum(*TIERS), "m": _model, "eff": _enum(*EFFORTS),
         "a": _list_of(_dict_of(r=_enum(*ROLES), d=_count, i=_count, o=_count, x=_count, y=_attempt_outcome,
                                n=_count, tr=_enum(*TIERS), m=_model, eff=_enum(*EFFORTS))),
-        "a_n": _count, "retry": _count, "vretry": _count, "env": _count, "commits": _list_of(_sha), "c_n": _count,
+        "a_n": _count, "nr_n": _count, "retry": _count, "vretry": _count, "env": _count, "commits": _list_of(_sha), "c_n": _count,
         "tamper": _list_of(_dict_of(kind=_enum(), paths=_list_of(_path), n=_count)),
         "fin": _flag,
     },
@@ -1166,6 +1308,32 @@ def _hash_any(value, h):
     return value
 
 
+def _strip_timeline(line):
+    """The timeline under either strip option (RC6.4): times, codes, roles, task
+    numbers, durations and the not-run mark only. The start timestamp goes (the run id carries
+    the date); anything else becomes "x"."""
+    num = lambda v: _count(v, None, False)  # noqa: E731
+    out = {"k": TIMELINE_KIND}
+    if "cut" in line:
+        out["cut"] = num(line["cut"])
+    entries = []
+    for e in line.get("c") if isinstance(line.get("c"), list) else []:
+        if not isinstance(e, list) or len(e) < 2:
+            entries.append("x")
+            continue
+        code = e[1] if e[1] in TIMELINE_NAMES else "x"
+        kept = [num(e[0]), code]
+        if code == "d":
+            kept += [e[2] if e[2:3] and e[2] in ROLES else "x"] + [num(v) for v in e[3:5]]
+            if len(e) > 5 and e[5] == NOT_RUN_MARK and len(kept) == 5:
+                kept.append(NOT_RUN_MARK)
+        elif code in ("g", "gs", "s"):
+            kept += [num(v) for v in e[2:3]]
+        entries.append(kept)
+    out["c"] = entries
+    return out
+
+
 def strip_line(line, h, strip_summaries=False, strip_paths=False):
     """A copy of one compact line with free text and/or paths removed. `h` is
     the salted hash function of one export.
@@ -1173,6 +1341,8 @@ def strip_line(line, h, strip_summaries=False, strip_paths=False):
     With strip_summaries the line goes through the KEEP_RULES allowlist (and
     paths are hashed only if strip_paths). With only strip_paths, paths are
     hashed and the slug, base and source are anonymised; the rest is kept."""
+    if isinstance(line, dict) and line.get("k") == TIMELINE_KIND and (strip_summaries or strip_paths):
+        return _strip_timeline(line)
     if strip_summaries:
         rules = KEEP_RULES.get(line.get("k") if isinstance(line, dict) else None)
         if rules is None:

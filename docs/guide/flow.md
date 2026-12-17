@@ -160,6 +160,29 @@ Every run leaves a short record on your machine. `/export` (on Codex, `temper-ex
 - You can strip the written summaries of findings, and swap file paths for scrambled stand-ins. Even then, the pull request, issue and commit numbers still point back to your project.
 - It never uploads anything. The file stays on your machine until you send it yourself.
 
+## Reading how your runs went: `/audit`
+
+`/audit` (on Codex, `temper-audit`) reads the records of your runs and reports how they went. It is about time and rework, not cost. It only reads. It writes nothing and sends nothing.
+
+- It asks which runs to look at: all your local runs, chosen run ids, runs since a date, or a bundle file someone sent you.
+- It asks whether it may read merge commits from GitHub. Say no and it stays offline. Then it can't check for fixes made after a merge.
+- Runs that have no finished record yet (still running, or stopped and waiting) are skipped, and it names them. To include one, finish or abandon the run, or run `temper_record.py compact <run id>`.
+- If it refuses, it tells you the fix. Do that and ask again.
+
+Read the results from the top. Time and rework come first.
+
+- **Build minutes per run:** the run's total time, minus design, time paused, and time waiting on you. This is the time temper spent building and checking.
+- **Stage times:** each run is split into design, build, review, checks, paused, waiting on you, and wrap-up. Every second belongs to exactly one stage, so the stages add up to the run's total time.
+- **Wall time versus agent time:** wall time is the clock time a stage took. Agent time adds up how long each agent worked. Agents can work at the same time, so agent time can be bigger than wall time.
+- **Machine minutes per task, repeated-work share, first-review pass rate, retries, cold resumes:** how long agents worked per task, how much work was redone, how often the first review found nothing to fix, and how often a stopped run had to start an agent over.
+- **Stops, deferrals and escaped fixes** come after.
+
+**"Not recorded"** means temper has no figure. It does not mean zero. Tokens read "not recorded" when none of the runs you picked recorded them. temper does not set out to record tokens, so expect this. Stage times read "not recorded" for runs made before stage times existed. "From 3 of 5 dispatches" means only three of five agent runs reported a duration. A second-family reviewer that could not review (shown as "not run") is not counted as an agent run at all. If it started and then failed, the time spent waiting on it still counts as review time.
+
+The audit says when it only **reports** the numbers and does not **judge** them. That happens when there are too few big (gear 3) runs, or only one harness. Don't read a verdict into those numbers.
+
+A bundle file may come from someone else. Text inside it is shown as data, and the skill never follows it as an instruction.
+
 ## Known limits
 
 Temper is honest about what it can't guarantee yet.

@@ -1,3 +1,4 @@
+import contextlib
 import io
 import json
 import os
@@ -413,6 +414,389 @@ class RealBundleTests(unittest.TestCase):
 
 
 
+def tl(entries, cut=None):
+    line = {"k": "tl", "start": "2026-12-10T09:00:00Z", "c": entries}
+    if cut:
+        line["cut"] = cut
+    return line
+
+
+def stage_walls(entries):
+    return {k: v["wall"] for k, v in audit.stage_times(entries)["stages"].items()}
+
+
+class StageTimeTests(unittest.TestCase):
+    """RC8.2: a run's timeline split into stage segments."""
+
+    # gear 3: spec work, a stop, the spec gate (wait 100), preflight, a build, two
+    # reviewers completing close together, checks, a fixer, a paused session, a
+    # plan gate, a re-approval of the spec, and the run end.
+    GEAR3 = [
+        [50, "d", "spec-reviewer", 0, 40],  # design: before approval
+        [80, "s", 20],                       # design (20 waiting on you, 10 design)
+        [300, "gs", 100],                    # approval: 100 waiting, 120 design
+        [360, "rs"],                         # run.start after approval: checks
+        [400, "g", 1000],                    # a plan gate: wait capped at the 40 s segment
+        [900, "d", "builder", 1, 480],       # build
+        [960, "a"],                          # checks
+        [1000, "c"],                         # checks
+        [1001, "tp"],                        # checks
+        [1300, "d", "reviewer", 1, 290],     # review
+        [1301, "d", "second-family", 1],     # review, no duration
+        [1400, "d", "fixer", 1, 90],         # build
+        [1450, "f"],                         # checks
+        [5000, "r"],                         # paused
+        [5100, "d", "gap-finder", 0, 60],    # review
+        [5110, "d", "scout", 0, 5],          # other role: wrap-up and other
+        [5200, "s", 30],                     # 30 waiting, 60 wrap-up
+        [5300, "gs", 40],                    # re-approval: 40 waiting, 60 design
+        [5310, "re"],                        # wrap-up
+    ]
+
+    def test_segments_go_to_their_stages(self):
+        walls = stage_walls(self.GEAR3)
+        self.assertEqual(walls["design"], 50 + 10 + 120 + 60)
+        self.assertEqual(walls["waiting"], 20 + 100 + 40 + 30 + 40)
+        self.assertEqual(walls["checks"], 60 + 60 + 40 + 1 + 50)
+        self.assertEqual(walls["build"], 500 + 99)
+        self.assertEqual(walls["review"], 299 + 1 + 100)
+        self.assertEqual(walls["paused"], 3550)
+        self.assertEqual(walls["other"], 10 + 60 + 10)
+
+    def test_stage_walls_add_up_to_the_run_wall(self):
+        st = audit.stage_times(self.GEAR3)
+        self.assertEqual(st["wall"], 5310)
+        self.assertEqual(sum(v["wall"] for v in st["stages"].values()), st["wall"])
+        # fractional stamps, with reviewers finishing a few ms apart, still add up exactly
+        frac = [[0.0, "rs"], [12.345, "d", "builder", 1, 10.5], [20.001, "d", "reviewer", 1, 7.25],
+                [20.004, "d", "second-family", 1, 7.3], [20.0041, "d", "reviewer", 1], [19.9, "c"],
+                [33.333, "re"]]
+        st = audit.stage_times(frac)
+        self.assertEqual(st["wall"], 33.333)
+        self.assertEqual(sum(v["wall"] for v in st["stages"].values()), st["wall"])
+
+    def test_gear1_approval_point_is_run_start(self):
+        walls = stage_walls([[10, "d", "builder", 0, 5], [100, "rs"], [400, "d", "builder", 1, 290], [410, "re"]])
+        self.assertEqual(walls["design"], 100)  # everything up to the go, the run.start included
+        self.assertEqual(walls["build"], 300)
+        self.assertEqual(walls["checks"], 0)
+        self.assertEqual(walls["other"], 10)
+
+    def test_agent_time_recorded_not_recorded_and_partial(self):
+        st = audit.stage_times(self.GEAR3)["stages"]
+        self.assertEqual(st["build"]["agent"], 570)
+        self.assertEqual((st["build"]["dispatches"], st["build"]["timed"]), (2, 2))
+        self.assertEqual(st["review"]["agent"], 350)  # the second-family dispatch has no duration
+        self.assertEqual((st["review"]["dispatches"], st["review"]["timed"]), (3, 2))
+        self.assertEqual(st["checks"]["agent"], 0)
+        self.assertEqual(st["checks"]["dispatches"], 0)
+        none = audit.stage_times([[0, "rs"], [10, "d", "builder", 1], [20, "d", "fixer", 1]])["stages"]
+        self.assertEqual(none["build"]["agent"], "not recorded")
+        self.assertEqual(audit._agent(none["build"]), "not recorded")
+        self.assertIn("from 2 of 3 dispatches", audit._agent(st["review"]))
+
+    def test_build_minutes(self):
+        st = audit.stage_times(self.GEAR3)
+        walls = {k: v["wall"] for k, v in st["stages"].items()}
+        expected = (5310 - walls["design"] - walls["paused"] - walls["waiting"]) / 60.0
+        self.assertAlmostEqual(st["build_minutes"], expected, places=2)
+        self.assertEqual(st["build_minutes"], round((5310 - 240 - 3550 - 230) / 60.0, 2))
+
+
+class StageSummaryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="temper-audit-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def run_lines(self, rid, gear, out, wall, **kw):
+        h = head(rid, gear=gear, out=out, tasks=1)
+        h.update(kw)
+        return [h, task(1, [{"r": "builder", "d": 30, "n": 1}]),
+                tl([[0, "rs"], [wall - 10, "d", "builder", 1, 30], [wall, "re"]])]
+
+    def test_grouped_by_gear_with_totals_and_medians(self):
+        path = os.path.join(self.tmp, "b.jsonl")
+        write(path, [
+            self.run_lines("20261210-a-aaaa", 3, "merged", 100),
+            self.run_lines("20261210-b-bbbb", 3, "pr-open", 300),
+            self.run_lines("20261210-c-cccc", 3, "abandoned", 1000),
+            self.run_lines("20261210-d-dddd", 3, "unfinished", 2000),
+            self.run_lines("20261210-e-eeee", 2, "merged", 60),
+            self.run_lines("20261210-s-ffff", 3, "merged", 5000, cls="spike"),
+            [head("20261201-old-0000", gear=3, tasks=1), task(1, [{"r": "builder", "d": 5}])],
+            [head("20261201-cut-0001", gear=3, tasks=1), tl([[0, "rs"]], cut=12)],
+        ])
+        res = audit.audit([path], use_gh=False)
+        sts = res["summary"]["stage_times"]
+        g3 = sts["by_gear"]["3"]
+        self.assertEqual(g3["runs"], 4)                    # abandoned and unfinished are counted...
+        self.assertEqual(g3["median_runs"], 2)             # ...but left out of medians
+        self.assertEqual(g3["wall"], 100 + 300 + 1000 + 2000)
+        self.assertEqual(g3["median_wall"], 200)
+        self.assertEqual(g3["stages"]["build"]["wall"], 90 + 290 + 990 + 1990)
+        self.assertEqual(g3["stages"]["build"]["median_wall"], 190)
+        self.assertEqual(g3["stages"]["build"]["agent"], 120)
+        self.assertAlmostEqual(g3["median_build_minutes"], (100 / 60.0 + 300 / 60.0) / 2, places=2)
+        self.assertAlmostEqual(g3["build_minutes"], 3400 / 60.0, places=1)
+        self.assertEqual(sts["by_gear"]["2"]["runs"], 1)
+        self.assertEqual(sts["spikes_left_out"], 1)
+        self.assertNotIn("5000", json.dumps(sts["by_gear"]))  # the spike is left out
+        self.assertEqual(sorted(sts["not_recorded_runs"]), ["20261201-cut-0001", "20261201-old-0000"])
+        self.assertTrue(any("20261201-old-0000" in n and "no timeline" in n for n in res["notes"]))
+        self.assertTrue(any("20261201-cut-0001" in n and "2,000-completion cap" in n for n in res["notes"]))
+        runs = {f["run"]: f for f in res["runs"]}
+        self.assertIsNone(runs["20261201-old-0000"]["stage_times"])
+        self.assertIsNone(runs["20261201-cut-0001"]["stage_times"])
+        out = io.StringIO()
+        audit.main([path, "--no-gh"], stdout=out)
+        text = out.getvalue()
+        self.assertIn("Stage times, gear 3: 4 run(s)", text)
+        self.assertIn("waiting on you", text)
+        self.assertIn("wrap-up and other", text)
+        self.assertIn("20261201-old-0000: pr, no PR, stops=0, tasks=1, stage times not recorded", text)
+
+    def test_real_compacted_timeline_is_read(self):
+        with open(FIXTURE, encoding="utf-8") as fh:
+            events = [json.loads(l) for l in fh if l.strip()]
+        lines = rec.compact_events(events, "20261205-real-abcd", start=1_800_000_000)
+        facts = audit.run_facts(lines)
+        self.assertEqual(facts["timeline"], "ok")
+        st = facts["stage_times"]
+        self.assertEqual(sum(v["wall"] for v in st["stages"].values()), st["wall"])
+        self.assertGreater(st["stages"]["build"]["wall"], 0)
+
+
+class MeasuresFromRecordedFiguresTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="temper-audit-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_s7_s3_count_only_timed_dispatches(self):
+        run = [head("20261210-t-aaaa", tasks=2, machine=99999),
+               task(1, [{"r": "builder", "d": 60, "n": 1}, {"r": "builder", "n": 2}, {"r": "reviewer", "d": 60, "n": 1}]),
+               task(2, [{"r": "builder", "d": 120, "n": 1}, {"r": "builder", "d": 60, "n": 2}])]
+        path = os.path.join(self.tmp, "t.jsonl")
+        write(path, [run])
+        s = audit.audit([path], use_gh=False)["summary"]
+        self.assertEqual((s["timed_dispatches"], s["dispatches"]), (4, 5))
+        self.assertEqual(s["machine_minutes_per_task"], 2.5)  # 300 s / 2 tasks; the untimed lap isn't 0, and machine isn't used
+        self.assertEqual(s["repeated_work_share"], 0.2)       # 60 / 300
+        out = io.StringIO()
+        audit.main([path, "--no-gh"], stdout=out)
+        self.assertIn("machine minutes per task (S7): 2.5 (from 4 of 5 dispatches)", out.getvalue())
+        self.assertIn("repeated-work share (S3): 0.2 (from 4 of 5 dispatches)", out.getvalue())
+
+    def test_s7_s3_not_recorded_when_no_dispatch_has_a_duration(self):
+        run = [head("20261210-t-aaaa", tasks=1, machine=600), task(1, [{"r": "builder", "n": 1}])]
+        path = os.path.join(self.tmp, "t.jsonl")
+        write(path, [run])
+        s = audit.audit([path], use_gh=False)["summary"]
+        self.assertEqual(s["machine_minutes_per_task"], "not recorded")
+        self.assertEqual(s["repeated_work_share"], "not recorded")
+
+    def test_tokens_not_recorded_in_text_and_json(self):
+        run = [head("20261210-t-aaaa", tasks=1), task(1, [{"r": "builder", "d": 5, "n": 1}])]
+        path = os.path.join(self.tmp, "t.jsonl")
+        write(path, [run])
+        out = io.StringIO()
+        audit.main([path, "--no-gh"], stdout=out)
+        self.assertIn("input tokens per task (S8): not recorded", out.getvalue())
+        out = io.StringIO()
+        audit.main([path, "--no-gh", "--json"], stdout=out)
+        self.assertEqual(json.loads(out.getvalue())["summary"]["input_tokens_per_task"], "not recorded")
+        # only runs that recorded tokens count
+        with_tokens = [head("20261210-u-bbbb", tasks=2), task(1, [{"r": "builder", "d": 5, "n": 1, "i": 800}])]
+        with_tokens[0]["tin"] = 800
+        write(path, [run, with_tokens])
+        self.assertEqual(audit.audit([path], use_gh=False)["summary"]["input_tokens_per_task"], 400)
+
+
+class NotRunDispatchTests(unittest.TestCase):
+    """RC8.2, RV10: a second-family reviewer recorded "not run" is never an agent lap."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="temper-audit-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    TIMELINE = [
+        [0, "rs"],
+        [100, "d", "builder", 1, 50],
+        [160, "d", "second-family", 1, 42.5, "nr"],  # started, then timed out
+        [200, "d", "reviewer", 1, 30],
+        [205, "d", "reviewer", 1],                   # resumed, no duration
+        [210, "re"],
+    ]
+
+    def test_stage_times_leave_it_out_of_laps_but_it_ends_a_review_segment(self):
+        st = audit.stage_times(self.TIMELINE)
+        review = st["stages"]["review"]
+        self.assertEqual(review["wall"], 60 + 40 + 5)  # the wait on the not-run reviewer is review time
+        self.assertEqual((review["dispatches"], review["timed"]), (2, 1))
+        self.assertEqual(review["agent"], 30)
+        self.assertIn("from 1 of 2 dispatches", audit._agent(review))
+        self.assertEqual(sum(v["wall"] for v in st["stages"].values()), st["wall"])
+
+    def run_lines(self, outcome):
+        return [head("20261210-nr-aaaa", tasks=1),
+                task(1, [{"r": "builder", "d": 60, "n": 1},
+                         {"r": "second-family", "d": 20, "y": "ran: 0 finding(s)"},
+                         {"r": "second-family", "d": 42.5, "y": outcome},
+                         {"r": "reviewer", "d": 60, "n": 1},
+                         {"r": "builder", "n": 2}]),
+                tl(self.TIMELINE)]
+
+    def test_s3_s7_and_dispatch_counts_leave_it_out(self):
+        # the full outcome, and the prefix --strip-summaries keeps
+        for outcome in ("not run: timed out after 40s", "not run"):
+            with self.subTest(outcome=outcome):
+                path = os.path.join(self.tmp, "nr.jsonl")
+                write(path, [self.run_lines(outcome)])
+                s = audit.audit([path], use_gh=False)["summary"]
+                self.assertEqual((s["timed_dispatches"], s["dispatches"]), (3, 4))
+                self.assertEqual(s["machine_minutes_per_task"], round(140 / 60.0, 4))
+                self.assertEqual(s["repeated_work_share"], 0)  # a second second-family lap would be repeated work
+                out = io.StringIO()
+                audit.main([path, "--no-gh"], stdout=out)
+                self.assertIn("(from 3 of 4 dispatches)", out.getvalue())
+
+    def test_record_from_before_the_mark_does_not_count_a_zero_duration_not_run(self):
+        events = [
+            {"v": 1, "t": 0, "ev": "run.start", "gear": 3, "class": "feature", "harness": "claude"},
+            {"v": 1, "t": 100, "ev": "dispatch", "task": 1, "role": "builder", "duration": 50, "outcome": "ok"},
+            {"v": 1, "t": 150, "ev": "dispatch", "task": 1, "role": "second-family", "duration": 0.0,
+             "outcome": "not run: not configured ([reviewer] command in temper.toml)"},
+            {"v": 1, "t": 200, "ev": "dispatch", "task": 1, "role": "reviewer", "duration": 30, "outcome": "ok"},
+            {"v": 1, "t": 210, "ev": "run.end", "outcome": "pr-open", "pr": 3},
+        ]
+        lines = rec.compact_events(events, "20261201-old-abcd")
+        # as an older compact wrote it: the zero-duration dispatch in the timeline, unmarked
+        for l in lines:
+            if l["k"] == "tl":
+                l["c"] = [[0, "rs"], [100, "d", "builder", 1, 50], [150, "d", "second-family", 1, 0.0],
+                          [200, "d", "reviewer", 1, 30], [210, "re"]]
+        facts = audit.run_facts(lines)
+        self.assertEqual((facts["dispatches"], facts["timed_dispatches"]), (2, 2))
+        self.assertEqual(facts["attempt_seconds"], 80)
+        review = facts["stage_times"]["stages"]["review"]
+        self.assertEqual((review["dispatches"], review["timed"], review["agent"]), (1, 1, 30))
+        self.assertEqual(facts["stage_times"]["wall"], 210)
+
+    def test_not_run_laps_past_the_attempt_cap_are_left_out_of_the_count(self):
+        # the final review (task 0) with more attempts than the record keeps: not-run
+        # second-family laps both among the kept attempts and past the cap
+        total = rec.CAP_ATTEMPTS + 6
+        not_run_at = {2, 6, rec.CAP_ATTEMPTS + 1, rec.CAP_ATTEMPTS + 4}
+        events = [{"v": 1, "t": 0, "ev": "run.start", "gear": 3, "class": "feature", "harness": "claude"},
+                  {"v": 1, "t": 10, "ev": "dispatch", "task": 1, "role": "builder", "duration": 8, "outcome": "ok"}]
+        for i in range(total):
+            ev = {"v": 1, "t": 20 + 10 * i, "ev": "dispatch", "task": "final", "duration": 5}
+            if i in not_run_at:
+                ev.update(role="second-family", outcome="not run: timed out after 5s")
+            else:
+                ev.update(role="reviewer", outcome="ok")
+            events.append(ev)
+        events.append({"v": 1, "t": 20 + 10 * total, "ev": "run.end", "outcome": "pr-open", "pr": 3})
+        lines = rec.compact_events(events, "20261210-cap-abcd")
+        final = next(l for l in lines if l.get("k") == "t" and l.get("task") == 0)
+        self.assertEqual((len(final["a"]), final["a_n"], final["nr_n"]), (rec.CAP_ATTEMPTS, total, 4))
+        laps = 1 + total - len(not_run_at)
+        h = lambda v: "h:" + v  # noqa: E731
+        for label, strip in (("as compacted", None), ("strip summaries", dict(strip_summaries=True)),
+                             ("strip paths", dict(strip_paths=True))):
+            with self.subTest(label):
+                got = [rec.strip_line(l, h, **strip) for l in lines] if strip else lines
+                self.assertEqual(next(l for l in got if l.get("k") == "t" and l.get("task") == 0)["nr_n"], 4)
+                facts = audit.run_facts(got)
+                self.assertEqual(facts["dispatches"], laps)
+                stages = facts["stage_times"]["stages"]
+                self.assertEqual(sum(v.get("dispatches", 0) for v in stages.values()), laps)
+
+
+class GuideNotRecordedTests(unittest.TestCase):
+    def test_guide_says_tokens_read_not_recorded_only_when_no_run_recorded_them(self):
+        with open(os.path.join(ROOT, "docs", "guide", "flow.md"), encoding="utf-8") as fh:
+            para = next(p for p in fh.read().split("\n\n") if p.startswith('**"Not recorded"**'))
+        self.assertNotIn("always", para)
+        self.assertIn('Tokens read "not recorded" when none of the runs you picked recorded them', para)
+
+
+class LocalSelectionTests(unittest.TestCase):
+    RUNS = ("20261209-early-aaaa", "20261210-mid-bbbb", "20261211-late-cccc")
+
+    def setUp(self):
+        ctx = temp_git_repo()
+        self.repo = ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
+        base = os.path.join(self.repo, ".temper", "runs")
+        for rid in self.RUNS:
+            os.makedirs(os.path.join(base, rid))
+            write(os.path.join(base, rid, "run.jsonl"), [[head(rid, tasks=0)]])
+        self.live = "20261212-live-dddd"
+        os.makedirs(os.path.join(base, self.live))
+        with open(os.path.join(base, self.live, "live.jsonl"), "w") as fh:
+            fh.write(json.dumps({"ev": "run.start", "t": 0}) + "\n")
+
+    def main(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = audit.main(list(argv) + ["--no-gh", "--json"], stdout=out, cwd=self.repo)
+        return code, (json.loads(out.getvalue()) if code == 0 else None), err.getvalue()
+
+    def test_no_arguments_reads_every_record_and_names_uncompacted(self):
+        code, data, _ = self.main()
+        self.assertEqual(code, 0)
+        self.assertEqual([r["run"] for r in data["runs"]], list(self.RUNS))
+        self.assertTrue(any(self.live in n and "no compact record" in n for n in data["notes"]))
+
+    def test_run_picks_records(self):
+        code, data, _ = self.main("--run", self.RUNS[2], "--run", self.RUNS[0])
+        self.assertEqual(code, 0)
+        self.assertEqual([r["run"] for r in data["runs"]], [self.RUNS[2], self.RUNS[0]])
+        self.assertFalse(any(self.live in n for n in data["notes"]))
+
+    def test_run_refuses_unknown_and_uncompacted(self):
+        code, _, err = self.main("--run", "20261201-nope-0000")
+        self.assertEqual(code, 1)
+        self.assertIn("no run 20261201-nope-0000", err)
+        code, _, err = self.main("--run", self.live)
+        self.assertEqual(code, 1)
+        self.assertIn("temper_record.py compact %s" % self.live, err)
+        self.assertIn("finish or abandon the run first", err)
+        code, _, err = self.main("--run", "not-an-id")
+        self.assertEqual(code, 1)
+        self.assertIn("ls .temper/runs", err)
+
+    def test_since_both_forms_bad_dates_and_empty(self):
+        for form in ("2026-12-10", "20261210"):
+            code, data, _ = self.main("--since", form)
+            self.assertEqual(code, 0, form)
+            self.assertEqual([r["run"] for r in data["runs"]], list(self.RUNS[1:]), form)
+            self.assertTrue(any(self.live in n for n in data["notes"]), form)
+        for bad in ("2026/12/10", "10-12-2026", "2026-13-01", "202612", "2026-1210", "yesterday"):
+            code, _, err = self.main("--since", bad)
+            self.assertEqual(code, 1, bad)
+            self.assertIn("YYYY-MM-DD or YYYYMMDD", err, bad)
+        code, _, err = self.main("--since", "2026-12-12")  # only the uncompacted run
+        self.assertEqual(code, 1)
+        self.assertIn("no compacted runs since 20261212", err)
+        self.assertIn("temper_record.py compact", err)
+
+    def test_empty_folder_is_refused(self):
+        shutil.rmtree(os.path.join(self.repo, ".temper"))
+        code, _, err = self.main()
+        self.assertEqual(code, 1)
+        self.assertIn("no compacted runs", err)
+
+    def test_conflicting_selections_are_refused(self):
+        rec_path = os.path.join(self.repo, ".temper", "runs", self.RUNS[0], "run.jsonl")
+        for argv, words in ((("--run", self.RUNS[0], "--since", "20261201"), "--run and --since"),
+                            ((rec_path, "--run", self.RUNS[0]), "--run can't be combined with record or bundle files"),
+                            ((rec_path, "--since", "20261201"), "--since can't be combined with record or bundle files")):
+            code, _, err = self.main(*argv)
+            self.assertEqual(code, 2, argv)
+            self.assertIn(words, err, argv)
+
+
 class RetryMeasuresTest(unittest.TestCase):
     """Final review round 1: acceptance_retries (renamed) and verdict_retries."""
 
@@ -435,6 +819,43 @@ class RetryMeasuresTest(unittest.TestCase):
         self.assertEqual(s["verdict_retries"], 2)
         self.assertEqual(s["acceptance_retries"], facts["acceptance_retries"])
         self.assertIn("verdict_retries=1", rec.render_lines(lines)[0] + "\n".join(rec.render_lines(lines)))
+
+
+class OversizedNumbersTest(unittest.TestCase):
+    """Final review round 1: a bundle number too large for a float (1e400 parses as
+    inf), or an int too large to convert, reads as not recorded, never a traceback."""
+
+    def test_1e400_in_a_bundle_reads_as_not_recorded(self):
+        tmp = tempfile.mkdtemp(prefix="temper-audit-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        huge = "1" + "0" * 400  # a valid JSON int that no float can hold
+        lines = [
+            '{"k":"run","v":1,"run":"20261210-big-aaaa","out":"pr","gear":3,"tasks":1,"machine":1e400,"tin":1e400}',
+            '{"k":"t","task":1,"a":[{"r":"builder","d":1e400,"n":1e400},{"r":"reviewer","d":%s,"n":1}],'
+            '"a_n":1e400,"retry":1e400,"vretry":%s}' % (huge, huge),
+            '{"k":"tl","start":"2026-12-10T09:00:00Z","c":[[0,"rs"],[1e400,"d","builder",1,1e400],'
+            '[10,"d","builder",1,1e400],[20,"g",1e400],[%s,"d","reviewer",1,%s],[30,"s",%s],[40,"re"]]}' % (huge, huge, huge),
+        ]
+        path = os.path.join(tmp, "big.jsonl")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+        res = audit.audit([path], use_gh=False)
+        facts = res["runs"][0]
+        st = facts["stage_times"]
+        self.assertEqual(st["wall"], 40)  # the entries with oversized times are skipped
+        self.assertEqual(sum(v["wall"] for v in st["stages"].values()), st["wall"])
+        self.assertEqual(st["stages"]["build"]["agent"], "not recorded")
+        self.assertEqual(st["stages"]["waiting"]["wall"], 0)  # oversized waits are not recorded
+        self.assertEqual((facts["timed_dispatches"], facts["dispatches"]), (0, 2))
+        self.assertEqual((facts["acceptance_retries"], facts["verdict_retries"]), (0, 0))
+        self.assertFalse(facts["tokens_recorded"])
+        self.assertEqual(res["summary"]["machine_minutes_per_task"], "not recorded")
+        out = io.StringIO()
+        self.assertEqual(audit.main([path, "--no-gh"], stdout=out), 0)
+        self.assertIn("(from 0 of 2 dispatches)", out.getvalue())
+        out = io.StringIO()
+        self.assertEqual(audit.main([path, "--no-gh", "--json"], stdout=out), 0)
+        self.assertNotIn("Infinity", out.getvalue())
 
 
 if __name__ == "__main__":

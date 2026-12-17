@@ -4,7 +4,10 @@
 - **Alert:** an urgent message to the user about something only a human can act on (rotate a leaked credential, say). The run keeps working.
 - **Approval class:** a kind of change the project wants flagged at the PR (e.g. migrations, CI files, new dependencies). Declared in the security file and read from the base branch.
 - **As built:** a spec section describing existing behaviour, taken from the code. It's descriptive, not approved: reviewers use it as context, not rules.
+- **Agent time / wall time:** in the audit, agent time is how long agents worked (their reported durations); wall time is clock time. A stage's wall time includes tests, commits and coordination; parallel agents can make agent time the larger.
+- **Audit (of runs):** `/temper:audit`, which reports temper's success measures from run records. Not the dependency audit a final review runs on package-file changes.
 - **Blocker:** a defect that matters, still open at a task's review cap, after a non-converging acceptance loop, or when the user chose to ship with it open. It leads the PR.
+- **Bundle:** one file of compact run records made by `/temper:export`, for sending to someone.
 - **Deferral:** a defect that matters, deliberately left for later and filed as an issue. Only allowed in older code outside the plan's area.
 - **Evidence (of a finding):** file, line, a snippet quoted from the file on disk or from lines the change removed, and the trigger (the input or situation that makes it go wrong).
 - **Finish line:** a change's two lists, Must do and May miss, approved at gate 1. Reviewers work from them.

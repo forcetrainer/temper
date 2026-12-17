@@ -11,6 +11,7 @@ description = "A lighter agent workflow for Claude Code and Codex: from request 
 invoke_prefix = "/temper:"
 setup_cmd = 'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_setup.py"'
 export_cmd = 'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_record.py" export'
+audit_cmd = 'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_audit.py"'
 path_intro = ""
 build_path_intro = ""
 run_cmd = 'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/temper_run.py"'
@@ -29,6 +30,7 @@ dispatch_how = 'Start an agent with the Agent tool, subagent type `temper:<agent
 [claude-code.skills]
 setup = "setup"
 export = "export"
+audit = "audit"
 temper = "temper"
 # Skills whose names differ per harness go here (dir = name), e.g.
 # setup = "setup" (Claude Code), setup = "temper-setup" (Codex). Each key must
@@ -48,6 +50,7 @@ write = "Write"
 invoke_prefix = "$"
 setup_cmd = 'python3 "$SKILL_DIR/../../scripts/temper_setup.py"'
 export_cmd = 'python3 "$SKILL_DIR/../../scripts/temper_record.py" export'
+audit_cmd = 'python3 "$SKILL_DIR/../../scripts/temper_audit.py"'
 path_intro = "Let SKILL_DIR be the folder containing this SKILL.md."
 build_path_intro = "Let SKILL_DIR be the folder containing this file (the temper skill's folder, beside its SKILL.md)."
 run_cmd = 'python3 "$SKILL_DIR/../../scripts/temper_run.py"'
@@ -66,6 +69,7 @@ dispatch_how = 'Spawn a subagent by its name from `.codex/agents/` (for example 
 [codex.skills]
 setup = "temper-setup"
 export = "temper-export"
+audit = "temper-audit"
 temper = "temper"
 
 [codex.tools]
