@@ -10,7 +10,7 @@
         "source": "git-subdir",
         "url": "https://github.com/forcetrainer/temper.git",
         "path": "dist/codex",
-        "ref": "v0.5.0"
+        "ref": "v0.6.0"
       },
       "policy": {
         "installation": "AVAILABLE",
