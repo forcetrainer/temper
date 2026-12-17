@@ -432,6 +432,27 @@ def _pinned_plan(repo, run_id, plan):
     return temper_run._pin_path(st)
 
 
+def write_brief(out, text, repo=None):
+    """Write a brief to `out`, making its folder (a run's brief folder, from
+    `temper_record.py where`) first. A refused write names the folder and its fix."""
+    out = os.path.abspath(out)
+    try:
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write(text)
+    except OSError as exc:
+        fix = "choose a writable --out file"
+        try:
+            folders = temper_run.temper_record.record_folders(repo or os.path.dirname(out))
+            real = os.path.realpath(os.path.dirname(out))
+            if any(real == f or real.startswith(f + os.sep) for f in map(os.path.realpath, folders)):
+                fix = temper_run.temper_record.write_fix(out, repo or os.path.dirname(out))
+        except temper_run.temper_record.RecordError:
+            pass
+        raise BriefError("could not write the brief %s (%s): %s" % (out, exc, fix))
+    return out
+
+
 def _text_arg(inline, path, flag):
     """The text of an option given inline or as a file (`<flag>-file`); never both."""
     if path is None:
@@ -500,8 +521,11 @@ def main(argv=None):
         print("error: %s" % exc, file=sys.stderr)
         return 2
     if a.out:
-        with open(a.out, "w", encoding="utf-8") as fh:
-            fh.write(res["text"])
+        try:
+            write_brief(a.out, res["text"], repo)
+        except BriefError as exc:
+            print("error: %s" % exc, file=sys.stderr)
+            return 2
     if a.json:
         meta = {k: v for k, v in res.items() if k != "text"}
         if a.out:

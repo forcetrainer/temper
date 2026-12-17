@@ -310,9 +310,13 @@ class Orchestrator:
         with open(path, encoding="utf-8") as fh:
             return [json.loads(line) for line in fh if line.strip()]
 
+    def where(self):
+        """`{{record_cmd}} where <run>`: every path into the run's record folder comes from it."""
+        return json.loads(self.record("where", self.run_id))
+
     @property
     def run_dir(self):
-        return os.path.join(self.root, ".temper", "runs", self.run_id)
+        return self.where()["record"]
 
     @property
     def input_dir(self):
@@ -328,9 +332,7 @@ class Orchestrator:
         self.append(ev)
 
     def brief(self, n):
-        folder = os.path.join(self.root, ".temper", "briefs", self.run_id)
-        os.makedirs(folder, exist_ok=True)
-        out = os.path.join(folder, "task-%d.md" % n)
+        out = os.path.join(self.where()["briefs"], "task-%d.md" % n)
         self.sh(BRIEF_CMD + ["task", self.plan, str(n), "--run", self.run_id, "--repo", self.checkout,
                              "--out", out], self.root)
         return out
@@ -459,7 +461,7 @@ class EndToEndRun(unittest.TestCase):
         r["setup_check"] = o.sh(SETUP_CMD + ["check", "--repo", root, "--harness", "claude-code"], root).stdout
 
         # --- SKILL.md 1.6 (Claude Code): the run, its branch and worktree ---
-        o.run_id = o.record("new", SLUG).strip()
+        o.run_id = o.record("new", SLUG, "--harness", "claude-code").strip()
         o.git("fetch", "origin")
         # EnterWorktree (a harness tool) stands in as `git worktree add` at the path the prompt names,
         # on a branch of the tool's own; the prompt's rename and run-checkout check follow.
@@ -655,8 +657,7 @@ class EndToEndRun(unittest.TestCase):
         write(pr_input, json.dumps({
             "what": "Adds add, mul and mean to the calc package. The report line is not done: see below.",
             "how_to_try": "python3 -c 'from calc.stats import mean; print(mean([1, 2, 3]))'"}))
-        body_file = os.path.join(root, ".temper", "pr", "%s.md" % o.run_id)
-        os.makedirs(os.path.dirname(body_file), exist_ok=True)
+        body_file = o.where()["pr_body"]
         rendered = json.loads(o.sh(PR_CMD + ["render", o.run_id, "--input", pr_input, "--out", body_file,
                                              "--repo", o.checkout, "--base", "main"], root).stdout)
         r["rendered"] = rendered
@@ -722,6 +723,14 @@ class EndToEndRun(unittest.TestCase):
         self.assertNotIn("lanes", r["init"])  # no lane fields: run-start alone says serial
         self.assertNotIn("serial", r["init"])
         self.assertIn("has no passing acceptance run", r["early_commit"])
+
+    def test_a_claude_code_run_keeps_its_record_in_the_git_dir(self):
+        # RC2.1: nothing of a Claude Code run goes under <root>/.temper/runs/ or briefs/
+        for sub in ("runs", "briefs", "pr"):
+            self.assertFalse(os.path.exists(os.path.join(self.o.root, ".temper", sub)), sub)
+        folder = os.path.join(self.o.root, ".git", "temper")
+        self.assertTrue(os.path.isfile(os.path.join(folder, "runs", self.o.run_id, "run.jsonl")))
+        self.assertTrue(os.listdir(os.path.join(folder, "briefs", self.o.run_id)))
 
     def test_tasks_run_one_at_a_time_in_the_run_checkout_and_finish_linearly(self):
         r = self.r
@@ -813,7 +822,7 @@ class EndToEndRun(unittest.TestCase):
         summary = "\n".join(self.section("Run summary"))
         self.assertIn("Gear 3 feature", summary)
         self.assertIn("Second-family reviewer: ran", summary)
-        self.assertIn(".temper/runs/%s/" % self.o.run_id, summary)
+        self.assertIn(".git/temper/runs/%s/" % self.o.run_id, summary)  # Claude Code: the git dir (RC2.1)
         self.assertEqual(self.r["pr_number"], 7)
         cmds = self.r["rendered"]["commands"]
         self.assertTrue(cmds[0].startswith("git push -u origin %s" % self.o.branch))
@@ -938,7 +947,7 @@ class FinalRoundLimit(unittest.TestCase):
     round 2 temper stops and asks while something that matters is open."""
 
     def start_run(self, o, slug, klass):
-        o.run_id = o.record("new", slug).strip()
+        o.run_id = o.record("new", slug, "--harness", "claude-code").strip()
         if o.checkout is None:
             o.checkout = os.path.join(o.root, ".claude", "worktrees", o.run_id)
             o.git("worktree", "add", "-b", "temper/pr-%s" % o.run_id, o.checkout, "origin/main")

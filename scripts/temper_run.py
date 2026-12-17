@@ -9,7 +9,8 @@ Two places matter:
   - the run checkout: the worktree the run was started from (FL1.5), with the
     run branch checked out. Every task runs and commits there.
   - the records root: the main checkout root (RC2.1). State, live log and saved
-    patches live under its `.temper/`.
+    patches live in the run's record folder (temper_record.where_run): on Claude
+    Code `temper/` in the git common dir, on Codex the root's `.temper/`.
 
 CLI (run from inside the run checkout; every command prints JSON):
   temper_run.py init <run> --plan P [--gear G] [--timeout SECS] [--no-accept-gate] [--no-review-gate]
@@ -239,12 +240,9 @@ def _toplevel(cwd):
 
 def _run_dir(root, run_id):
     try:
-        d = temper_record.run_dir(run_id, root)
+        return temper_record.run_dir(run_id, root)
     except temper_record.RecordError as exc:
         raise RunError(str(exc))
-    if not os.path.isdir(d):
-        raise RunError("no run %s under %s; create it with `temper_record.py new <slug>`" % (run_id, os.path.dirname(d)))
-    return d
 
 
 def _write_json(path, data):
@@ -1319,6 +1317,8 @@ def _salvage(st, where, label, now):
     if not _is_clean(where):
         raise RunError("could not clear %s after saving %s; inspect `git status` there" % (where, out))
     rel = os.path.relpath(out, st["root"])
+    if rel == os.pardir or rel.startswith(os.pardir + os.sep):  # a record folder outside the root (separate git dir)
+        rel = out
     _ev(st, {"ev": "ruling", "ruling": "uncommitted edits saved and cleared",
              "summary": _clip("%d file(s) saved to %s" % (len(paths), rel))}, now)
     return rel
@@ -2421,8 +2421,8 @@ def _last_line(text):
 
 def _cleanup_candidates(root):
     """temper's own run checkouts that still exist: a folder in one of the
-    checkout dirs named for a run id with a record under .temper/runs/."""
-    runs = os.path.join(root, ".temper", "runs")
+    checkout dirs named for a run id with a record in either record folder."""
+    runs = temper_record.list_runs(root)
     found = []
     for parts in temper_record.CHECKOUT_DIRS:
         base = os.path.join(root, *parts)
@@ -2435,7 +2435,7 @@ def _cleanup_candidates(root):
             path = os.path.join(real_base, name)
             # a folder there, never a symlink: one named for a run could point at any worktree
             if (temper_record.RUN_ID_RE.fullmatch(name) and not os.path.islink(path) and os.path.isdir(path)
-                    and os.path.isdir(os.path.join(runs, name))):
+                    and name in runs):
                 found.append((name, path))
     return found
 
@@ -2452,18 +2452,14 @@ def _worktree_branch(path):
 def _live_runs_by_branch(root):
     """{branch: [run ids]} for runs with a live log (active or stopped), and the
     live runs whose branch can't be told."""
-    runs = os.path.join(root, ".temper", "runs")
+    runs = temper_record.list_runs(root)
     by_branch, unknown = {}, []
-    try:
-        names = sorted(os.listdir(runs))
-    except OSError:
-        return by_branch, unknown
-    for name in names:
-        if not (temper_record.RUN_ID_RE.fullmatch(name) and os.path.exists(os.path.join(runs, name, "live.jsonl"))):
+    for name, rdir in runs.items():
+        if not os.path.exists(os.path.join(rdir, "live.jsonl")):
             continue
         branch = None
         try:
-            with open(os.path.join(runs, name, "state.json"), encoding="utf-8") as fh:
+            with open(os.path.join(rdir, "state.json"), encoding="utf-8") as fh:
                 branch = json.load(fh).get("branch")
         except (OSError, ValueError, AttributeError):
             branch = None
@@ -2628,7 +2624,7 @@ def _cleanup_one(root, item, live, unknown, here, apply, remote, git):
     head = item.get("head")
     m = re.fullmatch(r"temper/pr-(.+)", branch)
     made = bool(m and temper_record.RUN_ID_RE.fullmatch(m.group(1))
-                and os.path.isdir(os.path.join(root, ".temper", "runs", m.group(1))))
+                and temper_record.find_run(m.group(1), root) is not None)
     rc, tip, err = git(["git", "-C", root, "rev-parse", "--verify", "-q", "refs/heads/%s" % branch], root,
                        LOCAL_GIT_TIMEOUT)
     tip = tip.strip() if rc == 0 else ""
@@ -2920,6 +2916,12 @@ def main(argv=None):
             raise RunError("unknown command %r; see `temper_run.py --help`" % c)
     except RunError as exc:
         print("error: %s" % exc, file=sys.stderr)
+        return 2
+    except OSError as exc:  # a refused write in a run's record names the folder and its fix (RC2.1)
+        msg = temper_record.record_write_error(exc, cwd)
+        if msg is None:
+            raise
+        print("error: %s" % msg, file=sys.stderr)
         return 2
     print(json.dumps(r, indent=1, sort_keys=True))
     if c == "accept" and not r.get("ok"):

@@ -98,7 +98,7 @@ class Run:
         g(self.repo, "commit", "-q", "-m", "fixture")
         g(self.repo, "switch", "-q", "-c", "run-branch")
         self.base = g(self.repo, "rev-parse", "HEAD").strip()
-        self.run = temper_record.new_run("fixture", cwd=self.repo)
+        self.run = temper_record.new_run("fixture", cwd=self.repo, harness="codex")
         self.init = tr.init_run(self.repo, self.run, "docs/plan.md", gear=self.gear, **self.kw)
         return self
 
@@ -215,7 +215,7 @@ class StartTests(unittest.TestCase):
     def test_init_takes_no_lane_options(self):
         with Run([simple(1)]) as r:
             script = os.path.join(os.path.dirname(HERE), "scripts", "temper_run.py")
-            run = temper_record.new_run("again", cwd=r.repo)
+            run = temper_record.new_run("again", cwd=r.repo, harness="codex")
             for flag in (["--lanes", "1"], ["--hotspot", "x"], ["--no-worktrees", "why"]):
                 out = subprocess.run([sys.executable, script, "--repo", r.repo, "init", run,
                                       "--plan", "docs/plan.md"] + flag,
@@ -378,7 +378,7 @@ class InitTests(unittest.TestCase):
             g(repo, "add", "docs/plan.md")
             g(repo, "commit", "-q", "-m", "plan")
             g(repo, "switch", "-q", "-c", "run-branch")
-            run = temper_record.new_run("x", cwd=repo)
+            run = temper_record.new_run("x", cwd=repo, harness="codex")
             with self.assertRaises(tr.RunError) as cm:
                 tr.init_run(repo, run, "docs/plan.md")
             self.assertIn(".gitignore", str(cm.exception))
@@ -412,7 +412,7 @@ class GearOneInitTests(unittest.TestCase):
             g(repo, "switch", "-q", "-c", "run-branch")
             base = g(repo, "rev-parse", "HEAD").strip()
             plan = plan_text([simple(1)]).replace("- **Spec:** [build#BU5]", "- **Spec:** none (gear 1)")
-            run = temper_record.new_run("typo", cwd=repo)
+            run = temper_record.new_run("typo", cwd=repo, harness="codex")
             path = ".temper/plan-%s.md" % run
             write(os.path.join(repo, path), plan)
             with self.assertRaises(tr.RunError) as cm:
@@ -445,7 +445,7 @@ class CheckoutTests(unittest.TestCase):
             try:
                 wt = os.path.join(os.path.realpath(outer), "run")
                 g(repo, "worktree", "add", "-q", "-b", "temper/x", wt)
-                run = temper_record.new_run("x", cwd=wt)
+                run = temper_record.new_run("x", cwd=wt, harness="codex")
                 init = tr.init_run(wt, run, "docs/plan.md")
                 self.assertEqual((init["checkout"], init["branch"]), (wt, "temper/x"))
                 self.assertTrue(os.path.isfile(os.path.join(repo, ".temper", "runs", run, "state.json")))
@@ -463,7 +463,7 @@ class CheckoutTests(unittest.TestCase):
     def test_init_refuses_the_default_branch(self):
         with temp_git_repo() as repo:
             self._repo(repo)
-            run = temper_record.new_run("x", cwd=repo)
+            run = temper_record.new_run("x", cwd=repo, harness="codex")
             with self.assertRaises(tr.RunError) as cm:
                 tr.init_run(repo, run, "docs/plan.md")
             self.assertIn("default branch", str(cm.exception))
@@ -774,7 +774,7 @@ class FixRound2Tests(unittest.TestCase):
             CheckoutTests._repo(self, repo)
             g(repo, "update-ref", "refs/remotes/origin/trunk", "HEAD")
             g(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk")
-            run = temper_record.new_run("x", cwd=repo)
+            run = temper_record.new_run("x", cwd=repo, harness="codex")
             g(repo, "config", "init.defaultBranch", "develop")
             g(repo, "switch", "-q", "-c", "develop")
             with self.assertRaises(tr.RunError):
@@ -1115,7 +1115,7 @@ class FinalReviewRound1Tests(unittest.TestCase):
             write(os.path.join(repo, "earlier.py"), "def f():\n    return None  # bug\n")
             g(repo, "add", "earlier.py")
             g(repo, "commit", "-q", "-m", "an earlier run on this PR")
-            run = temper_record.new_run("follow", cwd=repo)
+            run = temper_record.new_run("follow", cwd=repo, harness="codex")
             temper_record.append_event(run, {"ev": "run.start", "gear": 2, "class": "follow-up",
                                              "harness": "claude"}, cwd=repo)
             tr.init_run(repo, run, "docs/plan.md", gear=2)
@@ -1217,7 +1217,7 @@ class FinalReviewRound1Tests(unittest.TestCase):
             g(repo, "add", ".gitignore", plan)
             g(repo, "commit", "-q", "-m", "plan")
             g(repo, "switch", "-q", "-c", "run-branch")
-            run = temper_record.new_run("adopt", cwd=repo)
+            run = temper_record.new_run("adopt", cwd=repo, harness="codex")
             tr.init_run(repo, run, plan)
             write(os.path.join(repo, plan), plan_text([simple(1, acceptance=["true"])]))
             g(repo, "commit", "-q", "-am", "loosen acceptance")
@@ -1431,7 +1431,7 @@ class FinalRoundTests(unittest.TestCase):
     def test_the_count_covers_the_prs_other_runs(self):
         with Run([simple(1)]) as r:
             gone = "20200101-gone-abcd"
-            old = temper_record.new_run("old", cwd=r.repo)
+            old = temper_record.new_run("old", cwd=r.repo, harness="codex")
             for n, rid in enumerate((gone, old)):
                 write(os.path.join(r.repo, "e%d.txt" % n), "x\n")
                 g(r.repo, "add", "e%d.txt" % n)
@@ -1525,7 +1525,7 @@ class FinalSuiteTests(unittest.TestCase):
         with self.env() as r:
             write(os.path.join(r.repo, "docs/x.md"), "x\n")
             tr.commit_task(r.repo, r.run, "docs", "docs", "doc-sync", ["docs/x.md"])
-            run = temper_record.new_run("spike", cwd=r.repo)
+            run = temper_record.new_run("spike", cwd=r.repo, harness="codex")
             temper_record.append_event(run, {"ev": "run.start", "gear": 1, "class": "spike", "harness": "claude"},
                                        cwd=r.repo)
             tr.init_run(r.repo, run, "docs/plan.md", accept_gate=True, review_gate=True)
@@ -1634,7 +1634,7 @@ class FinalReviewRound2Tests(unittest.TestCase):
     def test_the_review_gate_is_on_for_runs_started_with_run_start(self):
         with Run([simple(1)]) as r:
             self.assertFalse(tr._load(r.repo, r.run)["review_gate"])
-            run = temper_record.new_run("started", cwd=r.repo)
+            run = temper_record.new_run("started", cwd=r.repo, harness="codex")
             write(os.path.join(temper_record.run_dir(run, r.repo), "models.json"), "{}\n")
             tr.init_run(r.repo, run, "docs/plan.md")
             self.assertTrue(tr._load(r.repo, run)["review_gate"])
@@ -2046,7 +2046,7 @@ class FinalReviewRound3Tests(unittest.TestCase):
             self.assertEqual(tr.status(r.repo, r.run)["tasks"]["1"]["status"], "finished")
 
     def cli_init(self, r, *extra):
-        run = temper_record.new_run("cli", cwd=r.repo)
+        run = temper_record.new_run("cli", cwd=r.repo, harness="codex")
         proc = subprocess.run([sys.executable, tr.__file__, "--repo", r.repo, "init", run, "--plan", "docs/plan.md",
                                *extra], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -2087,7 +2087,7 @@ class RunStartPreflightTests(unittest.TestCase):
             with temp_git_repo() as repo, mock.patch.object(tr, "_default_preflight", fake), \
                     mock.patch.object(temper_models, "resolve", return_value=models):
                 write(os.path.join(repo, ".gitignore"), ".temper/\n")
-                run = temper_record.new_run("start", cwd=repo)
+                run = temper_record.new_run("start", cwd=repo, harness="codex")
                 res = tr.start_run(repo, run, 2, "feature", harness)
                 self.assertNotIn("serial", res)
                 self.assertEqual(bool(res["notes"]), harness == "claude-code")
@@ -2140,7 +2140,7 @@ class CleanupEnv:
         return 0, json.dumps(self.prs.get(branch, [])), ""
 
     def checkout(self, slug="done", where=(".claude", "worktrees"), branch=None, live=False, push=True):
-        run = temper_record.new_run(slug, cwd=self.root)
+        run = temper_record.new_run(slug, cwd=self.root, harness="codex")
         path = os.path.join(self.root, *where, run)
         branch = branch or "temper/pr-%s" % run
         g(self.root, "worktree", "add", "-q", "-b", branch, path, "HEAD")
@@ -2282,7 +2282,7 @@ class CleanupTests(unittest.TestCase):
         with CleanupEnv() as e:
             run, path, branch, head = e.checkout()
             e.merged(branch, head)
-            follow = temper_record.new_run("follow", cwd=e.root)
+            follow = temper_record.new_run("follow", cwd=e.root, harness="codex")
             write(temper_record.live_path(follow, e.root), "")
             write(os.path.join(temper_record.run_dir(follow, e.root), "state.json"), json.dumps({"branch": branch}))
             res = e.run()
@@ -2601,7 +2601,7 @@ class CleanupTests(unittest.TestCase):
             e.merged(branch, head)
             link_dir = os.path.join(e.root, ".claude", "worktrees")
             os.makedirs(link_dir, exist_ok=True)
-            other = temper_record.new_run("linked", cwd=e.root)
+            other = temper_record.new_run("linked", cwd=e.root, harness="codex")
             os.symlink(path, os.path.join(link_dir, other))
             res = e.run(apply=False)
             self.assertEqual([c["run"] for c in res["checkouts"]], [run])

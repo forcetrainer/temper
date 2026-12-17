@@ -28,8 +28,9 @@ Modes (DM1, DM9):
   Existing files are never overwritten.
 
 On Claude Code, `check` (and `apply`) also print the run-checkout note (HA4.6):
-the check itself runs only when a run starts, and needs the main checkout root
-in the sandbox's write roots.
+the check itself runs only when a run starts, and needs no sandbox setting: run
+records are kept in `temper/` in the git common dir, which a run checkout can
+write (records RC2.1).
 
 Config (`temper.toml`, repo root, committed): docs_root, test_command, ci.
 Per-tier model overrides live there too ([models.<harness>.<tier>]).
@@ -597,13 +598,12 @@ def run_checks(repo, harness, test_command=None, git=temper_preflight.run_git,
 def run_checkout_note(repo):
     """HA4.6: what the run-checkout check (flow FL1.5) needs; it runs only when a run starts."""
     try:
-        root = temper_run.temper_record.main_root(repo)
+        folder = temper_run.temper_record.record_folder("claude-code", repo)
     except temper_run.temper_record.RecordError:
-        root = repo
+        folder = os.path.join(repo, ".git", "temper")
     return ("the run-checkout check runs only when a run starts (temper enters the run checkout with "
-            "EnterWorktree and writes its first record from there). It needs the main checkout root %s in the "
-            "sandbox's write roots (`sandbox.filesystem.allowWrite`). Setup never changes it; set it yourself if "
-            "a run start stops on it." % root)
+            "EnterWorktree and writes its first record from there). It needs no sandbox setting: run records "
+            "are kept in %s, in the git folder a run checkout already writes to." % folder)
 
 
 def _which_probe(name, found, fix):

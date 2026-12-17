@@ -104,7 +104,7 @@ class RunRepo:
         g(self.repo, "add", "-A")
         g(self.repo, "commit", "-q", "-m", "fixture")
         g(self.repo, "switch", "-q", "-c", "temper/fixture")
-        self.run = temper_record.new_run("fixture", cwd=self.repo)
+        self.run = temper_record.new_run("fixture", cwd=self.repo, harness="codex")
         tr.init_run(self.repo, self.run, "docs/temper/plans/plan.md")
         return self
 
@@ -369,7 +369,7 @@ class FollowUpBodyTests(unittest.TestCase):
             tr.end_run(r.repo, r.run, "pr-open", pr=7)
             temper_record.compact_run(r.run, cwd=r.repo)
             first = r.run
-            follow = temper_record.new_run("fixture-follow", cwd=r.repo)
+            follow = temper_record.new_run("fixture-follow", cwd=r.repo, harness="codex")
             plan = os.path.join(r.repo, ".temper", "plan-%s.md" % follow)
             write(plan, PLAN)
             tr.init_run(r.repo, follow, plan, gear=2)
@@ -408,7 +408,7 @@ class FollowUpBodyTests(unittest.TestCase):
                 self.assertIn(row, body)
             tr.end_run(r.repo, r.run, "pr-open", pr=7)
             temper_record.compact_run(r.run, cwd=r.repo)
-            follow = temper_record.new_run("fixture-follow", cwd=r.repo)
+            follow = temper_record.new_run("fixture-follow", cwd=r.repo, harness="codex")
             plan = os.path.join(r.repo, ".temper", "plan-%s.md" % follow)
             write(plan, PLAN)
             tr.init_run(r.repo, follow, plan, gear=2)
@@ -422,7 +422,7 @@ class FollowUpBodyTests(unittest.TestCase):
         with RunRepo() as r:
             tr.start_task(r.repo, r.run, 1)
             tr.block_task(r.repo, r.run, 1, "review cap")
-            follow = temper_record.new_run("fixture-follow", cwd=r.repo)
+            follow = temper_record.new_run("fixture-follow", cwd=r.repo, harness="codex")
             plan = os.path.join(r.repo, ".temper", "plan-%s.md" % follow)
             write(plan, PLAN)
             tr.init_run(r.repo, follow, plan, gear=2)
@@ -460,7 +460,7 @@ class FollowUpBodyTests(unittest.TestCase):
                 json.dump(state, fh)
             body = tp.render(first, {}, r.repo)
             self.assertIn("Blocker (task 1)", section(body, 2))
-            follow = temper_record.new_run("fixture-follow", cwd=r.repo)
+            follow = temper_record.new_run("fixture-follow", cwd=r.repo, harness="codex")
             plan = os.path.join(r.repo, ".temper", "plan-%s.md" % follow)
             write(plan, PLAN)
             tr.init_run(r.repo, follow, plan, gear=2)
@@ -675,7 +675,7 @@ class GatedRunRepo(RunRepo):
         g(self.repo, "add", "-A")
         g(self.repo, "commit", "-q", "-m", "fixture")
         g(self.repo, "switch", "-q", "-c", "temper/fixture")
-        self.run = temper_record.new_run("fixture", cwd=self.repo)
+        self.run = temper_record.new_run("fixture", cwd=self.repo, harness="codex")
         tr.init_run(self.repo, self.run, "docs/temper/plans/plan.md", tamper_gate=True)
         return self
 
@@ -808,7 +808,7 @@ class BlockedPRTests(unittest.TestCase):
         r.finish_one()
         tr.end_run(r.repo, r.run, "pr-open", pr=7)
         temper_record.compact_run(r.run, cwd=r.repo)
-        run = temper_record.new_run("follow", cwd=r.repo)
+        run = temper_record.new_run("follow", cwd=r.repo, harness="codex")
         plan = os.path.join(r.repo, ".temper", "input", run, "plan.md")
         write(plan, PLAN)
         tr.init_run(r.repo, run, plan, gear=2)
@@ -923,7 +923,7 @@ class BlockedPRTests(unittest.TestCase):
             tr.block_task(r.repo, blocked, 1, "needs a key")  # no commit, so no trailer names this run
             tr.end_run(r.repo, blocked, "pr-open", pr=7)
             temper_record.compact_run(blocked, cwd=r.repo)
-            run = temper_record.new_run("again", cwd=r.repo)
+            run = temper_record.new_run("again", cwd=r.repo, harness="codex")
             plan = os.path.join(r.repo, ".temper", "input", run, "plan.md")
             write(plan, PLAN)
             tr.init_run(r.repo, run, plan, gear=2)
@@ -948,7 +948,7 @@ class BlockedPRTests(unittest.TestCase):
             self.assertIn("**Blocker:** bug", r.body())
             tr.end_run(r.repo, r.run, "pr-open", pr=7)
             temper_record.compact_run(r.run, cwd=r.repo)
-            run = temper_record.new_run("follow", cwd=r.repo)
+            run = temper_record.new_run("follow", cwd=r.repo, harness="codex")
             plan = os.path.join(r.repo, ".temper", "plan.md")
             write(plan, PLAN)
             tr.init_run(r.repo, run, plan, gear=2)

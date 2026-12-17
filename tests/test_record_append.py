@@ -23,7 +23,7 @@ def cli(cwd, *args):
 
 
 def new_run(repo, slug="add-login"):
-    proc = cli(repo, "new", slug)
+    proc = cli(repo, "new", slug, "--harness", "codex")
     assert proc.returncode == 0, proc.stderr
     return proc.stdout.strip()
 
@@ -189,7 +189,7 @@ class RunIdTest(unittest.TestCase):
 
     def test_empty_slug_rejected(self):
         with temp_git_repo() as repo:
-            proc = cli(repo, "new", "!!!")
+            proc = cli(repo, "new", "!!!", "--harness", "codex")
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("slug", proc.stderr)
 
@@ -207,7 +207,7 @@ class WorktreeTest(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual(len(live_lines(repo, rid)), 1)
                 self.assertFalse(os.path.exists(os.path.join(wt_path, ".temper")))
-                self.assertEqual(os.path.realpath(temper_record.runs_dir(wt_path)),
+                self.assertEqual(os.path.realpath(temper_record.runs_dir("codex", wt_path)),
                                  os.path.realpath(os.path.join(repo, ".temper", "runs")))
                 # a run created from the worktree also lives in the main checkout
                 rid2 = new_run(wt_path, "from-lane")
@@ -221,7 +221,7 @@ class WorktreeTest(unittest.TestCase):
     def test_outside_git_repo_names_the_fix(self):
         d = tempfile.mkdtemp(prefix="temper-nogit-")
         try:
-            proc = cli(d, "new", "x")
+            proc = cli(d, "new", "x", "--harness", "codex")
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("git", proc.stderr)
         finally:
@@ -273,7 +273,7 @@ class FixRoundTest(unittest.TestCase):
             spec.loader.exec_module(mod)
             self.assertIsNone(mod.fcntl)
             with temp_git_repo() as repo:
-                rid = mod.new_run("x", cwd=repo)
+                rid = mod.new_run("x", cwd=repo, harness="codex")
                 mod.append_event(rid, {"ev": "blocker", "summary": "ok"}, cwd=repo)
                 self.assertEqual(len(live_lines(repo, rid)), 1)
 
@@ -302,7 +302,7 @@ class AmendmentBlobTest(unittest.TestCase):
                 fh.write("# S\n")
             want = subprocess.run(["git", "hash-object", "docs/temper/specs/s.md"], cwd=repo,
                                   stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
-            run = temper_record.new_run("t", cwd=repo)
+            run = temper_record.new_run("t", cwd=repo, harness="codex")
             ev = temper_record.append_event(run, {"ev": "spec.change", "path": "docs/temper/specs/s.md"}, cwd=repo)
             self.assertEqual(ev["blob"], want)
             ev = temper_record.append_event(run, {"ev": "plan.amend", "path": "docs/temper/plans/gone.md"}, cwd=repo)
@@ -324,7 +324,7 @@ class AmendmentBlobComputedTest(unittest.TestCase):
                 fh.write("# S\n")
             want = subprocess.run(["git", "hash-object", "docs/temper/specs/s.md"], cwd=repo,
                                   stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
-            run = temper_record.new_run("t", cwd=repo)
+            run = temper_record.new_run("t", cwd=repo, harness="codex")
             forged = "f" * 40
             ev = temper_record.append_event(
                 run, {"ev": "spec.change", "path": "docs/temper/specs/s.md", "blob": forged}, cwd=repo)
@@ -337,7 +337,7 @@ class AmendmentBlobComputedTest(unittest.TestCase):
         import temper_record
         from tests.helpers import temp_git_repo
         with temp_git_repo() as repo:
-            run = temper_record.new_run("t", cwd=repo)
+            run = temper_record.new_run("t", cwd=repo, harness="codex")
             for ev_name in ("plan.amend", "spec.change"):
                 for path in ("docs/temper/plans/p.md", "docs/temper/specs/missing.md"):
                     for extra in ({}, {"blob": ""}, {"blob": None}):

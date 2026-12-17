@@ -274,9 +274,13 @@ def load_amendments(run_id, cwd=None):
     Unreadable lines are skipped with a warning on stderr (X2): an amendment
     on such a line is lost, so its edits are flagged."""
     import temper_record
-    path = temper_record.live_path(run_id, cwd)
+    try:
+        path = temper_record.live_path(run_id, cwd)
+    except temper_record.RecordError as exc:
+        raise TamperError(str(exc))
     if not os.path.isfile(path):
-        raise TamperError("no records for run %s at %s; pass a run id from `ls .temper/runs`" % (run_id, path))
+        raise TamperError("no live log for run %s at %s; pass the id of a run that has not ended "
+                          "(`temper_record.py list --stopped` lists them)" % (run_id, path))
     events, bad = [], 0
     with open(path, encoding="utf-8", errors="replace") as fh:
         for line in fh:
@@ -491,7 +495,7 @@ def main(argv=None):
         result = scan(os.getcwd(), args.base, args.head, args.approval, amendments, args.docs_root)
         if args.record:
             if not args.run:
-                raise TamperError("--record needs --run <run id>; add the run id from `ls .temper/runs`")
+                raise TamperError("--record needs --run <run id>; add the run id from `temper_record.py list`")
             if result["flags"]:
                 import temper_record
                 kinds = sorted({f["kind"] for f in result["flags"]})

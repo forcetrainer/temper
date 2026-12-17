@@ -24,7 +24,7 @@ Follow [Install](../../README.md#get-started) for your tool, then start a new se
 
 Setup shows you what it will add, asks you to agree, and then checks that your machine can do what a run needs. For anything that fails, it prints the fix. Make the fix, then run setup again to confirm.
 
-**On Claude Code with the sandbox on,** a run must be able to write to your project's main folder from its own copy of the code. If a run stops and says it can't, add that folder to `sandbox.filesystem.allowWrite` in `.claude/settings.local.json`. Temper never changes your settings itself.
+**On Claude Code with the sandbox on,** a run needs no sandbox setting. It keeps its records in your project's git folder, which its copy of the code can already write. On Codex, records are in the `.temper` folder in your project. If a run ever stops because it can't save a record, it names the folder and the fix. Temper never changes your settings itself.
 
 **Then merge setup's changes.** Setup offers to open a pull request with them. Merge it before your first run, because runs start from the main branch on GitHub.
 
