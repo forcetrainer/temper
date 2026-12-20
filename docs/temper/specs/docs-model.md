@@ -42,7 +42,30 @@ Errors: broken links; a spec missing from the index; overlapping path ownership;
 
 ## DM7. Constraints (`constraints.md`)
 
-Durable project rules (e.g. "all money is integer cents"). Carried over from forge unchanged: edited only through `temper_memory.py`; a format check; a cap of 12 rules; six authoring tests (specific, checkable, durable, not in a spec, not obvious, has a reason); a new constraint needs the user's approval at a gate; a guard refuses direct edits to the file; per-rule word budgets; a marker directory records approved changes. Loaded into every brief. (Forge J1–J8.)
+Durable project rules (e.g. "all money is integer cents"). Carried over from forge: edited only through `temper_memory.py`; a format check; a cap of 12 rules; six authoring tests (specific, checkable, durable, not in a spec, not obvious, has a reason); a new constraint needs the user's approval at a gate; a guard refuses direct edits to the file; per-rule word budgets; a marker directory records approved changes. Loaded into every brief. (Forge J1–J8.)
+
+1. **Where.** The file is `<docs root>/constraints.md`; its markers are in `constraints.approved/` beside it, committed with the repo. `temper_memory.py` with no `--file` uses the docs root from `temper.toml` at the repo's top level (`docs/temper` when there is no `temper.toml`; outside a git repo the current folder stands in for the top level), and with no `--specs-dir` uses that docs root's `specs/`. `check` names the file it checked. A `temper.toml` that can't be read is an error that names the fix, never a silent fall back to the default.
+2. **Word budgets apply when a rule is written.** `add` refuses a rule with a field over its budget. `edit` refuses when a field it changes ends over its budget; a field it leaves alone is not checked. A rule already in the file never blocks adding or editing another rule because of its length. On read (`check`, and the check before every brief) a field over its budget is a **warning** that names the rule and its `edit` command: it never fails the check and never blocks a brief. `check` prints it; a brief carries it in its notes. Everything else the check reports still fails it: format, the cap, duplicate ids or rules, and a direct edit.
+3. **Adopted constraints.** When `setup` adopts a repo ([DM9](#dm9-adoption)) whose constraints file holds rules and whose marker directory holds no marker, it adds one **adoption marker** that records the file as it stands as approved. The marker is part of the adoption commit.
+   - The setup preview says so before anything is written: how many rules are adopted as approved, each with its id and its rule text, and every problem the check would still report once the marker is written, each with its fix. Fields over their budget are listed as warnings; anything that fails the check is listed as "fix before the first run".
+   - After adoption the check passes on the untouched file. A later hand edit, emptying or deletion of the file is caught as a direct edit, as with any marker: the adoption marker records each adopted rule's id, and the check before a brief runs even when the file is missing.
+   - Setup writes an adoption marker only when the marker directory holds no marker at all. Where one exists, setup writes none, so running setup again never approves a hand edit.
+   - A repo adopted before this rule gets its marker by running setup again, in one commit that only adds (with anything else setup finds missing). So that its user finds this out, the direct-edit failure names that fix when the file holds rules and the marker directory holds no marker: "if this repo was adopted from forge, run setup again; it shows the rules and records them as approved".
+   - A constraints file that can't be parsed gets no marker; the preview names the line and the fix.
+
+**Must do:**
+- In a repo adopted from forge whose constraints file has nothing else wrong with it (format, cap, duplicates), the first brief builds: no direct-edit failure, and a rule over its word budget does not block it.
+- In a repo adopted before this change, the failed check names running setup again as the fix; after that the brief builds, when the file has nothing else wrong with it.
+- The setup preview for such a repo lists the rules it adopts as approved and every problem with the file, before anything is written.
+- A hand edit after adoption still fails the check, and running setup again does not clear it.
+- `add` still refuses a rule over budget; `edit` still refuses a changed field over budget.
+- In an adopted repo, `temper_memory.py check` with no `--file` checks `docs/forge/constraints.md` and says so.
+- The user guide says what adoption does with constraints.
+
+**May miss:**
+- Rules adopted over their budget are never forced shorter; they stay as warnings.
+- A constraint added through forge's own tool after adoption has no temper marker and reads as a direct edit; the fix is to make the change with `temper_memory.py`.
+- `temper_memory.py` reads `temper.toml` from the working tree, not from a run's approved base.
 
 ## DM8. Security file (`security.md`)
 
@@ -55,7 +78,7 @@ Durable project rules (e.g. "all money is integer cents"). Carried over from for
 ## DM9. Adoption
 
 1. `setup` on a repo with `docs/forge/`: keeps it as `docs_root`, finishes nothing, and moves nothing.
-2. Adoption is **one commit that only adds**: the index, glossary, `Owns:` headers on existing specs, the security file, and config. It lands as its own small PR. Reverting it restores the previous state.
+2. Adoption is **one commit that only adds**: the index, glossary, `Owns:` headers on existing specs, the security file, config, and the adoption marker for existing constraints (DM7.3). It lands as its own small PR. Reverting it restores the previous state.
 3. Adopted specs are marked `legacy: true` in their header. For legacy specs, overlapping ownership is a lint warning, not an error, until they are consolidated through normal changes. Verify at build time that forge's own lint tolerates the added headers.
 4. Forge plans still in flight must finish under forge first; `setup` refuses to adopt while a forge run is in progress and says why.
 5. On a repo without specs: `setup` can propose an area map (areas and their path globs) as an index with no specs yet; specs grow through gear 2's as-built sections.

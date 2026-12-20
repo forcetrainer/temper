@@ -21,6 +21,13 @@ On Claude Code, setup also tells git to ignore `.claude/worktrees/`, where each 
 
 You never need to look there yourself: Temper's commands find a run by its id, in either place. A project used with both keeps each run where it was made. Runs recorded in `.temper` before Claude Code runs moved into the git folder stay there: you can still see, export, audit and follow them up, and resuming a stopped one on Claude Code moves its record into the git folder first. When Temper can't save a record, it names the folder and what to change.
 
+**If your project used forge.** Setup keeps `docs/forge/` where it is and adds to it. Your project's constraints (its standing rules, in `docs/forge/constraints.md`) come along unchanged. Temper only uses a rule that someone approved, so setup lists each rule it found and asks you to approve them all at once. When you agree, it records them as approved in `docs/forge/constraints.approved/`, in the same commit as the rest of setup. After that:
+
+- A rule longer than Temper's word limit still works. Setup, every check and every run show a warning with the command to shorten it, but nothing is blocked.
+- Anything else wrong with the file (more than 12 rules, the same rule twice) is listed as "fix before the first run". Fix it with `temper_memory.py`.
+- To change a rule later, use `temper_memory.py add`, `edit` or `remove`. A change made by hand, or with forge's own tool, isn't approved, so the next run stops and says so. Running setup again doesn't approve it.
+- If your project was set up before Temper did this, a run stops and tells you to run setup again. That shows you the rules and records them as approved.
+
 **Before your first run, commit and push setup's changes.** Setup offers to do this for you on a branch and open a pull request. You merge that pull request. A run starts from the main branch on GitHub, so until setup's changes are there, the first check fails and the run stops.
 
 ## 1. You ask

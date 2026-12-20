@@ -269,6 +269,30 @@ class BriefContentTests(unittest.TestCase):
                 f.brief()
             self.assertIn("temper_memory.py", str(cm.exception))
 
+    def test_deleted_constraints_file_is_still_checked(self):
+        with Fixture() as f:
+            os.remove(os.path.join(f.repo, "docs/temper/constraints.md"))
+            with self.assertRaises(tb.BriefError) as cm:
+                f.brief()
+            self.assertIn("direct-edit", str(cm.exception))
+            self.assertIn("money-cents", str(cm.exception))
+
+    def test_over_budget_constraint_is_a_note_not_a_stop(self):
+        long_rule = " ".join(["word%d" % i for i in range(temper_memory.WORD_BUDGETS["rule"] + 2)])
+        with Fixture(constraints=False) as f:
+            path = os.path.join(f.repo, "docs/temper/constraints.md")
+            text = temper_memory.render_constraints([temper_memory.Constraint(
+                id="long-one", rule=long_rule, scope="repo",
+                because="adopted as it stood from an older tool", source="fixture")])
+            write(path, text)
+            name, body = temper_memory.adoption_marker(text)
+            write(os.path.join(temper_memory.marker_dir_for(path), name), body)
+            res = f.brief()
+            self.assertEqual(res["constraints"], ["long-one"])
+            self.assertEqual(len(res["notes"]), 1)
+            self.assertIn("docs/temper/constraints.md", res["notes"][0])
+            self.assertIn("temper_memory.py edit long-one --rule", res["notes"][0])
+
     def test_no_constraints_file_says_none(self):
         with Fixture(constraints=False) as f:
             res = f.brief()

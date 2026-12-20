@@ -186,16 +186,17 @@ def _rel(top, path):
 
 
 def _constraints(top, docs_root):
+    """(path, constraints, warnings). The check runs even when the file is
+    missing, so a deleted file whose markers record entries is caught (DM7.3).
+    A field over its word budget is a warning, never a stop (DM7.2)."""
     path = os.path.join(top, docs_root, "constraints.md")
     rel = _rel(top, path)
-    if not os.path.exists(path):
-        return rel, []
-    problems = temper_memory.check_constraints(path)
+    problems, warnings = temper_memory.check_report(path)
     if problems:
         raise BriefError("%s fails its check: %s; fix it with temper_memory.py (edit, add or remove), "
-                         "then build the brief again" % (rel, problems[0]))
+                         "then build the brief again" % (rel, " | ".join(problems)))
     try:
-        return rel, temper_memory.load_constraints(path)
+        return rel, temper_memory.load_constraints(path), ["%s: %s" % (rel, w) for w in warnings]
     except temper_memory.ConstraintError as exc:
         raise BriefError("%s: %s" % (rel, exc))
 
@@ -291,7 +292,8 @@ def assemble(repo, goal, spec_refs, files=(), tests="", acceptance=(), title=Non
             own = []
         owners.append((f, [os.path.splitext(o.name)[0] for o in own]))
 
-    crel, constraints = _constraints(top, cfg["docs_root"])
+    crel, constraints, cwarnings = _constraints(top, cfg["docs_root"])
+    notes += cwarnings
     anti_abs = os.path.join(top, anti)
     anti_rel = anti if os.path.isfile(anti_abs) else None
 

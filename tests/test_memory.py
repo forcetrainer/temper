@@ -9,8 +9,10 @@ import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "scripts"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import temper_memory as tm  # noqa: E402
+from helpers import temp_git_repo  # noqa: E402
 
 JUDGMENT_ALL = ",".join(tm.JUDGMENT_TESTS)
 
@@ -320,6 +322,250 @@ class MissingOrEmptiedFileTest(FileWritingTestCase):
         tm.remove_constraint(self.path, make_constraint(1).id, self.marker_dir)
         self.assertFalse(os.path.exists(self.path))
         self.assertEqual(tm.check_constraints(self.path, self.marker_dir), [])
+
+
+LONG = " ".join(["word%d" % i for i in range(tm.WORD_BUDGETS["rule"] + 2)])
+
+
+class AdoptedFileTestCase(FileWritingTestCase):
+    """A file adopted as it stands: written by hand, then one adoption marker."""
+
+    def adopt(self, records):
+        text = tm.render_constraints(records)
+        self.write(text)
+        name, body = tm.adoption_marker(text)
+        os.makedirs(self.marker_dir, exist_ok=True)
+        with open(os.path.join(self.marker_dir, name), "w", encoding="utf-8") as fh:
+            fh.write(body)
+
+
+class BudgetOnReadTest(AdoptedFileTestCase):
+    """DM7.2: on read, a field over its budget is a warning, never a failure."""
+
+    def test_over_budget_field_is_a_warning_naming_the_rule_and_its_edit_command(self):
+        self.adopt([make_constraint(1), make_constraint(2, rule=LONG)])
+        problems, warnings = tm.check_report(self.path, self.marker_dir)
+        self.assertEqual(problems, [])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("rule-2", warnings[0])
+        self.assertIn("temper_memory.py edit rule-2 --rule", warnings[0])
+        self.assertEqual(tm.check_constraints(self.path, self.marker_dir), [])
+
+    def test_other_defects_still_fail(self):
+        cases = {
+            "cap": [make_constraint(i) for i in range(tm.CAP + 1)],
+            "not-duplicate": [make_constraint(1), make_constraint(2, rule=make_constraint(1).rule)],
+            "format": [make_constraint(1, id="Bad_Id")],
+        }
+        for tag, records in cases.items():
+            with self.subTest(tag=tag):
+                import shutil
+                shutil.rmtree(self.marker_dir, ignore_errors=True)
+                self.adopt(records + [make_constraint(50, rule=LONG)])
+                problems, warnings = tm.check_report(self.path, self.marker_dir)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertTrue(problems[0].startswith("[%s]" % tag), problems)
+                self.assertEqual(len(warnings), 1)
+
+    def test_duplicate_id_still_fails(self):
+        self.write(tm.render_constraints([make_constraint(1), make_constraint(1, rule="Other text.")]))
+        problems, _ = tm.check_report(self.path, self.marker_dir)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("duplicate constraint id", problems[0])
+
+    def test_direct_edit_still_fails(self):
+        self.adopt([make_constraint(1, rule=LONG)])
+        with open(self.path, "a", encoding="utf-8") as fh:
+            fh.write("\n")
+        problems, warnings = tm.check_report(self.path, self.marker_dir)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("[direct-edit]", problems[0])
+        self.assertNotIn("run setup again", problems[0])  # a marker exists
+
+
+class BudgetOnWriteTest(AdoptedFileTestCase):
+    """DM7.2: budgets apply when a rule is written, and only to what is written."""
+
+    def edit(self, cid, **changes):
+        return tm.edit_constraint(self.path, cid, changes, frozenset(tm.JUDGMENT_TESTS),
+                                  self.marker_dir, self.specs_dir)
+
+    def test_edit_refuses_a_changed_field_over_budget(self):
+        self.add(make_constraint(1))
+        before = read_text(self.path)
+        with self.assertRaises(tm.ConstraintError) as ctx:
+            self.edit("rule-1", rule=LONG)
+        self.assertIn("word-budget", ctx.exception.tests)
+        self.assertEqual(read_text(self.path), before)
+
+    def test_edit_of_another_field_of_an_over_budget_rule_succeeds(self):
+        self.adopt([make_constraint(1, rule=LONG)])
+        self.edit("rule-1", because="A different reason that is long enough.")
+        self.assertEqual(tm.load_constraints(self.path)[0].because, "A different reason that is long enough.")
+        self.assertEqual(tm.check_constraints(self.path, self.marker_dir), [])
+
+    def test_an_over_budget_rule_in_the_file_does_not_block_another_rule(self):
+        self.adopt([make_constraint(1, rule=LONG)])
+        self.add(make_constraint(2))
+        self.edit("rule-2", because="Another reason that is long enough.")
+        self.assertEqual(tm.check_constraints(self.path, self.marker_dir), [])
+
+
+class AdoptionMarkerTest(AdoptedFileTestCase):
+    """DM7.3: the adoption marker records each adopted rule's id."""
+
+    def test_adopted_ids_are_live(self):
+        self.adopt([make_constraint(1), make_constraint(2)])
+        self.assertEqual(tm._marker_live_ids(self.marker_dir), ["rule-1", "rule-2"])
+        tm.remove_constraint(self.path, "rule-1", self.marker_dir)
+        self.assertEqual(tm._marker_live_ids(self.marker_dir), ["rule-2"])
+        self.assertEqual(tm.check_constraints(self.path, self.marker_dir), [])
+
+    def test_emptied_or_deleted_adopted_file_is_a_direct_edit(self):
+        self.adopt([make_constraint(1)])
+        self.write("# Constraints\n")
+        self.assertIn("[direct-edit]", tm.check_constraints(self.path, self.marker_dir)[0])
+        os.remove(self.path)
+        problems = tm.check_constraints(self.path, self.marker_dir)
+        self.assertIn("is missing", problems[0])
+        self.assertIn("rule-1", problems[0])
+
+    def test_no_marker_at_all_names_running_setup_again(self):
+        self.write(tm.render_constraints([make_constraint(1)]))
+        problems = tm.check_constraints(self.path, self.marker_dir)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("[direct-edit]", problems[0])
+        self.assertIn(tm.ADOPTION_HINT, problems[0])
+
+    def test_report_writes_a_marker_only_for_rules_and_no_markers(self):
+        self.assertEqual(tm.adoption_report(self.path, self.marker_dir)["reason"], "no-rules")
+        self.write("# Constraints\n")
+        self.assertIsNone(tm.adoption_report(self.path, self.marker_dir)["marker"])
+        self.write(tm.render_constraints([make_constraint(1), make_constraint(2, rule=LONG)]))
+        report = tm.adoption_report(self.path, self.marker_dir)
+        self.assertIsNotNone(report["marker"])
+        self.assertEqual([r.id for r in report["records"]], ["rule-1", "rule-2"])
+        self.assertEqual(report["problems"], [])
+        self.assertEqual(len(report["warnings"]), 1)
+        self.assertEqual(self.markers(), [])  # the report writes nothing
+        self.add(make_constraint(3))
+        report = tm.adoption_report(self.path, self.marker_dir)
+        self.assertEqual((report["marker"], report["reason"]), (None, "has-markers"))
+
+    def test_unparseable_file_gets_no_marker(self):
+        self.write("## ok-id\nnot a field line\n")
+        report = tm.adoption_report(self.path, self.marker_dir)
+        self.assertEqual((report["marker"], report["reason"]), (None, "unparseable"))
+        self.assertIn("line 2", report["problems"][0])
+
+
+class DefaultFileTest(unittest.TestCase):
+    """DM7.1: with no --file, the docs root comes from temper.toml at the top level."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="temper-memory-default-")
+        self.root = os.path.realpath(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+
+    def git_init(self):
+        """Work in a throwaway git repo (tests/helpers.py) instead of the plain folder."""
+        cm = temp_git_repo()
+        self.root = os.path.realpath(cm.__enter__())
+        self.addCleanup(cm.__exit__, None, None, None)
+
+    def run_cli(self, cwd, *args):
+        env = dict(os.environ, GIT_CEILING_DIRECTORIES=os.path.dirname(self.root))
+        return subprocess.run([sys.executable, os.path.join(REPO, "scripts", "temper_memory.py"), *args],
+                              cwd=cwd, capture_output=True, text=True, env=env)
+
+    def place(self, docs_root, records):
+        path = os.path.join(self.root, docs_root, "constraints.md")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        text = tm.render_constraints(records)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        name, body = tm.adoption_marker(text)
+        os.makedirs(tm.marker_dir_for(path))
+        with open(os.path.join(tm.marker_dir_for(path), name), "w", encoding="utf-8") as fh:
+            fh.write(body)
+
+    def write_toml(self, text):
+        with open(os.path.join(self.root, "temper.toml"), "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+    def test_docs_root_from_temper_toml(self):
+        self.git_init()
+        self.write_toml('docs_root = "docs/forge"\n')
+        self.place("docs/forge", [make_constraint(1), make_constraint(2, rule=LONG)])
+        sub = os.path.join(self.root, "src")
+        os.makedirs(sub)
+        for cwd in (self.root, sub):
+            r = self.run_cli(cwd, "check")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn(os.path.join("docs", "forge", "constraints.md"), r.stdout)
+            self.assertIn("2 constraint(s)", r.stdout)
+            self.assertIn("warning", r.stderr)
+            self.assertIn("rule-2", r.stderr)
+
+    def test_no_temper_toml_uses_docs_temper(self):
+        self.git_init()
+        self.place("docs/temper", [make_constraint(1)])
+        r = self.run_cli(self.root, "check")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("docs/temper/constraints.md ok: 1 constraint(s)", r.stdout)
+
+    def test_outside_a_git_repo_the_current_folder_stands_in(self):
+        self.write_toml('docs_root = "docs/forge"\n')
+        self.place("docs/forge", [make_constraint(1)])
+        r = self.run_cli(self.root, "check")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("docs/forge/constraints.md ok", r.stdout)
+
+    def test_unreadable_temper_toml_names_the_fix(self):
+        self.git_init()
+        self.write_toml("docs_root = [unclosed\n")
+        self.place("docs/temper", [make_constraint(1)])
+        r = self.run_cli(self.root, "check")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("temper.toml", r.stderr)
+        self.assertIn("pass --file", r.stderr)
+        self.assertNotIn("ok", r.stdout)
+        self.write_toml("docs_root = 3\n")
+        r = self.run_cli(self.root, "check")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("docs_root must be a string", r.stderr)
+
+    def test_specs_dir_defaults_to_the_docs_roots_specs(self):
+        self.git_init()
+        self.write_toml('docs_root = "docs/forge"\n')
+        specs = os.path.join(self.root, "docs", "forge", "specs")
+        os.makedirs(specs)
+        with open(os.path.join(specs, "a.md"), "w", encoding="utf-8") as fh:
+            fh.write("# A\n\nForge specs own the ledger rule.\n")
+        r = self.run_cli(self.root, "add", "--id", "ledger", "--rule", "Forge specs own the ledger rule.",
+                         "--because", "The ledger must stay consistent across runs.",
+                         "--source", "x", "--user-approved", JUDGMENT_ALL)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not-in-spec", r.stderr)
+        self.assertIn(os.path.join("docs", "forge", "specs"), r.stderr)
+
+    def test_docs_root_outside_the_repo_is_refused(self):
+        outer = self.root
+        self.root = os.path.join(outer, "repo")
+        os.makedirs(self.root)
+        for value in ("../x", os.path.join(outer, "abs")):
+            with self.subTest(docs_root=value):
+                self.write_toml('docs_root = "%s"\n' % value)
+                for args in (("check",),
+                             ("add", "--id", "ledger", "--rule", "Keep the ledger consistent.",
+                              "--because", "The ledger must stay consistent across runs.",
+                              "--source", "x", "--user-approved", JUDGMENT_ALL)):
+                    r = self.run_cli(self.root, *args)
+                    self.assertEqual(r.returncode, 1, r.stdout)
+                    self.assertIn("docs_root", r.stderr)
+                    self.assertIn("folder inside the repo", r.stderr)
+                    self.assertIn("temper.toml", r.stderr)
+                self.assertEqual(sorted(os.listdir(outer)), ["repo"])
 
 
 if __name__ == "__main__":

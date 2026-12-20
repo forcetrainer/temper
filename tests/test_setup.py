@@ -342,6 +342,252 @@ class AdoptFixes(unittest.TestCase):
             self.assertIn("HOOK-SAYS-NO", str(cm.exception))
 
 
+LONG_RULE = " ".join(["word%d" % i for i in range(32)])  # 32 words, over the 30-word rule budget
+
+ADOPT_SPEC = """# Execution
+
+How a plan is executed.
+
+## EX1. Runs
+
+A run executes a plan, EX1-MARK.
+"""
+
+ADOPT_PLAN = """# Plan: adopted
+
+## Task 1: Run it
+
+- **Goal:** build the run
+- **Spec:** [execution#EX1]
+- **Files:** `src/run.py`
+- **Tests:** it runs
+- **Acceptance:**
+  ```
+  python3 -c "pass"
+  ```
+- **Tier:** standard (fixture)
+- **Depends:** none
+
+## Decisions made while planning
+
+- none
+"""
+
+
+def forge_constraint(cid, rule, because="Floating point rounding loses cents in the ledger totals."):
+    import temper_memory
+    return temper_memory.Constraint(id=cid, rule=rule, scope="repo", because=because, source="forge")
+
+
+class AdoptedConstraints(unittest.TestCase):
+    """DM7.3: setup records an adopted forge repo's constraints as approved."""
+
+    def forge_repo(self, repo, records=None, text=None):
+        import temper_memory
+        write(repo, "docs/forge/specs/execution.md", ADOPT_SPEC)
+        write(repo, "docs/forge/plans/plan.md", ADOPT_PLAN)
+        if records is None and text is None:
+            records = [forge_constraint("money-cents", "Keep money as integer cents everywhere."),
+                       forge_constraint("long-rule", LONG_RULE)]
+        if text is None:
+            text = temper_memory.render_constraints(records)
+        write(repo, "docs/forge/constraints.md", text)
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "forge docs")
+
+    def path(self, repo):
+        return os.path.join(repo, "docs/forge/constraints.md")
+
+    def marker_names(self, repo):
+        d = os.path.join(repo, "docs/forge/constraints.approved")
+        return sorted(os.listdir(d)) if os.path.isdir(d) else []
+
+    def brief(self, repo):
+        import temper_brief
+        return temper_brief.brief_for_task(repo, "docs/forge/plans/plan.md", 1)
+
+    def test_reproduction_adopted_repo_with_an_over_budget_rule_builds_its_first_brief(self):
+        with temp_git_repo() as repo:
+            self.forge_repo(repo)
+            self.assertFalse(os.path.exists(os.path.join(repo, "docs/forge/constraints.approved")))
+            run_setup(repo)
+            res = self.brief(repo)
+            self.assertEqual(res["constraints"], ["money-cents", "long-rule"])
+            self.assertIn("EX1-MARK", res["text"])
+            notes = "\n".join(res["notes"])
+            self.assertIn("long-rule", notes)
+            self.assertIn("word-budget", notes)
+            self.assertIn("temper_memory.py edit long-rule", notes)
+
+    def test_preview_lists_the_adopted_rules_and_warnings_before_anything_is_written(self):
+        with temp_git_repo() as repo:
+            self.forge_repo(repo)
+            plan = ts.make_plan(repo, "claude-code")
+            text = ts.format_plan(plan)
+            self.assertIn("2 rule(s)", text)
+            self.assertIn("adopts them as approved", text)
+            self.assertIn("money-cents: Keep money as integer cents everywhere.", text)
+            self.assertIn("long-rule: " + LONG_RULE, text)
+            self.assertRegex(text, r"warning.*'long-rule'.*32 words.*temper_memory.py edit long-rule --rule")
+            self.assertNotIn("fix before the first run", text)
+            self.assertEqual(self.marker_names(repo), [])
+            self.assertFalse(os.path.exists(os.path.join(repo, "temper.toml")))
+
+    def test_apply_prints_the_same_constraints_report_as_the_preview(self):
+        with temp_git_repo() as repo:
+            self.forge_repo(repo)
+            git(repo, "switch", "-q", "-c", "temper/setup")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                ts.main(["apply", "--repo", repo, "--harness", "claude-code"])
+            self.assertIn("money-cents: Keep money as integer cents everywhere.", out.getvalue())
+            self.assertIn("applied.", out.getvalue())
+
+    def test_marker_is_in_the_adoption_commit_records_each_id_and_the_check_passes(self):
+        import temper_memory
+        with temp_git_repo() as repo:
+            self.forge_repo(repo)
+            before = int(git(repo, "rev-list", "--count", "HEAD"))
+            run_setup(repo)
+            self.assertEqual(int(git(repo, "rev-list", "--count", "HEAD")), before + 1)
+            names = self.marker_names(repo)
+            self.assertEqual(len(names), 1)
+            committed = git(repo, "show", "--name-only", "--format=", "HEAD").split()
+            self.assertIn("docs/forge/constraints.approved/" + names[0], committed)
+            for line in git(repo, "show", "--numstat", "--format=", "HEAD").splitlines():
+                self.assertEqual(line.split("\t")[1], "0", line)
+            body = json.loads(read(repo, "docs/forge/constraints.approved/" + names[0]))
+            self.assertEqual(body["action"], "adopt")
+            self.assertEqual(body["ids"], ["money-cents", "long-rule"])
+            self.assertEqual(temper_memory.check_constraints(self.path(repo)), [])
+            problems, warnings = temper_memory.check_report(self.path(repo))
+            self.assertEqual(problems, [])
+            self.assertEqual(len(warnings), 1)
+
+    def test_hand_edit_after_adoption_fails_and_rerunning_setup_does_not_clear_it(self):
+        import temper_memory
+        with temp_git_repo() as repo:
+            self.forge_repo(repo)
+            run_setup(repo)
+            with open(self.path(repo), "a", encoding="utf-8") as fh:
+                fh.write("\n## sneaky\n**Rule:** Do anything at all.\n**Scope:** repo\n"
+                         "**Because:** It was edited by hand here.\n**Source:** x\n")
+            git(repo, "commit", "-q", "-am", "hand edit")
+            again = ts.make_plan(repo, "claude-code")
+            self.assertEqual([a for a in again["adds"] if "constraints.approved" in a], [])
+            self.assertIn("writes no adoption marker", ts.format_plan(again))
+            self.assertIn("fix before the first run", ts.format_plan(again))
+            ts.apply_plan(repo, again)
+            self.assertEqual(len(self.marker_names(repo)), 1)
+            problems = temper_memory.check_constraints(self.path(repo))
+            self.assertEqual(len(problems), 1)
+            self.assertIn("[direct-edit]", problems[0])
+            import temper_brief
+            with self.assertRaises(temper_brief.BriefError):
+                self.brief(repo)
+
+    def test_emptying_or_deleting_the_file_after_adoption_is_a_direct_edit(self):
+        import temper_brief
+        import temper_memory
+        for how in ("empty", "delete"):
+            with self.subTest(how=how), temp_git_repo() as repo:
+                self.forge_repo(repo)
+                run_setup(repo)
+                if how == "empty":
+                    write(repo, "docs/forge/constraints.md", "")
+                else:
+                    os.remove(self.path(repo))
+                problems = temper_memory.check_constraints(self.path(repo))
+                self.assertEqual(len(problems), 1)
+                self.assertIn("[direct-edit]", problems[0])
+                self.assertIn("money-cents", problems[0])
+                with self.assertRaises(temper_brief.BriefError) as cm:
+                    self.brief(repo)
+                self.assertIn("direct-edit", str(cm.exception))
+
+    def test_repo_adopted_before_this_change_is_told_to_run_setup_again(self):
+        import temper_brief
+        import temper_memory
+        with temp_git_repo() as repo:
+            self.forge_repo(repo)
+            run_setup(repo)
+            git(repo, "rm", "-q", "-r", "docs/forge/constraints.approved")
+            git(repo, "commit", "-q", "-m", "as adopted before the adoption marker existed")
+            problems = temper_memory.check_constraints(self.path(repo))
+            self.assertEqual(len(problems), 1)
+            self.assertIn(temper_memory.ADOPTION_HINT, problems[0])
+            with self.assertRaises(temper_brief.BriefError) as cm:
+                self.brief(repo)
+            self.assertIn("run setup again", str(cm.exception))
+            head = git(repo, "rev-parse", "HEAD").strip()
+            plan = run_setup(repo)
+            self.assertEqual(list(plan["edits"]), [])
+            self.assertEqual(git(repo, "rev-parse", "HEAD~1").strip(), head)
+            names = git(repo, "show", "--name-only", "--format=", "HEAD").split()
+            self.assertEqual(names, ["docs/forge/constraints.approved/" + self.marker_names(repo)[0]])
+            for line in git(repo, "show", "--numstat", "--format=", "HEAD").splitlines():
+                self.assertEqual(line.split("\t")[1], "0", line)
+            self.assertEqual(self.brief(repo)["constraints"], ["money-cents", "long-rule"])
+
+    def test_cap_or_duplicate_rule_is_adopted_but_listed_to_fix_and_still_fails(self):
+        import temper_memory
+        cases = {
+            "cap": [forge_constraint("rule-%d" % i, "Keep rule number %d." % i) for i in range(13)],
+            "not-duplicate": [forge_constraint("one", "Keep money as integer cents."),
+                              forge_constraint("two", "Keep money as integer cents.")],
+        }
+        for tag, records in cases.items():
+            with self.subTest(tag=tag), temp_git_repo() as repo:
+                self.forge_repo(repo, records=records)
+                plan = ts.make_plan(repo, "claude-code")
+                text = ts.format_plan(plan)
+                self.assertRegex(text, r"fix before the first run: .*(cap|repeats)")
+                ts.apply_plan(repo, plan)
+                self.assertEqual(len(self.marker_names(repo)), 1)
+                problems = temper_memory.check_constraints(self.path(repo))
+                self.assertEqual(len(problems), 1, problems)
+                self.assertTrue(problems[0].startswith("[%s]" % tag), problems)
+
+    def test_unparseable_file_gets_no_marker_and_the_preview_names_the_line(self):
+        with temp_git_repo() as repo:
+            self.forge_repo(repo, text="## ok-id\nnot a field line\n")
+            plan = ts.make_plan(repo, "claude-code")
+            text = ts.format_plan(plan)
+            self.assertEqual([a for a in plan["adds"] if "constraints.approved" in a], [])
+            self.assertIn("can't be parsed", text)
+            self.assertIn("fix before the first run: line 2", text)
+            self.assertIn("temper_memory.py", text)
+            ts.apply_plan(repo, plan)
+            self.assertEqual(self.marker_names(repo), [])
+
+    def test_existing_marker_means_setup_writes_none(self):
+        import temper_memory
+        with temp_git_repo() as repo:
+            self.forge_repo(repo)
+            temper_memory.add_constraint(
+                self.path(repo), forge_constraint("more", "Keep logs free of secrets."),
+                frozenset(temper_memory.JUDGMENT_TESTS),
+                specs_dir=os.path.join(repo, "docs/forge/specs"))
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "a marker of its own")
+            plan = ts.make_plan(repo, "claude-code")
+            self.assertEqual([a for a in plan["adds"] if "constraints.approved" in a], [])
+
+    def test_scaffold_writes_no_marker(self):
+        with temp_git_repo() as repo:
+            plan = run_setup(repo)
+            self.assertIsNone(plan["constraints"])
+            self.assertFalse(os.path.exists(os.path.join(repo, "docs/temper/constraints.approved")))
+            self.assertNotIn("constraints:", ts.format_plan(plan))
+
+    def test_guide_says_what_adoption_does_with_constraints(self):
+        guide = read(ROOT, "docs/guide/flow.md")
+        section = guide.split("**If your project used forge.**", 1)[1].split("**Before your first run", 1)[0]
+        for words in ("docs/forge/constraints.md", "approve", "constraints.approved",
+                      "warning", "fix before the first run", "run setup again", "temper_memory.py"):
+            self.assertIn(words, section)
+
+
 class CodexNoClobber(unittest.TestCase):
     def dist(self, tmp):
         return CodexInstall.dist(self, tmp)
