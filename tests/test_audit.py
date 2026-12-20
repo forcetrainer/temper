@@ -88,7 +88,7 @@ def commit_at(repo, message, when, name="f"):
 
 def make_real_run(repo, mb, strip=None, gear=3):
     """Create, fill, compact a real run in `repo` through temper_record's functions."""
-    rid = rec.new_run("login", cwd=repo)
+    rid = rec.new_run("login", cwd=repo, harness="codex")
     with open(FIXTURE, encoding="utf-8") as fh:
         events = [json.loads(l) for l in fh if l.strip()]
     for e in events:
@@ -764,7 +764,7 @@ class LocalSelectionTests(unittest.TestCase):
         self.assertIn("finish or abandon the run first", err)
         code, _, err = self.main("--run", "not-an-id")
         self.assertEqual(code, 1)
-        self.assertIn("ls .temper/runs", err)
+        self.assertIn("temper_record.py list", err)  # lists both record folders (RC2.1)
 
     def test_since_both_forms_bad_dates_and_empty(self):
         for form in ("2026-12-10", "20261210"):

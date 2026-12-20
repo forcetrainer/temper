@@ -30,7 +30,7 @@ def fixture_events():
 
 def make_run(repo, events=None):
     """A run whose live log holds the events, appended through the validator."""
-    rid = cli(repo, "new", "login").stdout.strip()
+    rid = cli(repo, "new", "login", "--harness", "codex").stdout.strip()
     evs = fixture_events() if events is None else events
     for e in evs:
         assert temper_record.validate_event(e) == [], e
@@ -148,7 +148,7 @@ class CompactTest(unittest.TestCase):
 
     def test_concurrent_appends_are_never_lost_or_resurrected(self):
         with temp_git_repo() as repo:
-            rid = cli(repo, "new", "race").stdout.strip()
+            rid = cli(repo, "new", "race", "--harness", "codex").stdout.strip()
             ok = []
             stop = threading.Event()
             def writer():
@@ -261,7 +261,7 @@ class CompactTest(unittest.TestCase):
         self.assertEqual(lines[0]["k"], "run")
         self.assertTrue(lines[0].get("dropped"))
         with temp_git_repo() as repo:
-            rid = cli(repo, "new", "big").stdout.strip()
+            rid = cli(repo, "new", "big", "--harness", "codex").stdout.strip()
             with open(os.path.join(rdir(repo, rid), "live.jsonl"), "w") as fh:
                 for e in ev:
                     fh.write(json.dumps(e) + "\n")

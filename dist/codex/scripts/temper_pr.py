@@ -14,7 +14,7 @@ The body has seven sections, in this order:
                              tokens, stops, second-family reviewer,
                              the local run-record path)
 
-Most of it comes from the run's records (.temper/runs/<run>/: live.jsonl,
+Most of it comes from the run's records (its run folder, `temper_record.py where`: live.jsonl,
 state.json, findings.jsonl). What only the orchestrator knows comes from an
 input JSON file (--input), every key optional:
   what (text), how_to_try (text or list), closes (issue numbers),
@@ -225,8 +225,6 @@ def load_run(run_id, cwd=None, allow_compact=False):
         d = temper_record.run_dir(run_id, root)
     except temper_record.RecordError as exc:
         raise PRError(str(exc))
-    if not os.path.isdir(d):
-        raise PRError("no run %s under %s; pass a run id from `ls .temper/runs`" % (run_id, os.path.dirname(d)))
     live = os.path.join(d, "live.jsonl")
     compact = os.path.join(d, "run.jsonl")
     if not os.path.exists(live) and allow_compact and os.path.exists(compact):
@@ -731,7 +729,7 @@ def _summary(run, run_id):
         out.append("- Second-family reviewer: %s." % clean(sf[-1].get("outcome", "not run")))
     else:
         out.append("- Second-family reviewer: not run.")
-    out.append("- Run record (local): `.temper/runs/%s/`." % run_id)
+    out.append("- Run record (local): `%s/`." % temper_record.show_path(run["dir"], run["root"]))
     return out
 
 
@@ -935,13 +933,12 @@ def _unnamed_runs(run, earlier):
         runs = temper_run.pr_runs(st) + ([] if temper_run._merge_base(st) else [temper_run.NO_BASE])
     except temper_run.RunError as exc:
         raise PRError(str(exc))
-    for path in sorted(glob.glob(os.path.join(glob.escape(os.path.dirname(run["dir"])), "*", "state.json"))):
-        try:
-            with open(path, encoding="utf-8") as fh:
-                if json.load(fh).get("branch") == st["branch"]:
-                    runs.append(os.path.basename(os.path.dirname(path)))
-        except (OSError, ValueError, AttributeError):
-            continue  # no branch to match; a run that committed is named by its trailer
+    # Both record folders: an earlier run on the branch may be in either (RC2.1). A run whose
+    # state can't be read has no branch to match; a run that committed is named by its trailer.
+    try:
+        runs += [r["run"] for r in temper_record.runs_info(run["root"], branch=st["branch"])]
+    except temper_record.RecordError as exc:
+        raise PRError(str(exc))
     return [rid for rid in dict.fromkeys(runs) if rid != st["run"] and rid not in earlier]
 
 
@@ -973,8 +970,14 @@ def main(argv=None):
         if not a.out:
             sys.stdout.write(body)
             return 0
-        with open(a.out, "w", encoding="utf-8") as fh:
-            fh.write(body)
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+            with open(a.out, "w", encoding="utf-8") as fh:
+                fh.write(body)
+        except OSError as exc:
+            raise PRError("could not write the PR body %s (%s): %s" % (a.out, exc, (
+                temper_record.write_fix(a.out, a.repo) if temper_record.in_record_folder(a.out, a.repo)
+                else "choose a writable --out file")))
         body_file = os.path.abspath(a.out)
         res = {"body_file": a.out, "blocked": blockers["listed"]}
         if a.pr_view:
@@ -1001,6 +1004,12 @@ def main(argv=None):
         print(json.dumps(res, indent=1, sort_keys=True))
     except PRError as exc:
         print("error: %s" % exc, file=sys.stderr)
+        return 2
+    except OSError as exc:
+        msg = temper_record.record_write_error(exc, a.repo)
+        if msg is None:
+            raise
+        print("error: %s" % msg, file=sys.stderr)
         return 2
     return 0
 

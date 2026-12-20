@@ -663,13 +663,12 @@ class EnterWorktreeTest(unittest.TestCase):
         for h in generate.HARNESSES:
             for f in ("SKILL.md", "build.md"):
                 text = read(DIST, h, "skills", "temper", f)
-                named = set(re.findall(r"<root>/\.temper/runs/<run(?: id)?>/([\w<.-]+)", text))
                 with self.subTest(harness=h, file=f):
-                    self.assertLessEqual(named, {"live.jsonl", "findings.jsonl"})
+                    # no path into a record folder is spelt (RC2.1): `where` prints those
+                    self.assertNotRegex(text, r"\.temper/(runs|briefs|pr)\b|\.git/temper")
                     for flag, path in re.findall(r"(--(?:[a-z]+-file|verdict|input|pr-view)|append <run(?: id)?> - <) "
                                                  r"(<(?:root|checkout)>/[^\s`]+)", text):
-                        self.assertTrue(path.startswith(("<checkout>/.temper/input/<run", "<root>/.temper/pr/")),
-                                        (flag, path))
+                        self.assertTrue(path.startswith("<checkout>/.temper/input/<run"), (flag, path))
 
     def test_exit_worktree_keep_and_remove_only_after_a_failed_start(self):
         self.assertIn("`ExitWorktree` and `keep`", self.skill)

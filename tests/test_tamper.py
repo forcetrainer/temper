@@ -112,7 +112,7 @@ class TamperTests(unittest.TestCase):
         script = os.path.join(ROOT, "scripts", "temper_tamper.py")
         write(self.repo, "docs/temper/specs/s.md", "# S\n\nchanged.\n")
         commit(self.repo)
-        run = temper_record.new_run("t", cwd=self.repo)
+        run = temper_record.new_run("t", cwd=self.repo, harness="codex")
         temper_record.append_event(run, {"ev": "spec.change", "path": "docs/temper/specs/s.md"}, cwd=self.repo)
         base = ["--base", self.base, "--approval", self.base]
         flagged = subprocess.run([sys.executable, script, "scan", *base], cwd=self.repo,
@@ -479,7 +479,7 @@ class HardeningTests(unittest.TestCase):
 
     def test_amendment_exempts_only_the_version_recorded(self):
         import temper_record
-        run = temper_record.new_run("t", cwd=self.repo)
+        run = temper_record.new_run("t", cwd=self.repo, harness="codex")
         write(self.repo, "docs/temper/specs/s.md", "# S\n\nRule one, amended.\n")
         ev = temper_record.append_event(run, {"ev": "spec.change", "path": "docs/temper/specs/s.md"}, cwd=self.repo)
         self.assertRegex(ev["blob"], r"^[0-9a-f]{40}$")
@@ -503,7 +503,7 @@ class HardeningTests(unittest.TestCase):
         import io
         import temper_record
         from contextlib import redirect_stderr
-        run = temper_record.new_run("t", cwd=self.repo)
+        run = temper_record.new_run("t", cwd=self.repo, harness="codex")
         temper_record.append_event(run, {"ev": "spec.change", "path": "docs/temper/specs/s.md"}, cwd=self.repo)
         with open(temper_record.live_path(run, self.repo), "a", encoding="utf-8") as fh:
             fh.write("{not json\n")

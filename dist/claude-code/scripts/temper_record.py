@@ -2,7 +2,14 @@
 """temper run records: create runs and append validated events (records RC2-RC4).
 
 Usage:
-  temper_record.py new <slug>                   create a run, print its id
+  temper_record.py new <slug> --harness claude-code|codex
+                                                 create a run in that harness's record
+                                                 folder, print its id
+  temper_record.py where <run id>                the run's record folder, brief folder,
+                                                 findings list and PR body file (JSON)
+  temper_record.py list [--stopped] [--branch B] runs in either record folder (JSON)
+  temper_record.py move <run id>                 move a run from <root>/.temper/ into
+                                                 Claude Code's record folder (resume)
   temper_record.py append <run id> <event-json>  validate and append one event
                                                  (use - to read the JSON from stdin)
   temper_record.py compact <run id>              write run.jsonl, then delete live.jsonl
@@ -12,9 +19,11 @@ Usage:
                                                  bundle compact records into one local
                                                  file (never uploads anything)
 
-Records live at the main checkout root (resolved from `git rev-parse
---git-common-dir`), never inside a linked worktree:
-  <root>/.temper/runs/<run id>/live.jsonl
+Records belong to the main checkout (resolved from `git rev-parse
+--git-common-dir`), never to a linked worktree. The record folder is chosen
+by `new` (RC2.1): on Claude Code `temper-records/` in the git common dir, on Codex
+`<root>/.temper/`; a run is `runs/<run id>/` there, its briefs `briefs/<run id>/`.
+Every other command finds a run by id in either folder.
 
 Python 3 standard library only.
 """
@@ -26,6 +35,7 @@ import math
 import os
 import re
 import secrets
+import shutil
 import tempfile
 import subprocess
 import sys
@@ -177,8 +187,32 @@ def validate_event(event, schema=None):
 
 
 # --- locations ---------------------------------------------------------------
+#
+# The record folder (RC2.1) belongs to the main checkout, never to a worktree.
+# It is chosen once, when the run is created, by the harness:
+#   claude-code  temper-records/ in the git common dir (`git rev-parse --git-common-dir`;
+#                <root>/.git/temper-records/ in an ordinary clone), which a sandboxed
+#                run checkout on Claude Code can write with no setting;
+#   codex        <root>/.temper/, which Codex's workspace-write sandbox allows.
+# Every later command finds a run by its id in whichever folder holds it (the
+# git-dir one first: a run in both is the git-dir copy), so only `new` needs
+# the harness.
+
+# The Claude Code record folder, inside the git common dir.
+GIT_DIR_RECORD_FOLDER = "temper-records"
+RECORD_HARNESSES = ("claude-code", "codex")
+HARNESS_FIX = "pass --harness claude-code or --harness codex"
+MOVING = ".moving-"  # a run copy being moved: never a run id, never listed
+# The only entries a record folder's top level ever holds, each a directory.
+# Nothing is written as a file directly in a record folder. The Claude Code
+# folder is `temper-records/`, not `temper/`, so it does not share a name with
+# the `temper/...` branch prefix (git looks up a short name such as
+# `temper/pr-<id>` as `$GIT_DIR/temper/pr-<id>` before the branch); this guard
+# just keeps the folder's top level to those three directories.
+RECORD_ENTRIES = ("runs", "briefs", "pr")
 
 _MAIN_ROOTS = {}
+_COMMON_DIRS = {}
 
 
 def main_root(cwd=None):
@@ -190,14 +224,23 @@ def main_root(cwd=None):
     cwd = os.path.abspath(cwd or os.getcwd())
     key = os.path.realpath(cwd)
     root = _MAIN_ROOTS.get(key)
-    if root is not None and os.path.isdir(key) and os.path.exists(os.path.join(root, ".git")):
+    if root is not None and os.path.isdir(key) and os.path.exists(os.path.join(root, ".git")) \
+            and os.path.isdir(_COMMON_DIRS.get(key, "")):
         return root
-    root = _find_main_root(cwd)
+    root, common = _find_main_root(cwd)
     _MAIN_ROOTS[key] = root
+    _COMMON_DIRS[key] = common
     return root
 
 
+def git_common_dir(cwd=None):
+    """The real git common dir (`git rev-parse --git-common-dir`), shared by every worktree."""
+    main_root(cwd)
+    return _COMMON_DIRS[os.path.realpath(os.path.abspath(cwd or os.getcwd()))]
+
+
 def _find_main_root(cwd):
+    """(main checkout root, real git common dir)."""
     def git(*args):
         return subprocess.run(["git", *args], cwd=cwd, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True)
@@ -214,7 +257,7 @@ def _find_main_root(cwd):
         # In the main worktree (any layout: submodule, --separate-git-dir) the
         # git dir is the common dir, and the toplevel is the root.
         if os.path.realpath(os.path.join(cwd, lines[1])) == common:
-            return lines[2]
+            return lines[2], common
     else:
         proc = git("rev-parse", "--git-common-dir")
         if proc.returncode != 0:
@@ -224,32 +267,176 @@ def _find_main_root(cwd):
         top = git("rev-parse", "--show-toplevel")
         if gitdir.returncode == 0 and top.returncode == 0 and \
                 os.path.realpath(os.path.join(cwd, gitdir.stdout.strip())) == common:
-            return top.stdout.strip()
+            return top.stdout.strip(), common
     # In a linked worktree: the usual layout is <root>/.git ...
     if os.path.basename(common) == ".git":
-        return os.path.dirname(common)
+        return os.path.dirname(common), common
     # ... otherwise (submodules etc.) the first `worktree list` entry is the main one.
     wl = git("worktree", "list", "--porcelain")
     first = wl.stdout.split("\n", 1)[0] if wl.returncode == 0 else ""
     if first.startswith("worktree "):
-        return first[len("worktree "):]
-    return os.path.dirname(common)
+        return first[len("worktree "):], common
+    return os.path.dirname(common), common
 
 
-def runs_dir(cwd=None):
-    return os.path.join(main_root(cwd), ".temper", "runs")
+def record_folder(harness, cwd=None):
+    """The record folder a run made on `harness` lives in (RC2.1)."""
+    if harness == "claude-code":
+        return os.path.join(git_common_dir(cwd), GIT_DIR_RECORD_FOLDER)
+    if harness == "codex":
+        return os.path.join(os.path.realpath(main_root(cwd)), ".temper")
+    raise RecordError("unknown harness %r; %s" % (harness, HARNESS_FIX))
 
 
-def run_dir(run_id, cwd=None):
+def record_folders(cwd=None):
+    """Both record folders, in lookup order: Claude Code's (git dir) first."""
+    return [record_folder(h, cwd) for h in RECORD_HARNESSES]
+
+
+def record_entry(folder, entry, *rest):
+    """A path in a record folder, under one of RECORD_ENTRIES: nothing else is ever
+    made at a record folder's top level."""
+    if entry not in RECORD_ENTRIES:
+        raise RecordError("%r is not a record folder entry (only %s); a record folder holds nothing else, "
+                          "so put the file under one of them" % (entry, ", ".join(RECORD_ENTRIES)))
+    return os.path.join(folder, entry, *rest)
+
+
+def runs_dir(harness, cwd=None):
+    return record_entry(record_folder(harness, cwd), "runs")
+
+
+def runs_dirs(cwd=None):
+    return [record_entry(f, "runs") for f in record_folders(cwd)]
+
+
+def _check_id(run_id):
     if not (isinstance(run_id, str) and RUN_ID_RE.fullmatch(run_id)):
         raise RecordError(
             "run id %r is not <yyyymmdd>-<slug>-<4 hex>; use the id printed by `temper_record.py new <slug>`" % run_id
         )
-    return os.path.join(runs_dir(cwd), run_id)
+
+
+def find_run(run_id, cwd=None):
+    """The folder of run `run_id`, in whichever record folder holds it, or None."""
+    _check_id(run_id)
+    for base in runs_dirs(cwd):
+        path = os.path.join(base, run_id)
+        if os.path.isdir(path):
+            return path
+    return None
+
+
+def no_run_message(run_id, cwd=None):
+    return ("no run %s under %s or %s; check the id with `temper_record.py list`, or create a run with "
+            "`temper_record.py new <slug> --harness claude-code|codex`" % (run_id, *runs_dirs(cwd)))
+
+
+def run_dir(run_id, cwd=None):
+    """The folder of an existing run; a RecordError naming both folders when there is none."""
+    path = find_run(run_id, cwd)
+    if path is None:
+        raise RecordError(no_run_message(run_id, cwd))
+    return path
 
 
 def live_path(run_id, cwd=None):
     return os.path.join(run_dir(run_id, cwd), "live.jsonl")
+
+
+def run_folder(run_dir_path):
+    """The record folder that holds a run's folder."""
+    return os.path.dirname(os.path.dirname(run_dir_path))
+
+
+def brief_dir(run_id, cwd=None):
+    """Where a run's briefs go: briefs/<run id>/ in the run's record folder (RC2.1)."""
+    return record_entry(run_folder(run_dir(run_id, cwd)), "briefs", run_id)
+
+
+def list_runs(cwd=None):
+    """{run id: run folder} over both record folders; a run in both is the git-dir copy."""
+    found = {}
+    for base in runs_dirs(cwd):
+        try:
+            names = os.listdir(base)
+        except OSError:
+            continue
+        for name in names:
+            if RUN_ID_RE.fullmatch(name) and name not in found and os.path.isdir(os.path.join(base, name)):
+                found[name] = os.path.join(base, name)
+    return dict(sorted(found.items()))
+
+
+def write_fix(path, cwd=None):
+    """The fix for a refused write under `path`, for the record folder that holds it,
+    whichever harness is running (RC2.1)."""
+    real = os.path.realpath(path)
+    git_folder = record_folder("claude-code", cwd)
+    if real == git_folder or real.startswith(git_folder + os.sep):
+        return ("the record folder is %s. On Claude Code, add the git common dir %s to the sandbox's write roots "
+                "(`sandbox.filesystem.allowWrite`); on Codex, resume the run in Claude Code, where it was made"
+                % (git_folder, git_common_dir(cwd)))
+    folder = record_folder("codex", cwd)
+    return ("the record folder is %s. On Codex, allow writes to the workspace (`--sandbox workspace-write`); "
+            "on Claude Code, leave the run checkout (`ExitWorktree` with `keep`, or `/cd %s`) and resume the run "
+            "from the main checkout, so its record is moved (`temper_record.py move <run id>`)"
+            % (folder, main_root(cwd)))
+
+
+def in_record_folder(path, cwd=None):
+    """Is `path` inside either record folder?"""
+    real = os.path.realpath(path)
+    for f in map(os.path.realpath, record_folders(cwd)):
+        if real == f or real.startswith(f + os.sep):
+            return True
+    return False
+
+
+def record_write_error(exc, cwd=None):
+    """The message for an OSError raised writing inside a record folder (naming the folder
+    and its fix), or None when the error is about some other file."""
+    path = getattr(exc, "filename", None)
+    try:
+        if isinstance(path, str) and in_record_folder(path, cwd):
+            return str(write_error(path, getattr(exc, "strerror", None) or exc, cwd))
+    except RecordError:
+        return None
+    return None
+
+
+GIT_DIR_LABEL = "<git dir>"
+
+
+def _rel_inside(path, base):
+    """`path` relative to `base` when it is inside it, else None."""
+    try:
+        rel = os.path.relpath(path, base)
+    except ValueError:  # another drive (Windows)
+        return None
+    if rel == os.pardir or rel.startswith(os.pardir + os.sep) or os.path.isabs(rel):
+        return None
+    return rel
+
+
+def show_path(path, cwd=None):
+    """A record path for text others read (the PR body, a recorded summary): never
+    absolute, so no local folder (a home folder, say) leaks. Relative to the main
+    checkout root when it is inside it; else relative to the git common dir, written
+    `<git dir>/...` (a submodule or a separate git dir); else only its name.
+    Terminal output and errors give the real path instead."""
+    real = os.path.realpath(path)
+    rel = _rel_inside(real, os.path.realpath(main_root(cwd)))
+    if rel is not None:
+        return rel
+    rel = _rel_inside(real, git_common_dir(cwd))
+    if rel is not None:
+        return GIT_DIR_LABEL if rel == os.curdir else os.path.join(GIT_DIR_LABEL, rel)
+    return os.path.basename(real)
+
+
+def write_error(path, exc, cwd=None):
+    return RecordError("could not write %s (%s): %s" % (path, exc, write_fix(path, cwd)))
 
 
 # --- commands ----------------------------------------------------------------
@@ -261,21 +448,232 @@ def slugify(text):
     return slug
 
 
-def new_run(slug, cwd=None, now=None):
-    """Create a run folder and return its id."""
+def new_run(slug, cwd=None, now=None, harness=None):
+    """Create a run folder in `harness`'s record folder and return its id.
+
+    The folder is chosen here, once (RC2.1); the id is never one that exists in
+    either record folder."""
+    if harness is None:
+        raise RecordError("say which harness the run is for, so its record goes in that harness's record folder; %s"
+                          % HARNESS_FIX)
     now = time.time() if now is None else now
-    base = runs_dir(cwd)
+    base = runs_dir(harness, cwd)
+    others = [d for d in runs_dirs(cwd) if d != base]
+    name = slugify(slug)
     for _ in range(100):
-        run_id = "%s-%s-%s" % (time.strftime("%Y%m%d", time.localtime(now)), slugify(slug), secrets.token_hex(2))
+        run_id = "%s-%s-%s" % (time.strftime("%Y%m%d", time.localtime(now)), name, secrets.token_hex(2))
+        if any(os.path.exists(os.path.join(d, run_id)) for d in others):
+            continue
         path = os.path.join(base, run_id)
         try:
-            os.makedirs(path)
+            os.makedirs(base, exist_ok=True)
+            os.mkdir(path)
         except FileExistsError:
             continue
-        with open(os.path.join(path, "start"), "w", encoding="utf-8") as fh:
-            fh.write("%.3f\n" % now)
+        except OSError as exc:
+            raise write_error(path, exc, cwd)
+        if any(os.path.exists(os.path.join(d, run_id)) for d in others):  # made meanwhile in the other folder
+            os.rmdir(path)
+            continue
+        try:
+            with open(os.path.join(path, "start"), "w", encoding="utf-8") as fh:
+                fh.write("%.3f\n" % now)
+        except OSError as exc:
+            raise write_error(path, exc, cwd)
         return run_id
     raise RecordError("could not allocate a unique run id; retry `temper_record.py new`")
+
+
+def where_run(run_id, cwd=None):
+    """Where a run's files are (RC2.1): every path a skill hands on comes from here."""
+    path = run_dir(run_id, cwd)
+    folder = run_folder(path)
+    harness = "claude-code" if os.path.realpath(folder) == os.path.realpath(record_folder("claude-code", cwd)) else "codex"
+    return {"run": run_id, "harness": harness, "folder": folder, "record": path,
+            "briefs": record_entry(folder, "briefs", run_id),
+            "findings": os.path.join(path, "findings.jsonl"),
+            "pr_body": record_entry(folder, "pr", "%s.md" % run_id)}
+
+
+def runs_info(cwd=None, stopped=False, branch=None):
+    """Every run in either record folder, oldest id first: id, record folder, whether it
+    stopped (its live log is still there) and its branch (from its state, when it has one)."""
+    out = []
+    for rid, path in list_runs(cwd).items():
+        live = os.path.exists(os.path.join(path, "live.jsonl"))
+        if stopped and not live:
+            continue
+        b = None
+        try:
+            with open(os.path.join(path, "state.json"), encoding="utf-8") as fh:
+                b = json.load(fh).get("branch")
+        except (OSError, ValueError, AttributeError):
+            b = None
+        if branch is not None and b != branch:
+            continue
+        out.append({"run": rid, "record": path, "stopped": live, "branch": b if isinstance(b, str) else None})
+    return out
+
+
+def _rmtree(path):
+    """Remove `path`; a symlink is removed, never followed."""
+    if os.path.lexists(path):
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+        else:
+            os.unlink(path)
+
+
+def _real_dir(path):
+    return os.path.isdir(path) and not os.path.islink(path)
+
+
+def _real_file(path):
+    return os.path.isfile(path) and not os.path.islink(path)
+
+
+def _start_bytes(run_path):
+    """The raw `start` file of a run folder, or None (missing, unreadable, or a symlink)."""
+    start = os.path.join(run_path, "start")
+    if not _real_file(start):
+        return None
+    try:
+        with open(start, "rb") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def _move_parts(run_id, cwd=None):
+    """(source, destination, temporary name, hidden name the source is deleted under,
+    is a directory) for each piece of a run that moves: runs/<id>/ first, then
+    briefs/<id>/ and pr/<id>.md."""
+    old, new = record_folder("codex", cwd), record_folder("claude-code", cwd)
+    out = []
+    for entry, name, is_dir in (("runs", run_id, True), ("briefs", run_id, True), ("pr", run_id + ".md", False)):
+        out.append((record_entry(old, entry, name), record_entry(new, entry, name),
+                    record_entry(new, entry, "." + name + MOVING + "tmp"),
+                    record_entry(old, entry, "." + name + MOVING + "old"), is_dir))
+    return out
+
+
+def _delete_old(path, hidden):
+    """Rename `path` to its hidden name, then delete it: a delete that is interrupted
+    leaves only the hidden name (never a run), which the next move removes."""
+    _rmtree(hidden)
+    os.rename(path, hidden)
+    _rmtree(hidden)
+
+
+def _copy_into_place(src, dst, tmp, is_dir):
+    """Copy `src` beside `dst` under the temporary name, then rename it into place.
+    A symlink at `dst` or `tmp` is removed, never followed; links inside a copied
+    folder are copied as links."""
+    _rmtree(tmp)
+    parent = os.path.dirname(dst)
+    os.makedirs(parent, exist_ok=True)
+    if is_dir:
+        shutil.copytree(src, tmp, symlinks=True)
+    else:
+        shutil.copy2(src, tmp, follow_symlinks=False)
+    if os.path.lexists(dst):
+        _rmtree(dst)
+    os.rename(tmp, dst)
+    _fsync_dir(parent)
+
+
+def move_run(run_id, cwd=None):
+    """Move a run recorded under <root>/.temper/ into Claude Code's record folder
+    (RC2.1), before a stopped run is resumed on Claude Code: its runs/<id>/ folder,
+    its briefs/<id>/ folder and its pr/<id>.md file.
+
+    Each piece is copied beside its new place under a temporary name (never read as
+    a run), and renamed into place; the briefs and PR body go first and the run
+    folder last, so once the run folder is in place everything is. Only then are
+    the old ones deleted, each renamed to a hidden name first (never read as a run),
+    so an interrupted delete never leaves half a run. A source that is a symlink or
+    the wrong kind is never followed: the move refuses. Run again, it finishes or redoes an interrupted move: when
+    the id is in both folders, the git-dir copy is the run and the leftover goes,
+    but only once the git-dir copy is shown to be the same run (a real folder,
+    not a symlink, with the same `start` file)."""
+    _check_id(run_id)
+    parts = _move_parts(run_id, cwd)
+    src, dst, tmp, gone, _ = parts[0]
+    extras = parts[1:]
+    base = os.path.dirname(dst)
+    step, moved, leftover = tmp, False, False
+    for s, d, t, g, is_dir in extras:
+        # A source temper did not make (a symlink, or the wrong kind) is never followed.
+        if os.path.lexists(s) and not (_real_dir(s) if is_dir else _real_file(s)):
+            raise RecordError(
+                "%s is not what temper made there (a symlink, or the wrong kind of file), so the run %s was not "
+                "moved and nothing was deleted; remove %s, then run `temper_record.py move %s` again from the "
+                "main checkout" % (s, run_id, s, run_id))
+    try:
+        if os.path.lexists(dst):
+            # The run is in the git dir already: finish what an interrupted move left.
+            if not _real_dir(dst):
+                raise RecordError(
+                    "%s is not a run folder temper made (it is a symlink or a file), so the run %s in %s was not "
+                    "moved and nothing was deleted; remove %s, then run `temper_record.py move %s` again from the "
+                    "main checkout" % (dst, run_id, src, dst, run_id))
+            if _real_dir(src) and (_start_bytes(src) is None or _start_bytes(src) != _start_bytes(dst)):
+                raise RecordError(
+                    "run %s is in both %s and %s, but their `start` files differ, so they may not be the same run; "
+                    "nothing was moved or deleted. Keep the folder that holds the run (compare their live.jsonl), "
+                    "move the other out of the record folders, then run `temper_record.py move %s` again from the "
+                    "main checkout" % (run_id, dst, src, run_id))
+            for s, d, t, g, is_dir in extras:
+                if os.path.lexists(s) and os.path.lexists(d) and not (_real_dir(d) if is_dir else _real_file(d)):
+                    raise RecordError(
+                        "%s is not what temper made there (a symlink, or the wrong kind of file), so %s was not "
+                        "moved and nothing was deleted; remove %s, then run `temper_record.py move %s` again from "
+                        "the main checkout" % (d, s, d, run_id))
+        else:
+            if not _real_dir(src):
+                _rmtree(tmp)
+                raise RecordError(no_run_message(run_id, cwd))
+            # The briefs and PR body first: a copy replaces any partial one left in the git dir,
+            # and the originals stay until the run folder is in place.
+            for s, d, t, g, is_dir in extras:
+                if os.path.lexists(s):
+                    step = t
+                    _copy_into_place(s, d, t, is_dir)
+            step = tmp
+            _rmtree(tmp)
+            os.makedirs(base, exist_ok=True)
+            shutil.copytree(src, tmp, symlinks=True)
+            step = dst
+            os.rename(tmp, dst)
+            _fsync_dir(base)
+            moved = True
+        # The git-dir copy is the run: what is left in .temper goes, each piece renamed to
+        # its hidden name first, so a delete that is interrupted never leaves half a run.
+        step = tmp
+        _rmtree(tmp)
+        for s, d, t, g, is_dir in extras:
+            step = t
+            _rmtree(t)
+            step = g
+            _rmtree(g)
+            if os.path.lexists(s):
+                if not os.path.lexists(d):  # the run folder moved before this piece did
+                    _copy_into_place(s, d, t, is_dir)
+                step = s
+                _delete_old(s, g)
+        step = gone
+        _rmtree(gone)
+        if _real_dir(src):
+            step = src
+            leftover = not moved
+            _delete_old(src, gone)
+    except OSError as exc:
+        now = run_dir(run_id, cwd) if find_run(run_id, cwd) else src
+        fix = write_fix(step, cwd)
+        raise RecordError("could not move run %s into %s (%s); nothing is lost, the run is in %s. %s; then run "
+                          "`temper_record.py move %s` again from the main checkout, before entering the run checkout"
+                          % (run_id, base, exc, now, fix[0].upper() + fix[1:], run_id))
+    return {"run": run_id, "record": dst, "moved": moved, "removed_leftover": leftover}
 
 
 def _elapsed(path, now=None):
@@ -376,8 +774,6 @@ def append_event(run_id, event, cwd=None, now=None):
     cannot be computed, `blob` is NULL_BLOB, which exempts no existing file.
     """
     path = run_dir(run_id, cwd)
-    if not os.path.isdir(path):
-        raise RecordError("no run %s under %s; create it with `temper_record.py new <slug>`" % (run_id, runs_dir(cwd)))
     if not isinstance(event, dict):
         raise RecordError("event must be a JSON object; pass {\"ev\": ..., \"t\": ...}")
     event = dict(event)
@@ -402,7 +798,10 @@ def append_event(run_id, event, cwd=None, now=None):
     live = os.path.join(path, "live.jsonl")
     if os.path.exists(out):
         raise _closed_error(run_id)
-    fd = os.open(live, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    try:
+        fd = os.open(live, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    except OSError as exc:
+        raise write_error(live, exc, cwd)
     token = None
     try:
         token = _lock(fd)
@@ -415,8 +814,11 @@ def append_event(run_id, event, cwd=None, now=None):
         if not _same_file(fd, live):  # compact unlinked it while we waited
             raise _closed_error(run_id)
         view = memoryview(data)
-        while view:  # a single write normally; loop only on a short write
-            view = view[os.write(fd, view):]
+        try:
+            while view:  # a single write normally; loop only on a short write
+                view = view[os.write(fd, view):]
+        except OSError as exc:
+            raise write_error(live, exc, cwd)
     finally:
         _unlock(fd, token)
         os.close(fd)
@@ -938,8 +1340,6 @@ def compact_run(run_id, cwd=None):
     path = run_dir(run_id, cwd)
     live = os.path.join(path, "live.jsonl")
     out = os.path.join(path, "run.jsonl")
-    if not os.path.isdir(path):
-        raise RecordError("no run %s under %s; check the id with `ls .temper/runs`" % (run_id, runs_dir(cwd)))
     already = RecordError("run %s is already compacted (no live.jsonl); read it with `temper_record.py show %s`" % (run_id, run_id))
     try:
         fd = os.open(live, os.O_RDWR)
@@ -975,7 +1375,8 @@ def compact_run(run_id, cwd=None):
             if len(check) != len(lines):
                 raise OSError("written record does not read back")
         except OSError as exc:
-            raise RecordError("could not write %s (%s); live.jsonl was kept, fix the folder's permissions or disk space and rerun `temper_record.py compact %s`" % (out, exc, run_id))
+            raise RecordError("could not write %s (%s); live.jsonl was kept. Free disk space if it is full; %s. "
+                              "Then rerun `temper_record.py compact %s`" % (out, exc, write_fix(out, cwd), run_id))
         if os.name == "nt":  # Windows cannot unlink a file that is open
             _unlock(fd, token)
             os.close(fd)
@@ -1111,7 +1512,7 @@ def _load_target(target, cwd=None):
     if os.path.exists(live):
         events, bad = _read_jsonl(live)
         return compact_events(events, target, skipped=bad, start=read_start(path))
-    raise RecordError("run %s has no run.jsonl or live.jsonl; check the id with `ls .temper/runs`, or pass a record file path" % target)
+    raise RecordError("run %s has no run.jsonl or live.jsonl in %s; check the id with `temper_record.py list`, or pass a record file path" % (target, path))
 
 
 def show_run(target, cwd=None):
@@ -1403,19 +1804,21 @@ def export_prepare(run_ids=(), since=None, strip_summaries=False, strip_paths=Fa
                    out=None, cwd=None, now=None, resolver=gh_merge_commit, use_gh=True):
     """Build the bundle in memory. Returns a dict with the preview text, the
     bundle text and the output path. Nothing is written or sent."""
-    base = runs_dir(cwd)
     skipped_runs = []
     if run_ids:
         chosen = list(run_ids)
+        where = {}
         for rid in chosen:
-            if not os.path.exists(os.path.join(run_dir(rid, cwd), "run.jsonl")):
+            where[rid] = run_dir(rid, cwd)
+            if not os.path.exists(os.path.join(where[rid], "run.jsonl")):
                 raise RecordError("run %s has no run.jsonl; write it with `temper_record.py compact %s` first" % (rid, rid))
     else:
-        found = sorted(d for d in (os.listdir(base) if os.path.isdir(base) else []) if RUN_ID_RE.fullmatch(d))
+        where = list_runs(cwd)
+        found = list(where)
         if since:
             key = _since_key(since)
             found = [d for d in found if d[:8] >= key]
-        chosen = [d for d in found if os.path.exists(os.path.join(base, d, "run.jsonl"))]
+        chosen = [d for d in found if os.path.exists(os.path.join(where[d], "run.jsonl"))]
         skipped_runs = [d for d in found if d not in chosen]
         if not chosen:
             raise RecordError("no compacted runs to export; run `temper_record.py compact <run id>` first, or pass run ids")
@@ -1426,7 +1829,7 @@ def export_prepare(run_ids=(), since=None, strip_summaries=False, strip_paths=Fa
     lines, per_run, fields, bad_total, notes = [], [], set(), 0, []
     unknown = 0
     for rid in chosen:
-        recs, bad = _read_record(os.path.join(base, rid, "run.jsonl"))
+        recs, bad = _read_record(os.path.join(where[rid], "run.jsonl"))
         bad_total += bad
         if recs and recs[0].get("k") == "run" and isinstance(recs[0].get("pr"), int):
             merged = "unknown"
@@ -1515,12 +1918,50 @@ def export_runs(*args, dry_run=False, **kw):
 
 def main(argv=None, stdin=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    usage = ("usage: temper_record.py new <slug> | append <run id> <event-json | -> | compact <run id> | "
-             "show <run id | file> | export [run id ...] [--since <date>] [--strip-summaries] "
+    usage = ("usage: temper_record.py new <slug> --harness claude-code|codex | append <run id> <event-json | -> | "
+             "compact <run id> | show <run id | file> | where <run id> | list [--stopped] [--branch <branch>] | "
+             "move <run id> | export [run id ...] [--since <date>] [--strip-summaries] "
              "[--strip-paths] [--out <file>] [--dry-run] [--no-gh]")
     try:
-        if len(argv) == 2 and argv[0] == "new":
-            print(new_run(argv[1]))
+        if argv and argv[0] == "new":
+            slug, harness, rest = None, None, argv[1:]
+            while rest:
+                a = rest.pop(0)
+                if a == "--harness":
+                    if not rest:
+                        raise RecordError("--harness needs a value; %s" % HARNESS_FIX)
+                    harness = rest.pop(0)
+                elif a.startswith("--harness="):
+                    harness = a.split("=", 1)[1]
+                elif a.startswith("-") or slug is not None:
+                    raise RecordError("unexpected %r; usage: temper_record.py new <slug> --harness claude-code|codex" % a)
+                else:
+                    slug = a
+            if slug is None:
+                raise RecordError("new needs a slug; usage: temper_record.py new <slug> --harness claude-code|codex")
+            if harness is None:
+                raise RecordError("new needs the harness, which picks the run's record folder; %s" % HARNESS_FIX)
+            if harness not in RECORD_HARNESSES:
+                raise RecordError("unknown harness %r; %s" % (harness, HARNESS_FIX))
+            print(new_run(slug, harness=harness))
+            return 0
+        if len(argv) == 2 and argv[0] == "where":
+            print(json.dumps(where_run(argv[1]), indent=1, sort_keys=True))
+            return 0
+        if len(argv) == 2 and argv[0] == "move":
+            print(json.dumps(move_run(argv[1]), indent=1, sort_keys=True))
+            return 0
+        if argv and argv[0] == "list":
+            stopped, branch, rest = False, None, argv[1:]
+            while rest:
+                a = rest.pop(0)
+                if a == "--stopped":
+                    stopped = True
+                elif a == "--branch" and rest:
+                    branch = rest.pop(0)
+                else:
+                    raise RecordError("unexpected %r; usage: temper_record.py list [--stopped] [--branch <branch>]" % a)
+            print(json.dumps(runs_info(stopped=stopped, branch=branch), indent=1, sort_keys=True))
             return 0
         if len(argv) == 3 and argv[0] == "append":
             raw = (stdin or sys.stdin).read() if argv[2] == "-" else argv[2]

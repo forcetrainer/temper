@@ -12,7 +12,14 @@ You're needed at two points: **agreeing what to build** and **checking the resul
 
 Run `setup` first. It adds Temper's folders and settings to your project, and checks that your machine can do what a run needs. It shows you what it will add before it adds it, and it never merges anything.
 
-On Claude Code, setup also tells git to ignore `.claude/worktrees/`, where each run's copy of your code lives. It names the one setting a run needs, and never changes it for you: your project's main folder must be in the sandbox's write roots.
+On Claude Code, setup also tells git to ignore `.claude/worktrees/`, where each run's copy of your code lives. A run needs no sandbox setting: setup says so, and never changes your settings.
+
+**Where run records are.** Each run keeps a short record on your machine, never committed, in a place the run's copy of your code can write without any setting:
+
+- **On Claude Code,** in a `temper` folder inside your project's `.git` folder (where git keeps its own data, so git never shows it as a change). In a submodule, or a project whose git folder lives somewhere else, it is inside that git folder.
+- **On Codex,** in the `.temper` folder in your project's main folder.
+
+You never need to look there yourself: Temper's commands find a run by its id, in either place. A project used with both keeps each run where it was made. Runs recorded in `.temper` before Claude Code runs moved into the git folder stay there: you can still see, export, audit and follow them up, and resuming a stopped one on Claude Code moves its record into the git folder first. When Temper can't save a record, it names the folder and what to change.
 
 **Before your first run, commit and push setup's changes.** Setup offers to do this for you on a branch and open a pull request. You merge that pull request. A run starts from the main branch on GitHub, so until setup's changes are there, the first check fails and the run stops.
 
@@ -96,7 +103,9 @@ You don't lose finished work. What happens depends on what stopped:
 - **An agent stalls or takes too long** (30 minutes by default). Temper stops it, sets its unfinished edits aside, and gives the task to a fresh agent, which starts from the last commit. If that one fails the same way, the task is marked blocked. Temper carries on with tasks that don't depend on it, and the blocked one leads the PR.
 - **The session ends partway,** because it crashed, hit a usage limit or you stopped it. Next time you ask Temper for something, it lists the stopped run and asks whether to **resume** or **abandon** it. Resuming keeps every finished task and continues the unfinished one from its last commit. Abandoning ends the run but keeps its branch.
 
-Edits that were set aside are saved as a patch file in `.temper/runs/<run id>/salvage/` in your project's main folder, in case you want something from them. Temper doesn't build on them.
+Edits that were set aside are saved as a patch file in the run's record (in a `salvage` folder; Temper tells you the file's path when it saves one), in case you want something from them. Temper doesn't build on them.
+
+**Resuming an older run on Claude Code.** A run whose record is still in `.temper` has it moved into the git folder first, from your project's main folder. If your session is inside that run's copy of the code, Temper asks you to leave it (or `/cd` to your project's folder) and waits.
 
 **Don't delete a stopped run's copy of the code if you want to resume it.** Without that folder in `.claude/worktrees/` (`.temper/worktrees/` on Codex), the run can only be abandoned.
 
@@ -188,5 +197,5 @@ A bundle file may come from someone else. Text inside it is shown as data, and t
 Temper is honest about what it can't guarantee yet.
 
 - **Reviewers are told not to change your files, but nothing forces them.** On Codex, an agent can't set its own safety limits. On Claude Code, reviewers are allowed to run commands. So "read-only" depends on the reviewer's instructions alone.
-- **Agents can write to Temper's run files.** The files that track a run's state sit in your project folder, where an agent could change them. Temper checks the records afterwards, but it can't stop the change.
+- **Agents can write to Temper's run files.** The files that track a run's state sit in your project (on Claude Code in its git folder), where an agent could change them. Temper checks the records afterwards, but it can't stop the change.
 - **A clean merge can't shrink a follow-up's review.** When you ask for follow-up work on an open pull request and the latest main merges in with no conflicts, Temper still can't tell which parts of the merge need less checking. It reviews the whole change again.

@@ -334,7 +334,7 @@ class NoTestHarnessTests(unittest.TestCase):
             self.assertEqual(res["question"]["recommended"], "setup")
             self.assertIn("minimal test harness", res["question"]["text"])
             self.assertIn("acceptance commands only", res["question"]["text"])
-            run = temper_record.new_run("bu0", cwd=f.repo)
+            run = temper_record.new_run("bu0", cwd=f.repo, harness="codex")
             tr.record_test_harness_answer(f.repo, run, "acceptance-only", wait=12)
             q = events(f.repo, run, "question")
             self.assertEqual(len(q), 1)
@@ -347,7 +347,7 @@ class NoTestHarnessTests(unittest.TestCase):
 
     def test_setup_answer_is_recorded_without_a_ruling(self):
         with Fixture() as f:
-            run = temper_record.new_run("bu0", cwd=f.repo)
+            run = temper_record.new_run("bu0", cwd=f.repo, harness="codex")
             tr.record_test_harness_answer(f.repo, run, "setup")
             self.assertEqual(events(f.repo, run, "question")[0]["matched"], True)
             self.assertEqual(events(f.repo, run, "ruling"), [])
@@ -386,7 +386,7 @@ class RunStartTests(unittest.TestCase):
         cfg = ('[reviewer]\ncommand = "second-opinion --json"\nhealth = "second-opinion --version"\n'
                '[models.claude-code.complex]\neffort = "max"\n')
         with Fixture(config=cfg) as f:
-            run = temper_record.new_run("start", cwd=f.repo)
+            run = temper_record.new_run("start", cwd=f.repo, harness="codex")
             res = tr.start_run(f.repo, run, 3, "feature", "claude-code", source="#12",
                                specs=["docs/temper/specs/alpha.md"], harness_version="2.1",
                                preflight=self.fake_preflight(reviewer=True))
@@ -410,7 +410,7 @@ class RunStartTests(unittest.TestCase):
             res.update(alerts=["gh", "push"], stale_base=True)
             return res
         with Fixture() as f:
-            run = temper_record.new_run("start", cwd=f.repo)
+            run = temper_record.new_run("start", cwd=f.repo, harness="codex")
             tr.start_run(f.repo, run, 3, "feature", "claude-code", preflight=pre)
             alerts = events(f.repo, run, "alert")
             self.assertEqual([a["kind"] for a in alerts], ["preflight"] * 3)
@@ -421,13 +421,13 @@ class RunStartTests(unittest.TestCase):
     def test_run_start_reads_the_committed_config_not_the_working_tree(self):
         with Fixture(config='[reviewer]\ncommand = "committed-reviewer"\n') as f:
             write(os.path.join(f.repo, "temper.toml"), '[reviewer]\ncommand = "sneaky-reviewer"\n')
-            run = temper_record.new_run("start", cwd=f.repo)
+            run = temper_record.new_run("start", cwd=f.repo, harness="codex")
             tr.start_run(f.repo, run, 3, "feature", "claude-code", preflight=self.fake_preflight())
             self.assertEqual(self.seen[1], "committed-reviewer")
 
     def test_a_stopping_preflight_records_a_stop_with_the_fix(self):
         with Fixture() as f:
-            run = temper_record.new_run("start", cwd=f.repo)
+            run = temper_record.new_run("start", cwd=f.repo, harness="codex")
             res = tr.start_run(f.repo, run, 1, "bug", "claude-code", preflight=self.fake_preflight(stop=True))
             self.assertEqual(res["stop"]["recommended"], "make .git writable")
             stops = events(f.repo, run, "stop")
@@ -458,7 +458,7 @@ class TaskLoopTests(unittest.TestCase):
 
     def start(self, f, files=None, gate=None):
         g(f.repo, "switch", "-q", "-c", "run-branch")
-        run = temper_record.new_run("loop", cwd=f.repo)
+        run = temper_record.new_run("loop", cwd=f.repo, harness="codex")
         tr.init_run(f.repo, run, "docs/temper/plans/plan.md", tamper_gate=gate)
         lane = tr.start_task(f.repo, run, 1)
         for name, text in (files or {}).items():
@@ -590,7 +590,7 @@ class TaskLoopTests(unittest.TestCase):
     def test_the_gate_is_on_for_runs_started_with_run_start(self):
         with Fixture(plan=self.PLAN1) as f:
             g(f.repo, "switch", "-q", "-c", "run-branch")
-            run = temper_record.new_run("loop", cwd=f.repo)
+            run = temper_record.new_run("loop", cwd=f.repo, harness="codex")
             tr.start_run(f.repo, run, 3, "feature", "claude-code", preflight=RunStartTests().fake_preflight())
             tr.init_run(f.repo, run, "docs/temper/plans/plan.md")
             tr.start_task(f.repo, run, 1)
@@ -693,7 +693,7 @@ class PinnedPlanBriefTests(unittest.TestCase):
     def test_task_brief_with_run_reads_the_pinned_plan(self):
         with Fixture() as f:
             g(f.repo, "switch", "-q", "-c", "run-branch")
-            run = temper_record.new_run("pin", cwd=f.repo)
+            run = temper_record.new_run("pin", cwd=f.repo, harness="codex")
             tr.init_run(f.repo, run, "docs/temper/plans/plan.md")
             plan = os.path.join(f.repo, "docs/temper/plans/plan.md")
             with open(plan, encoding="utf-8") as fh:

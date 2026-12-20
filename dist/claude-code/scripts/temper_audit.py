@@ -5,7 +5,7 @@ Usage:
   temper_audit.py [--run <run id> ... | --since <date> | file ...] [--json] [--gh <command>] [--no-gh] [--repo <dir> ...]
 
 Which runs (records RC8.1): with no arguments, every local compact record
-(`.temper/runs/*/run.jsonl` at the main checkout root). `--run <run id>`
+(`runs/*/run.jsonl` in both record folders of the main checkout, RC2.1). `--run <run id>`
 (repeatable) picks local records by id; `--since <date>` (YYYY-MM-DD or
 YYYYMMDD) picks local records whose run id date is on or after it. File
 arguments are compact records (run.jsonl) or export bundles (several records
@@ -45,7 +45,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from temper_record import NOT_RUN_MARK, SECOND_FAMILY, TIMELINE_CAP, RecordError, is_not_run, runs_dir  # noqa: E402
+from temper_record import (NOT_RUN_MARK, SECOND_FAMILY, TIMELINE_CAP, RecordError, find_run, is_not_run,  # noqa: E402
+                           list_runs, no_run_message, runs_dirs)
 
 
 class AuditError(Exception):
@@ -761,29 +762,29 @@ def select_local(run_ids=(), since=None, cwd=None):
     A named run id that is unknown or not compacted, a bad date, or a selection
     that matches no compacted run raises AuditError naming the fix."""
     try:
-        base = runs_dir(cwd)
+        where = list_runs(cwd)
+        base = " or ".join(runs_dirs(cwd))
     except RecordError as exc:
         raise AuditError("%s; or pass record or bundle files" % exc)
     if run_ids:
         paths = []
         for rid in dict.fromkeys(run_ids):
             if not RUN_ID_RE.fullmatch(rid):
-                raise AuditError("run id %r is not <yyyymmdd>-<slug>-<4 hex>; check the id with `ls .temper/runs`"
+                raise AuditError("run id %r is not <yyyymmdd>-<slug>-<4 hex>; check the id with `temper_record.py list`"
                                  % clean_text(rid, 80))
-            path = os.path.join(base, rid)
-            if not os.path.isdir(path):
-                raise AuditError("no run %s under %s; check the id with `ls .temper/runs`" % (rid, base))
+            path = find_run(rid, cwd)
+            if path is None:
+                raise AuditError(no_run_message(rid, cwd))
             record = os.path.join(path, "run.jsonl")
             if not os.path.isfile(record):
                 raise AuditError("run %s has no compact record yet; %s" % (rid, NOT_COMPACTED_FIX % rid))
             paths.append(record)
         return paths, []
     key = since_key(since) if since is not None else None
-    found = sorted(d for d in (os.listdir(base) if os.path.isdir(base) else [])
-                   if RUN_ID_RE.fullmatch(d) and os.path.isdir(os.path.join(base, d)))
+    found = list(where)
     if key:
         found = [d for d in found if d[:8] >= key]
-    chosen = [d for d in found if os.path.isfile(os.path.join(base, d, "run.jsonl"))]
+    chosen = [d for d in found if os.path.isfile(os.path.join(where[d], "run.jsonl"))]
     skipped = [d for d in found if d not in chosen]
     if not chosen:
         what = "no compacted runs since %s" % key if key else "no compacted runs"
@@ -793,7 +794,7 @@ def select_local(run_ids=(), since=None, cwd=None):
     if skipped:
         notes.append("skipped %d run(s) with no compact record yet (still running, or stopped and waiting to resume): %s"
                      % (len(skipped), ", ".join(skipped)))
-    return [os.path.join(base, d, "run.jsonl") for d in chosen], notes
+    return [os.path.join(where[d], "run.jsonl") for d in chosen], notes
 
 
 USAGE = ("usage: temper_audit.py [--run <run id> ... | --since <date> | file ...] [--json] [--gh <cmd>] "
