@@ -15,13 +15,21 @@ Four are judgment calls and need the user's approval, passed explicitly with
 not-obvious. Every refusal names the test that failed.
 
 Other refusals: the cap of 12 constraints, per-field word budgets, a duplicate
-id or a duplicate rule, and a malformed field.
+id or a duplicate rule, and a malformed field. Word budgets apply when a rule
+is written: add checks every field, edit only the fields it changes. On read
+(check, and the check before every brief) a field over its budget is a
+warning that never fails the check.
 
 Markers: each approved change writes one JSON file into the marker directory
 (default: constraints.approved/ beside the constraints file, committed with the
 repo so a fresh clone still checks clean). The file name is a hash of the change
 (action, id, content hash before and after). check accepts the current file
-only if its content hash equals the 'after' hash of some marker.
+only if its content hash equals the 'after' hash of some marker. Setup's
+adoption of a forge repo writes one 'adopt' marker that records the file as it
+stands and each adopted rule's id (docs-model DM7.3).
+
+With no --file, the file is <docs_root>/constraints.md, docs_root read from
+temper.toml at the repo's top level (docs/temper when there is none).
 
 Python 3 standard library only. Every error names its fix.
 """
@@ -30,6 +38,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, replace
@@ -43,9 +52,11 @@ ID_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 MIN_REASON_WORDS = 4
 JUDGMENT_TESTS = ("specific", "checkable", "durable", "not-obvious")
 MECHANICAL_TESTS = ("has-reason", "not-in-spec")
-DEFAULT_FILE = "docs/temper/constraints.md"
+DEFAULT_DOCS_ROOT = "docs/temper"  # when temper.toml is absent (DM7.1)
+CONFIG_FILE = "temper.toml"
+DEFAULT_FILE = DEFAULT_DOCS_ROOT + "/constraints.md"
 MARKER_DIR_NAME = "constraints.approved"  # sits beside the constraints file, committed with the repo
-DEFAULT_SPECS_DIR = "docs/temper/specs"
+DEFAULT_SPECS_DIR = DEFAULT_DOCS_ROOT + "/specs"
 
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _HEADING_RE = re.compile(r"^## (.+)$")
@@ -165,10 +176,35 @@ def parse_constraints(text):
     return records
 
 
+def budget_defects(record, fields=None):
+    """Fields of ``record`` over their word budget, as '[word-budget] ...'
+    messages naming the rule and its edit command. ``fields``: check only
+    these (an edit checks the fields it changes); None checks every field."""
+    out = []
+    for f, budget in WORD_BUDGETS.items():
+        if fields is not None and f not in fields:
+            continue
+        words = len(getattr(record, f).split())
+        if words > budget:
+            out.append(
+                "[word-budget] constraint '{}': field '{}' has {} words, over its "
+                "{}-word budget. Shorten it with: temper_memory.py edit {} --{} "
+                "<value>.".format(record.id, f, words, budget, record.id, f)
+            )
+    return out
+
+
+def budget_warnings(records):
+    """On read, a field over its budget is a warning, never a failure (DM7.2)."""
+    return [d for r in records for d in budget_defects(r)]
+
+
 def validate_records(records):
-    """Every defect in the set, in one pass: the cap, id form and length,
-    required fields, control characters, word budgets, duplicate ids and
-    duplicate rules. Returns a list of messages (empty when clean)."""
+    """Every failing defect in the set, in one pass: the cap, id form and
+    length, required fields, control characters, duplicate ids and duplicate
+    rules. Word budgets are not here: they are checked when a rule is written
+    (authoring_failures) and only warned about on read (budget_warnings).
+    Returns a list of messages (empty when clean)."""
     defects = []
     if len(records) > CAP:
         defects.append(
@@ -202,14 +238,6 @@ def validate_records(records):
                     "each field must be one line. Remove it with "
                     "temper_memory.py edit {} --{} <value>.".format(where, f, r.id, f)
                 )
-        for f, budget in WORD_BUDGETS.items():
-            words = len(getattr(r, f).split())
-            if words > budget:
-                defects.append(
-                    "[word-budget] {}: field '{}' has {} words, over its {}-word "
-                    "budget. Shorten it with: temper_memory.py edit {} --{} "
-                    "<value>.".format(where, f, words, budget, r.id, f)
-                )
         key = _norm(r.rule)
         if key in seen_rules:
             defects.append(
@@ -236,16 +264,18 @@ def _spec_text(specs_dir):
     return _norm("\n".join(chunks))
 
 
-def authoring_failures(candidate, existing, approved, specs_dir, editing=False):
+def authoring_failures(candidate, existing, approved, specs_dir, editing=False, changed=None):
     """Run the six authoring tests and the format rules on a candidate that
     would sit beside ``existing``. Returns a list of (test, message); empty
     means the candidate passes. ``approved`` is a set of judgment-test names
     the user has approved. ``editing`` means the candidate replaces the
-    existing record with the same id, so that id is not a collision."""
+    existing record with the same id, so that id is not a collision.
+    ``changed``: the fields an edit changes; only those are held to their word
+    budget (None, as for an add: every field)."""
     failures = []
     others = [r for r in existing if r.id != candidate.id]
 
-    for defect in validate_records([candidate]):
+    for defect in validate_records([candidate]) + budget_defects(candidate, changed):
         tag, msg = defect[1:].split("] ", 1)
         failures.append((tag, msg))
     if not editing and any(r.id == candidate.id for r in existing):
@@ -360,23 +390,46 @@ def _save(path, records):
     return text
 
 
+def marker_content(body, approved=()):
+    """(file name, file text) for a marker body. The name is the hash of the
+    change (the body before approved_tests and key are added)."""
+    key = _sha(json.dumps(body, sort_keys=True))
+    body = dict(body, approved_tests=sorted(approved), key=key)
+    return key + ".json", json.dumps(body, indent=2, sort_keys=True) + "\n"
+
+
 def write_marker(marker_dir, action, cid, before_text, after_text, approved):
     """Record one approved change. The file name is the hash of the change."""
-    body = {
+    name, text = marker_content({
         "action": action,
         "id": cid,
         "before": _sha(before_text),
         "after": _sha(after_text),
-    }
-    key = _sha(json.dumps(body, sort_keys=True))
-    body["approved_tests"] = sorted(approved)
-    body["key"] = key
+    }, approved)
     os.makedirs(marker_dir, exist_ok=True)
-    path = os.path.join(marker_dir, key + ".json")
+    path = os.path.join(marker_dir, name)
     with open(path, "w", encoding="utf-8") as fh:
-        json.dump(body, fh, indent=2, sort_keys=True)
-        fh.write("\n")
+        fh.write(text)
     return path
+
+
+def adoption_marker(text):
+    """The adoption marker (DM7.3) for a constraints file adopted as it stands:
+    (file name, file text). It records the file's hash as approved and each
+    adopted rule's id, so a later emptying or deletion is caught as a direct
+    edit. Raises ConstraintError when the file can't be parsed."""
+    records = parse_constraints(text)
+    return marker_content({
+        "action": "adopt",
+        "ids": [r.id for r in records],
+        "before": _sha(text),
+        "after": _sha(text),
+    })
+
+
+def has_markers(marker_dir):
+    """Does the marker directory hold any marker at all?"""
+    return os.path.isdir(marker_dir) and any(n.endswith(".json") for n in os.listdir(marker_dir))
 
 
 def _marker_afters(marker_dir):
@@ -395,8 +448,8 @@ def _marker_afters(marker_dir):
 
 
 def _marker_live_ids(marker_dir):
-    """Ids the markers record as added more often than removed: entries the
-    file should still hold."""
+    """Ids the markers record as added (or adopted) more often than removed:
+    entries the file should still hold."""
     net = {}
     if not os.path.isdir(marker_dir):
         return []
@@ -406,10 +459,18 @@ def _marker_live_ids(marker_dir):
         try:
             with open(os.path.join(marker_dir, name), encoding="utf-8") as fh:
                 body = json.load(fh)
-            action, cid = body["action"], body["id"]
+            action = body["action"]
+            if action == "adopt":
+                if not isinstance(body["ids"], list):
+                    continue
+                ids = [cid for cid in body["ids"] if isinstance(cid, str)]
+            else:
+                ids = [body["id"]]
         except (OSError, ValueError, KeyError, TypeError):
             continue
-        net[cid] = net.get(cid, 0) + {"add": 1, "remove": -1}.get(action, 0)
+        step = {"add": 1, "adopt": 1, "remove": -1}.get(action, 0)
+        for cid in ids:
+            net[cid] = net.get(cid, 0) + step
     return sorted(cid for cid, n in net.items() if n > 0)
 
 
@@ -451,7 +512,8 @@ def edit_constraint(path, cid, changes, approved, marker_dir=None, specs_dir=DEF
             tests=("format",),
         )
     candidate = replace(current, **changes)
-    failures = authoring_failures(candidate, existing, approved, specs_dir, editing=True)
+    failures = authoring_failures(candidate, existing, approved, specs_dir, editing=True,
+                                  changed=set(changes))
     if failures:
         _refuse(cid, failures)
     updated = [candidate if r.id == cid else r for r in existing]
@@ -483,9 +545,21 @@ def _find(records, cid, path):
     )
 
 
+ADOPTION_HINT = ("if this repo was adopted from forge, run setup again; it shows the rules and "
+                 "records them as approved")
+
+
 def check_constraints(path, marker_dir=None):
     """Format check plus direct-edit detection. Returns a list of problems;
-    empty means the file is valid and every change has a marker."""
+    empty means the file is valid and every change has a marker. A field over
+    its word budget is not a problem here: see check_report."""
+    return check_report(path, marker_dir)[0]
+
+
+def check_report(path, marker_dir=None):
+    """(problems, warnings). Problems fail the check: format, the cap,
+    duplicate ids or rules, a direct edit. Warnings never do: a field over its
+    word budget (DM7.2)."""
     marker_dir = marker_dir or marker_dir_for(path)
     text = _read(path)
     records = []
@@ -493,7 +567,11 @@ def check_constraints(path, marker_dir=None):
         try:
             records = parse_constraints(text)
         except ConstraintError as exc:
-            return ["[format] " + str(exc)]
+            return ["[format] " + str(exc)], []
+    return _check_records(path, marker_dir, text, records), budget_warnings(records)
+
+
+def _check_records(path, marker_dir, text, records):
     if not records:  # missing, empty, or a title and no entries: fine, unless the markers say entries should be there
         live = _marker_live_ids(marker_dir)
         if live:
@@ -508,14 +586,48 @@ def check_constraints(path, marker_dir=None):
         return []
     problems = list(validate_records(records))
     if _sha(text) not in _marker_afters(marker_dir):
+        hint = ""
+        if not has_markers(marker_dir):
+            hint = " There are no markers at all: {}.".format(ADOPTION_HINT)
         problems.append(
             "[direct-edit] {} changed with no approval marker in {}. Someone "
             "edited the file by hand. Revert that edit, or make the change with "
             "temper_memory.py add, edit or remove, which writes the marker. If "
             "the markers were never written on this machine (the directory is "
-            "git-ignored), re-run the change through the script.".format(path, marker_dir)
+            "git-ignored), re-run the change through the script.{}".format(path, marker_dir, hint)
         )
     return problems
+
+
+def adoption_report(path, marker_dir=None):
+    """What setup's adoption does with the constraints file (DM7.3), for both
+    the preview and the apply step. Changes nothing. Returns a dict:
+      file      the constraints file;
+      records   the rules adopted as approved (empty when no marker is written);
+      marker    (file name, file text) of the adoption marker, or None;
+      reason    why no marker: 'no-rules', 'has-markers', 'unparseable', or None;
+      problems  what the check would still fail on once the marker is written
+                (or, with no marker to write, what it fails on now);
+      warnings  fields over their word budget (never fail the check)."""
+    marker_dir = marker_dir or marker_dir_for(path)
+    text = _read(path)
+    report = {"file": path, "marker_dir": marker_dir, "records": [], "marker": None,
+              "reason": None, "problems": [], "warnings": []}
+    try:
+        records = parse_constraints(text) if text.strip() else []
+    except ConstraintError as exc:
+        report.update(reason="unparseable", problems=["[format] " + str(exc)])
+        return report
+    report["warnings"] = budget_warnings(records)
+    if has_markers(marker_dir):
+        report.update(reason="has-markers", problems=check_report(path, marker_dir)[0])
+        return report
+    if not records:
+        report["reason"] = "no-rules"
+        return report
+    report.update(records=records, marker=adoption_marker(text),
+                  problems=list(validate_records(records)))
+    return report
 
 
 # ---------------------------------------------------------------- CLI
@@ -527,12 +639,13 @@ def _common_parser(suppress_defaults):
     # subparser's own default.
     d = (lambda value: argparse.SUPPRESS) if suppress_defaults else (lambda value: value)
     p = argparse.ArgumentParser(add_help=False)
-    p.add_argument("--file", default=d(DEFAULT_FILE),
-                   help="constraints file (default: docs/temper/constraints.md)")
+    p.add_argument("--file", default=d(None),
+                   help="constraints file (default: <docs_root>/constraints.md, docs_root from "
+                        "temper.toml at the repo's top level, else docs/temper)")
     p.add_argument("--marker-dir", default=d(None),
                    help="approval marker directory (default: constraints.approved/ beside --file)")
-    p.add_argument("--specs-dir", default=d(DEFAULT_SPECS_DIR),
-                   help="spec directory for the not-in-spec test (default: docs/temper/specs)")
+    p.add_argument("--specs-dir", default=d(None),
+                   help="spec directory for the not-in-spec test (default: <docs_root>/specs)")
     return p
 
 
@@ -570,9 +683,64 @@ def build_parser():
     return parser
 
 
+def _toplevel(cwd=None):
+    """The repo's top level; outside a git repo the folder itself stands in."""
+    cwd = os.path.abspath(cwd or os.getcwd())
+    try:
+        proc = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=cwd,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              universal_newlines=True)
+    except OSError:
+        return cwd
+    top = proc.stdout.strip()
+    return top if proc.returncode == 0 and top else cwd
+
+
+def docs_root(top):
+    """docs_root from <top>/temper.toml (DEFAULT_DOCS_ROOT when there is none).
+    A temper.toml that can't be read is an error that names the fix."""
+    path = os.path.join(top, CONFIG_FILE)
+    if not os.path.exists(path):
+        return DEFAULT_DOCS_ROOT
+    fix = ("fix {} (valid TOML; docs_root = \"<folder>\"), or pass --file and "
+           "--specs-dir".format(path))
+    try:
+        import tomllib
+    except ImportError:
+        raise ConstraintError("reading {} needs Python 3.11 or newer (tomllib); run "
+                              "temper_memory.py with python3.11+, or pass --file and "
+                              "--specs-dir".format(path), tests=("config",))
+    try:
+        with open(path, "rb") as fh:
+            data = tomllib.loads(fh.read().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ConstraintError("cannot read {} ({}); {}".format(path, exc, fix), tests=("config",))
+    value = data.get("docs_root", DEFAULT_DOCS_ROOT)
+    if not isinstance(value, str):
+        raise ConstraintError("{}: docs_root must be a string; {}".format(path, fix), tests=("config",))
+    return value.strip("/") or DEFAULT_DOCS_ROOT
+
+
+def default_paths(cwd=None):
+    """(constraints file, specs dir) from the docs root in temper.toml (DM7.1)."""
+    top = _toplevel(cwd)
+    root = os.path.join(top, docs_root(top))
+    return os.path.join(root, "constraints.md"), os.path.join(root, "specs")
+
+
+def _shown(path):
+    """A path as the user can read it: relative to here when it is below here."""
+    rel = os.path.relpath(path)
+    return path if rel == ".." or rel.startswith(".." + os.sep) else rel
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
+        if args.file is None:
+            args.file = _shown(default_paths()[0])
+        if args.specs_dir is None and args.command in ("add", "edit"):
+            args.specs_dir = default_paths()[1]
         if args.command == "add":
             approved = parse_approval(args.user_approved)
             rec = Constraint(id=args.id, rule=args.rule, scope=args.scope,
@@ -592,13 +760,17 @@ def main(argv=None):
             remove_constraint(args.file, args.id, args.marker_dir)
             print("removed constraint '{}' from {}".format(args.id, args.file))
             return 0
-        problems = check_constraints(args.file, args.marker_dir)
+        problems, warnings = check_report(args.file, args.marker_dir)
+        for w in warnings:
+            print("warning: " + w, file=sys.stderr)
         if problems:
+            print("{} fails its check:".format(args.file), file=sys.stderr)
             for p in problems:
                 print(p, file=sys.stderr)
             return 1
         count = len(load_constraints(args.file))
-        print("{} ok: {} constraint(s)".format(args.file, count))
+        print("{} ok: {} constraint(s){}".format(
+            args.file, count, ", {} warning(s)".format(len(warnings)) if warnings else ""))
         return 0
     except ConstraintError as exc:
         print("temper_memory: " + str(exc), file=sys.stderr)

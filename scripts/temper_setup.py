@@ -61,6 +61,7 @@ except ImportError:  # Python < 3.11 (X2: name the fix)
     sys.exit(2)
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import temper_memory  # noqa: E402
 import temper_models  # noqa: E402
 import temper_preflight  # noqa: E402
 import temper_run  # noqa: E402
@@ -294,6 +295,7 @@ def make_plan(repo, harness, dist=None, catalog=None):
     docs_root = "docs/forge" if forge else "docs/temper"
     test_command, ci = detect_test_command(repo), detect_ci(repo)
     adds, edits, keeps, notes = {}, {}, [], []
+    constraints = None
 
     specs_dir = os.path.join(repo, docs_root, "specs")
 
@@ -329,6 +331,10 @@ def make_plan(repo, harness, dist=None, catalog=None):
              "---\nsystem: index\n---\n\n# specs: index\n\n| Spec | Owns (rules) | Owns (paths) |\n|---|---|---|\n%s\n"
              "Terms: [GLOSSARY](GLOSSARY.md).\n" % rows)
         want(docs_root + "/specs/GLOSSARY.md", "---\nsystem: GLOSSARY\n---\n\n" + GLOSSARY)
+        constraints = constraints_report(repo, docs_root)
+        if constraints["marker"]:
+            name, text = constraints["marker"]
+            adds["%s/%s/%s" % (docs_root, temper_memory.MARKER_DIR_NAME, name)] = text
     want(docs_root + "/security.md", SECURITY_SEED)
     want("temper.toml", config_text(docs_root, test_command, ci))
 
@@ -377,7 +383,49 @@ def make_plan(repo, harness, dist=None, catalog=None):
         notes.append("no test command detected; set test_command in temper.toml")
     return {"mode": mode, "docs_root": docs_root, "adds": adds, "edits": edits,
             "append_ignore": ignore, "append_claude_ignore": claude_ignore, "keeps": keeps, "test_command": test_command,
-            "ci": ci, "notes": notes}
+            "ci": ci, "notes": notes, "constraints": constraints}
+
+
+def constraints_report(repo, docs_root):
+    """What adoption does with the constraints file (docs-model DM7.3): the
+    rules recorded as approved by one adoption marker, and every problem the
+    check would still report. One function for the preview and the apply step."""
+    path = os.path.join(repo, docs_root, "constraints.md")
+    try:
+        report = temper_memory.adoption_report(path)
+    except OSError as exc:
+        raise SetupError("cannot read %s/constraints.md (%s); fix its permissions, then re-run setup"
+                         % (docs_root, exc))
+    report["rel"] = "%s/constraints.md" % docs_root
+    return report
+
+
+def _strip_tag(message):
+    """'[word-budget] text' -> 'text'"""
+    return re.sub(r"^\[[a-z-]+\] ", "", message)
+
+
+def format_constraints(report):
+    """The lines the preview (and apply) show about the constraints file."""
+    if report is None or report["reason"] == "no-rules":
+        return []
+    rel = report["rel"]
+    out = []
+    if report["marker"]:
+        out.append("constraints: %s holds %d rule(s); setup adopts them as approved by adding one "
+                   "adoption marker (%s/%s). Show these rules to the user:"
+                   % (rel, len(report["records"]), temper_memory.MARKER_DIR_NAME, report["marker"][0]))
+        out += ["  - %s: %s" % (r.id, r.rule) for r in report["records"]]
+    elif report["reason"] == "has-markers":
+        out.append("constraints: %s already has approval markers; setup writes no adoption marker "
+                   "(it never approves a hand edit)." % rel)
+    elif report["reason"] == "unparseable":
+        out.append("constraints: %s can't be parsed, so setup writes no adoption marker." % rel)
+    for w in report["warnings"]:
+        out.append("  warning (does not block a run): %s" % _strip_tag(w))
+    for p in report["problems"]:
+        out.append("  fix before the first run: %s" % _strip_tag(p))
+    return out
 
 
 CLAUDE_WORKTREES_RULES = (".claude/worktrees/", ".claude/worktrees", "/.claude/worktrees/", "/.claude/worktrees")
@@ -428,6 +476,7 @@ def format_plan(plan):
         out.append("nothing to add")
     out.append("test command: %s" % (plan["test_command"] or "(none detected)"))
     out.append("CI config: %s" % (", ".join(plan["ci"]) or "(none detected)"))
+    out += format_constraints(plan.get("constraints"))
     if plan["mode"] == "adopt":
         out.append("adoption lands as one commit that only adds; nothing in %s/ is moved or removed." % plan["docs_root"])
     out += ["note: " + n for n in plan["notes"]]
