@@ -682,6 +682,12 @@ class EndToEndRun(unittest.TestCase):
         r["merges"] = o.git("-C", o.checkout, "log", "--merges", "--format=%H", "origin/main..HEAD")
         r["head"] = o.git("-C", o.checkout, "rev-parse", "HEAD")
         r["pushed"] = o.git("--git-dir", bare, "rev-parse", "refs/heads/%s" % o.branch)
+        # RC2.1: the record folder is temper/ in the git dir, where git also looks up short ref names.
+        folder = os.path.join(root, ".git", "temper-records")
+        r["record_folder_top"] = sorted((n, os.path.isdir(os.path.join(folder, n)) and
+                                         not os.path.islink(os.path.join(folder, n))) for n in os.listdir(folder))
+        short = o.sh(["git", "rev-parse", o.branch], root)
+        r["short_branch"] = (short.stdout.strip(), short.stderr)
         with open(o.git_log, encoding="utf-8", errors="replace") as fh:
             r["git_calls"] = [(rec.split("\x1f")[0][4:],
                                [(f.split("\x1d")[0], f.split("\x1d")[1] == "D") for f in rec.split("\x1f")[1:]])
@@ -728,9 +734,22 @@ class EndToEndRun(unittest.TestCase):
         # RC2.1: nothing of a Claude Code run goes under <root>/.temper/runs/ or briefs/
         for sub in ("runs", "briefs", "pr"):
             self.assertFalse(os.path.exists(os.path.join(self.o.root, ".temper", sub)), sub)
-        folder = os.path.join(self.o.root, ".git", "temper")
+        folder = os.path.join(self.o.root, ".git", "temper-records")
         self.assertTrue(os.path.isfile(os.path.join(folder, "runs", self.o.run_id, "run.jsonl")))
         self.assertTrue(os.listdir(os.path.join(folder, "briefs", self.o.run_id)))
+
+    def test_the_git_dir_record_folder_holds_only_its_directories_and_shadows_no_branch(self):
+        # RC2.1: git checks $GIT_DIR/temper/<x> before refs/heads/temper/<x>, so the record folder's top
+        # level holds only the directories runs, briefs and pr, and the run branch still resolves.
+        top = self.r["record_folder_top"]
+        self.assertTrue(set(n for n, _ in top) <= set(("runs", "briefs", "pr")), top)
+        self.assertIn(("runs", True), top)
+        self.assertTrue(all(is_dir for _, is_dir in top), top)
+        self.assertTrue(self.o.branch.startswith("temper/"), self.o.branch)
+        sha, err = self.r["short_branch"]
+        self.assertEqual(sha, self.r["head"])
+        self.assertNotIn("ambiguous", err)
+        self.assertEqual(err.strip(), "")
 
     def test_tasks_run_one_at_a_time_in_the_run_checkout_and_finish_linearly(self):
         r = self.r
@@ -822,7 +841,7 @@ class EndToEndRun(unittest.TestCase):
         summary = "\n".join(self.section("Run summary"))
         self.assertIn("Gear 3 feature", summary)
         self.assertIn("Second-family reviewer: ran", summary)
-        self.assertIn(".git/temper/runs/%s/" % self.o.run_id, summary)  # Claude Code: the git dir (RC2.1)
+        self.assertIn(".git/temper-records/runs/%s/" % self.o.run_id, summary)  # Claude Code: the git dir (RC2.1)
         self.assertEqual(self.r["pr_number"], 7)
         cmds = self.r["rendered"]["commands"]
         self.assertTrue(cmds[0].startswith("git push -u origin %s" % self.o.branch))

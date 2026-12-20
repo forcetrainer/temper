@@ -21,7 +21,7 @@ Usage:
 
 Records belong to the main checkout (resolved from `git rev-parse
 --git-common-dir`), never to a linked worktree. The record folder is chosen
-by `new` (RC2.1): on Claude Code `temper/` in the git common dir, on Codex
+by `new` (RC2.1): on Claude Code `temper-records/` in the git common dir, on Codex
 `<root>/.temper/`; a run is `runs/<run id>/` there, its briefs `briefs/<run id>/`.
 Every other command finds a run by id in either folder.
 
@@ -190,17 +190,26 @@ def validate_event(event, schema=None):
 #
 # The record folder (RC2.1) belongs to the main checkout, never to a worktree.
 # It is chosen once, when the run is created, by the harness:
-#   claude-code  temper/ in the git common dir (`git rev-parse --git-common-dir`;
-#                <root>/.git/temper/ in an ordinary clone), which a sandboxed
+#   claude-code  temper-records/ in the git common dir (`git rev-parse --git-common-dir`;
+#                <root>/.git/temper-records/ in an ordinary clone), which a sandboxed
 #                run checkout on Claude Code can write with no setting;
 #   codex        <root>/.temper/, which Codex's workspace-write sandbox allows.
 # Every later command finds a run by its id in whichever folder holds it (the
 # git-dir one first: a run in both is the git-dir copy), so only `new` needs
 # the harness.
 
+# The Claude Code record folder, inside the git common dir.
+GIT_DIR_RECORD_FOLDER = "temper-records"
 RECORD_HARNESSES = ("claude-code", "codex")
 HARNESS_FIX = "pass --harness claude-code or --harness codex"
 MOVING = ".moving-"  # a run copy being moved: never a run id, never listed
+# The only entries a record folder's top level ever holds, each a directory.
+# Nothing is written as a file directly in a record folder. The Claude Code
+# folder is `temper-records/`, not `temper/`, so it does not share a name with
+# the `temper/...` branch prefix (git looks up a short name such as
+# `temper/pr-<id>` as `$GIT_DIR/temper/pr-<id>` before the branch); this guard
+# just keeps the folder's top level to those three directories.
+RECORD_ENTRIES = ("runs", "briefs", "pr")
 
 _MAIN_ROOTS = {}
 _COMMON_DIRS = {}
@@ -273,7 +282,7 @@ def _find_main_root(cwd):
 def record_folder(harness, cwd=None):
     """The record folder a run made on `harness` lives in (RC2.1)."""
     if harness == "claude-code":
-        return os.path.join(git_common_dir(cwd), "temper")
+        return os.path.join(git_common_dir(cwd), GIT_DIR_RECORD_FOLDER)
     if harness == "codex":
         return os.path.join(os.path.realpath(main_root(cwd)), ".temper")
     raise RecordError("unknown harness %r; %s" % (harness, HARNESS_FIX))
@@ -284,12 +293,21 @@ def record_folders(cwd=None):
     return [record_folder(h, cwd) for h in RECORD_HARNESSES]
 
 
+def record_entry(folder, entry, *rest):
+    """A path in a record folder, under one of RECORD_ENTRIES: nothing else is ever
+    made at a record folder's top level."""
+    if entry not in RECORD_ENTRIES:
+        raise RecordError("%r is not a record folder entry (only %s); a record folder holds nothing else, "
+                          "so put the file under one of them" % (entry, ", ".join(RECORD_ENTRIES)))
+    return os.path.join(folder, entry, *rest)
+
+
 def runs_dir(harness, cwd=None):
-    return os.path.join(record_folder(harness, cwd), "runs")
+    return record_entry(record_folder(harness, cwd), "runs")
 
 
 def runs_dirs(cwd=None):
-    return [os.path.join(f, "runs") for f in record_folders(cwd)]
+    return [record_entry(f, "runs") for f in record_folders(cwd)]
 
 
 def _check_id(run_id):
@@ -333,7 +351,7 @@ def run_folder(run_dir_path):
 
 def brief_dir(run_id, cwd=None):
     """Where a run's briefs go: briefs/<run id>/ in the run's record folder (RC2.1)."""
-    return os.path.join(run_folder(run_dir(run_id, cwd)), "briefs", run_id)
+    return record_entry(run_folder(run_dir(run_id, cwd)), "briefs", run_id)
 
 
 def list_runs(cwd=None):
@@ -387,13 +405,34 @@ def record_write_error(exc, cwd=None):
     return None
 
 
+GIT_DIR_LABEL = "<git dir>"
+
+
+def _rel_inside(path, base):
+    """`path` relative to `base` when it is inside it, else None."""
+    try:
+        rel = os.path.relpath(path, base)
+    except ValueError:  # another drive (Windows)
+        return None
+    if rel == os.pardir or rel.startswith(os.pardir + os.sep) or os.path.isabs(rel):
+        return None
+    return rel
+
+
 def show_path(path, cwd=None):
-    """A record path for a message others read: relative to the main checkout root
-    when it is inside it, else the real path (a separate git dir, say)."""
-    root = os.path.realpath(main_root(cwd))
+    """A record path for text others read (the PR body, a recorded summary): never
+    absolute, so no local folder (a home folder, say) leaks. Relative to the main
+    checkout root when it is inside it; else relative to the git common dir, written
+    `<git dir>/...` (a submodule or a separate git dir); else only its name.
+    Terminal output and errors give the real path instead."""
     real = os.path.realpath(path)
-    rel = os.path.relpath(real, root)
-    return real if rel == os.pardir or rel.startswith(os.pardir + os.sep) else rel
+    rel = _rel_inside(real, os.path.realpath(main_root(cwd)))
+    if rel is not None:
+        return rel
+    rel = _rel_inside(real, git_common_dir(cwd))
+    if rel is not None:
+        return GIT_DIR_LABEL if rel == os.curdir else os.path.join(GIT_DIR_LABEL, rel)
+    return os.path.basename(real)
 
 
 def write_error(path, exc, cwd=None):
@@ -451,9 +490,9 @@ def where_run(run_id, cwd=None):
     folder = run_folder(path)
     harness = "claude-code" if os.path.realpath(folder) == os.path.realpath(record_folder("claude-code", cwd)) else "codex"
     return {"run": run_id, "harness": harness, "folder": folder, "record": path,
-            "briefs": os.path.join(folder, "briefs", run_id),
+            "briefs": record_entry(folder, "briefs", run_id),
             "findings": os.path.join(path, "findings.jsonl"),
-            "pr_body": os.path.join(folder, "pr", "%s.md" % run_id)}
+            "pr_body": record_entry(folder, "pr", "%s.md" % run_id)}
 
 
 def runs_info(cwd=None, stopped=False, branch=None):
@@ -477,6 +516,7 @@ def runs_info(cwd=None, stopped=False, branch=None):
 
 
 def _rmtree(path):
+    """Remove `path`; a symlink is removed, never followed."""
     if os.path.lexists(path):
         if os.path.isdir(path) and not os.path.islink(path):
             shutil.rmtree(path)
@@ -484,45 +524,132 @@ def _rmtree(path):
             os.unlink(path)
 
 
-def move_run(run_id, cwd=None):
-    """Move a run recorded under <root>/.temper/runs/ into Claude Code's record
-    folder (RC2.1), before a stopped run is resumed on Claude Code.
+def _real_dir(path):
+    return os.path.isdir(path) and not os.path.islink(path)
 
-    The whole run folder is copied beside its new place under a temporary name
-    (never read as a run), renamed into place, and only then is the old one
-    deleted. Run again, it finishes or redoes an interrupted move: when the id
-    is in both folders, the git-dir copy is the run and the leftover goes."""
-    _check_id(run_id)
-    src = os.path.join(runs_dir("codex", cwd), run_id)
-    base = runs_dir("claude-code", cwd)
-    dst = os.path.join(base, run_id)
-    tmp = os.path.join(base, "." + run_id + MOVING + "tmp")
-    step = tmp
+
+def _real_file(path):
+    return os.path.isfile(path) and not os.path.islink(path)
+
+
+def _start_bytes(run_path):
+    """The raw `start` file of a run folder, or None (missing, unreadable, or a symlink)."""
+    start = os.path.join(run_path, "start")
+    if not _real_file(start):
+        return None
     try:
-        if os.path.isdir(dst):
-            _rmtree(tmp)
-            step = src
-            leftover = os.path.isdir(src)
-            if leftover:
-                shutil.rmtree(src)
-            return {"run": run_id, "record": dst, "moved": False, "removed_leftover": leftover}
-        if not os.path.isdir(src):
-            _rmtree(tmp)
-            raise RecordError(no_run_message(run_id, cwd))
-        _rmtree(tmp)
-        os.makedirs(base, exist_ok=True)
+        with open(start, "rb") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def _move_parts(run_id, cwd=None):
+    """(source, destination, temporary name, is a directory) for each piece of a run
+    that moves: runs/<id>/ first, then briefs/<id>/ and pr/<id>.md."""
+    old, new = record_folder("codex", cwd), record_folder("claude-code", cwd)
+    out = []
+    for entry, name, is_dir in (("runs", run_id, True), ("briefs", run_id, True), ("pr", run_id + ".md", False)):
+        out.append((record_entry(old, entry, name), record_entry(new, entry, name),
+                    record_entry(new, entry, "." + name + MOVING + "tmp"), is_dir))
+    return out
+
+
+def _copy_into_place(src, dst, tmp, is_dir):
+    """Copy `src` beside `dst` under the temporary name, then rename it into place.
+    A symlink at `dst` or `tmp` is removed, never followed; links inside a copied
+    folder are copied as links."""
+    _rmtree(tmp)
+    parent = os.path.dirname(dst)
+    os.makedirs(parent, exist_ok=True)
+    if is_dir:
         shutil.copytree(src, tmp, symlinks=True)
-        step = dst
-        os.rename(tmp, dst)
-        _fsync_dir(base)
-        step = src
-        shutil.rmtree(src)
+    else:
+        shutil.copy2(src, tmp, follow_symlinks=False)
+    if os.path.lexists(dst):
+        _rmtree(dst)
+    os.rename(tmp, dst)
+    _fsync_dir(parent)
+
+
+def move_run(run_id, cwd=None):
+    """Move a run recorded under <root>/.temper/ into Claude Code's record folder
+    (RC2.1), before a stopped run is resumed on Claude Code: its runs/<id>/ folder,
+    its briefs/<id>/ folder and its pr/<id>.md file.
+
+    Each piece is copied beside its new place under a temporary name (never read as
+    a run), and renamed into place; the briefs and PR body go first and the run
+    folder last, so once the run folder is in place everything is. Only then are
+    the old ones deleted. Run again, it finishes or redoes an interrupted move: when
+    the id is in both folders, the git-dir copy is the run and the leftover goes,
+    but only once the git-dir copy is shown to be the same run (a real folder,
+    not a symlink, with the same `start` file)."""
+    _check_id(run_id)
+    parts = _move_parts(run_id, cwd)
+    src, dst, tmp, _ = parts[0]
+    extras = parts[1:]
+    base = os.path.dirname(dst)
+    step, moved, leftover = tmp, False, False
+    try:
+        if os.path.lexists(dst):
+            # The run is in the git dir already: finish what an interrupted move left.
+            if not _real_dir(dst):
+                raise RecordError(
+                    "%s is not a run folder temper made (it is a symlink or a file), so the run %s in %s was not "
+                    "moved and nothing was deleted; remove %s, then run `temper_record.py move %s` again from the "
+                    "main checkout" % (dst, run_id, src, dst, run_id))
+            if _real_dir(src) and (_start_bytes(src) is None or _start_bytes(src) != _start_bytes(dst)):
+                raise RecordError(
+                    "run %s is in both %s and %s, but their `start` files differ, so they may not be the same run; "
+                    "nothing was moved or deleted. Keep the folder that holds the run (compare their live.jsonl), "
+                    "move the other out of the record folders, then run `temper_record.py move %s` again from the "
+                    "main checkout" % (run_id, dst, src, run_id))
+            for s, d, t, is_dir in extras:
+                if os.path.lexists(s) and os.path.lexists(d) and not (_real_dir(d) if is_dir else _real_file(d)):
+                    raise RecordError(
+                        "%s is not what temper made there (a symlink, or the wrong kind of file), so %s was not "
+                        "moved and nothing was deleted; remove %s, then run `temper_record.py move %s` again from "
+                        "the main checkout" % (d, s, d, run_id))
+        else:
+            if not _real_dir(src):
+                _rmtree(tmp)
+                raise RecordError(no_run_message(run_id, cwd))
+            # The briefs and PR body first: a copy replaces any partial one left in the git dir,
+            # and the originals stay until the run folder is in place.
+            for s, d, t, is_dir in extras:
+                if os.path.lexists(s):
+                    step = t
+                    _copy_into_place(s, d, t, is_dir)
+            step = tmp
+            _rmtree(tmp)
+            os.makedirs(base, exist_ok=True)
+            shutil.copytree(src, tmp, symlinks=True)
+            step = dst
+            os.rename(tmp, dst)
+            _fsync_dir(base)
+            moved = True
+        # The git-dir copy is the run: what is left in .temper goes.
+        step = tmp
+        _rmtree(tmp)
+        for s, d, t, is_dir in extras:
+            step = t
+            _rmtree(t)
+            if os.path.lexists(s):
+                if not os.path.lexists(d):  # the run folder moved before this piece did
+                    _copy_into_place(s, d, t, is_dir)
+                step = s
+                _rmtree(s)
+        if _real_dir(src):
+            step = src
+            leftover = not moved
+            shutil.rmtree(src)
     except OSError as exc:
         now = run_dir(run_id, cwd) if find_run(run_id, cwd) else src
+        fix = write_fix(step, cwd)
         raise RecordError("could not move run %s into %s (%s); nothing is lost, the run is in %s. %s; then run "
                           "`temper_record.py move %s` again from the main checkout, before entering the run checkout"
-                          % (run_id, base, exc, now, write_fix(step, cwd)[0].upper() + write_fix(step, cwd)[1:], run_id))
-    return {"run": run_id, "record": dst, "moved": True, "removed_leftover": False}
+                          % (run_id, base, exc, now, fix[0].upper() + fix[1:], run_id))
+    return {"run": run_id, "record": dst, "moved": moved, "removed_leftover": leftover}
 
 
 def _elapsed(path, now=None):

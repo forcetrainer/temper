@@ -29,7 +29,7 @@ Modes (DM1, DM9):
 
 On Claude Code, `check` (and `apply`) also print the run-checkout note (HA4.6):
 the check itself runs only when a run starts, and needs no sandbox setting: run
-records are kept in `temper/` in the git common dir, which a run checkout can
+records are kept in `temper-records/` in the git common dir, which a run checkout can
 write (records RC2.1).
 
 Config (`temper.toml`, repo root, committed): docs_root, test_command, ci.
@@ -600,7 +600,7 @@ def run_checkout_note(repo):
     try:
         folder = temper_run.temper_record.record_folder("claude-code", repo)
     except temper_run.temper_record.RecordError:
-        folder = os.path.join(repo, ".git", "temper")
+        folder = os.path.join(repo, ".git", temper_run.temper_record.GIT_DIR_RECORD_FOLDER)
     return ("the run-checkout check runs only when a run starts (temper enters the run checkout with "
             "EnterWorktree and writes its first record from there). It needs no sandbox setting: run records "
             "are kept in %s, in the git folder a run checkout already writes to." % folder)

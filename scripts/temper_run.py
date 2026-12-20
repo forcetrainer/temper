@@ -10,7 +10,7 @@ Two places matter:
     run branch checked out. Every task runs and commits there.
   - the records root: the main checkout root (RC2.1). State, live log and saved
     patches live in the run's record folder (temper_record.where_run): on Claude
-    Code `temper/` in the git common dir, on Codex the root's `.temper/`.
+    Code `temper-records/` in the git common dir, on Codex the root's `.temper/`.
 
 CLI (run from inside the run checkout; every command prints JSON):
   temper_run.py init <run> --plan P [--gear G] [--timeout SECS] [--no-accept-gate] [--no-review-gate]
@@ -1319,8 +1319,10 @@ def _salvage(st, where, label, now):
     rel = os.path.relpath(out, st["root"])
     if rel == os.pardir or rel.startswith(os.pardir + os.sep):  # a record folder outside the root (separate git dir)
         rel = out
+    # The recorded summary never holds an absolute path (the returned one is for the terminal).
     _ev(st, {"ev": "ruling", "ruling": "uncommitted edits saved and cleared",
-             "summary": _clip("%d file(s) saved to %s" % (len(paths), rel))}, now)
+             "summary": _clip("%d file(s) saved to %s" % (len(paths), temper_record.show_path(out, st["root"])))},
+        now)
     return rel
 
 

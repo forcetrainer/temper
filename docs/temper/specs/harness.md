@@ -30,7 +30,7 @@ User-run, any time:
 3. Detect the test command and CI config; record them in config.
 4. Run every probe (HA5), plus `python3` and the test command.
 5. For each failure, print the cause (sandbox, network or auth) and the **narrowest** fix for this harness and where it goes; never apply it (X3). "Re-run setup to confirm."
-6. On Claude Code, say that the run-checkout check ([flow](flow.md) FL1.5) runs only when a run starts, and that it needs no sandbox setting: records are kept in `<root>/.git/temper/` ([records](records.md) RC2.1), which a run checkout can write. Setup never tells the user to change a sandbox setting for it.
+6. On Claude Code, say that the run-checkout check ([flow](flow.md) FL1.5) runs only when a run starts, and that it needs no sandbox setting: records are kept in `<root>/.git/temper-records/` ([records](records.md) RC2.1), which a run checkout can write. Setup never tells the user to change a sandbox setting for it.
 
 ## HA5. Preflight (every build, the moment the user approves or says go)
 

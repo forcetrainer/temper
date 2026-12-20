@@ -933,13 +933,12 @@ def _unnamed_runs(run, earlier):
         runs = temper_run.pr_runs(st) + ([] if temper_run._merge_base(st) else [temper_run.NO_BASE])
     except temper_run.RunError as exc:
         raise PRError(str(exc))
-    for path in sorted(glob.glob(os.path.join(glob.escape(os.path.dirname(run["dir"])), "*", "state.json"))):
-        try:
-            with open(path, encoding="utf-8") as fh:
-                if json.load(fh).get("branch") == st["branch"]:
-                    runs.append(os.path.basename(os.path.dirname(path)))
-        except (OSError, ValueError, AttributeError):
-            continue  # no branch to match; a run that committed is named by its trailer
+    # Both record folders: an earlier run on the branch may be in either (RC2.1). A run whose
+    # state can't be read has no branch to match; a run that committed is named by its trailer.
+    try:
+        runs += [r["run"] for r in temper_record.runs_info(run["root"], branch=st["branch"])]
+    except temper_record.RecordError as exc:
+        raise PRError(str(exc))
     return [rid for rid in dict.fromkeys(runs) if rid != st["run"] and rid not in earlier]
 
 

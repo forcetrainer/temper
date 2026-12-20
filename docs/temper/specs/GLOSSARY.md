@@ -22,7 +22,7 @@
 - **Preflight:** the automatic quick environment check at the start of every build.
 - **Ruling:** a decision temper made on the user's behalf: `what — why — cost if wrong`. Logged and shown in the PR.
 - **Run:** one execution of the flow for one request, from approval (or go, for gear 1) to the PR.
-- **Record folder:** where a run's records and briefs are kept, outside every worktree: `temper/` in the git common dir on Claude Code, `<root>/.temper/` on Codex ([records](records.md) RC2.1).
+- **Record folder:** where a run's records and briefs are kept, outside every worktree: `temper-records/` in the git common dir on Claude Code, `<root>/.temper/` on Codex ([records](records.md) RC2.1).
 - **Run checkout:** the run's own worktree, on the run branch, where specs, plans and every task are built and committed.
 - **Run record (compact):** the small, permanent, local summary of a run, written at the end.
 - **Spike:** an experiment with no spec or gates, on a branch marked not for merge.
