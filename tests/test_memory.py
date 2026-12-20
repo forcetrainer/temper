@@ -549,6 +549,24 @@ class DefaultFileTest(unittest.TestCase):
         self.assertIn("not-in-spec", r.stderr)
         self.assertIn(os.path.join("docs", "forge", "specs"), r.stderr)
 
+    def test_docs_root_outside_the_repo_is_refused(self):
+        outer = self.root
+        self.root = os.path.join(outer, "repo")
+        os.makedirs(self.root)
+        for value in ("../x", os.path.join(outer, "abs")):
+            with self.subTest(docs_root=value):
+                self.write_toml('docs_root = "%s"\n' % value)
+                for args in (("check",),
+                             ("add", "--id", "ledger", "--rule", "Keep the ledger consistent.",
+                              "--because", "The ledger must stay consistent across runs.",
+                              "--source", "x", "--user-approved", JUDGMENT_ALL)):
+                    r = self.run_cli(self.root, *args)
+                    self.assertEqual(r.returncode, 1, r.stdout)
+                    self.assertIn("docs_root", r.stderr)
+                    self.assertIn("folder inside the repo", r.stderr)
+                    self.assertIn("temper.toml", r.stderr)
+                self.assertEqual(sorted(os.listdir(outer)), ["repo"])
+
 
 if __name__ == "__main__":
     unittest.main()

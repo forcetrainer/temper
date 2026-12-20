@@ -718,7 +718,13 @@ def docs_root(top):
     value = data.get("docs_root", DEFAULT_DOCS_ROOT)
     if not isinstance(value, str):
         raise ConstraintError("{}: docs_root must be a string; {}".format(path, fix), tests=("config",))
-    return value.strip("/") or DEFAULT_DOCS_ROOT
+    root = value.strip("/") or DEFAULT_DOCS_ROOT
+    real_top = os.path.realpath(top)
+    if (os.path.isabs(value) or ".." in re.split(r"[/\\]", value)
+            or not os.path.realpath(os.path.join(top, root)).startswith(real_top.rstrip(os.sep) + os.sep)):
+        raise ConstraintError("{}: docs_root {!r} is outside the repo; set docs_root in {} to a "
+                              "folder inside the repo".format(path, value, path), tests=("config",))
+    return root
 
 
 def default_paths(cwd=None):
