@@ -545,14 +545,24 @@ def _start_bytes(run_path):
 
 
 def _move_parts(run_id, cwd=None):
-    """(source, destination, temporary name, is a directory) for each piece of a run
-    that moves: runs/<id>/ first, then briefs/<id>/ and pr/<id>.md."""
+    """(source, destination, temporary name, hidden name the source is deleted under,
+    is a directory) for each piece of a run that moves: runs/<id>/ first, then
+    briefs/<id>/ and pr/<id>.md."""
     old, new = record_folder("codex", cwd), record_folder("claude-code", cwd)
     out = []
     for entry, name, is_dir in (("runs", run_id, True), ("briefs", run_id, True), ("pr", run_id + ".md", False)):
         out.append((record_entry(old, entry, name), record_entry(new, entry, name),
-                    record_entry(new, entry, "." + name + MOVING + "tmp"), is_dir))
+                    record_entry(new, entry, "." + name + MOVING + "tmp"),
+                    record_entry(old, entry, "." + name + MOVING + "old"), is_dir))
     return out
+
+
+def _delete_old(path, hidden):
+    """Rename `path` to its hidden name, then delete it: a delete that is interrupted
+    leaves only the hidden name (never a run), which the next move removes."""
+    _rmtree(hidden)
+    os.rename(path, hidden)
+    _rmtree(hidden)
 
 
 def _copy_into_place(src, dst, tmp, is_dir):
@@ -580,16 +590,25 @@ def move_run(run_id, cwd=None):
     Each piece is copied beside its new place under a temporary name (never read as
     a run), and renamed into place; the briefs and PR body go first and the run
     folder last, so once the run folder is in place everything is. Only then are
-    the old ones deleted. Run again, it finishes or redoes an interrupted move: when
+    the old ones deleted, each renamed to a hidden name first (never read as a run),
+    so an interrupted delete never leaves half a run. A source that is a symlink or
+    the wrong kind is never followed: the move refuses. Run again, it finishes or redoes an interrupted move: when
     the id is in both folders, the git-dir copy is the run and the leftover goes,
     but only once the git-dir copy is shown to be the same run (a real folder,
     not a symlink, with the same `start` file)."""
     _check_id(run_id)
     parts = _move_parts(run_id, cwd)
-    src, dst, tmp, _ = parts[0]
+    src, dst, tmp, gone, _ = parts[0]
     extras = parts[1:]
     base = os.path.dirname(dst)
     step, moved, leftover = tmp, False, False
+    for s, d, t, g, is_dir in extras:
+        # A source temper did not make (a symlink, or the wrong kind) is never followed.
+        if os.path.lexists(s) and not (_real_dir(s) if is_dir else _real_file(s)):
+            raise RecordError(
+                "%s is not what temper made there (a symlink, or the wrong kind of file), so the run %s was not "
+                "moved and nothing was deleted; remove %s, then run `temper_record.py move %s` again from the "
+                "main checkout" % (s, run_id, s, run_id))
     try:
         if os.path.lexists(dst):
             # The run is in the git dir already: finish what an interrupted move left.
@@ -604,7 +623,7 @@ def move_run(run_id, cwd=None):
                     "nothing was moved or deleted. Keep the folder that holds the run (compare their live.jsonl), "
                     "move the other out of the record folders, then run `temper_record.py move %s` again from the "
                     "main checkout" % (run_id, dst, src, run_id))
-            for s, d, t, is_dir in extras:
+            for s, d, t, g, is_dir in extras:
                 if os.path.lexists(s) and os.path.lexists(d) and not (_real_dir(d) if is_dir else _real_file(d)):
                     raise RecordError(
                         "%s is not what temper made there (a symlink, or the wrong kind of file), so %s was not "
@@ -616,7 +635,7 @@ def move_run(run_id, cwd=None):
                 raise RecordError(no_run_message(run_id, cwd))
             # The briefs and PR body first: a copy replaces any partial one left in the git dir,
             # and the originals stay until the run folder is in place.
-            for s, d, t, is_dir in extras:
+            for s, d, t, g, is_dir in extras:
                 if os.path.lexists(s):
                     step = t
                     _copy_into_place(s, d, t, is_dir)
@@ -628,21 +647,26 @@ def move_run(run_id, cwd=None):
             os.rename(tmp, dst)
             _fsync_dir(base)
             moved = True
-        # The git-dir copy is the run: what is left in .temper goes.
+        # The git-dir copy is the run: what is left in .temper goes, each piece renamed to
+        # its hidden name first, so a delete that is interrupted never leaves half a run.
         step = tmp
         _rmtree(tmp)
-        for s, d, t, is_dir in extras:
+        for s, d, t, g, is_dir in extras:
             step = t
             _rmtree(t)
+            step = g
+            _rmtree(g)
             if os.path.lexists(s):
                 if not os.path.lexists(d):  # the run folder moved before this piece did
                     _copy_into_place(s, d, t, is_dir)
                 step = s
-                _rmtree(s)
+                _delete_old(s, g)
+        step = gone
+        _rmtree(gone)
         if _real_dir(src):
             step = src
             leftover = not moved
-            shutil.rmtree(src)
+            _delete_old(src, gone)
     except OSError as exc:
         now = run_dir(run_id, cwd) if find_run(run_id, cwd) else src
         fix = write_fix(step, cwd)

@@ -682,7 +682,8 @@ class EndToEndRun(unittest.TestCase):
         r["merges"] = o.git("-C", o.checkout, "log", "--merges", "--format=%H", "origin/main..HEAD")
         r["head"] = o.git("-C", o.checkout, "rev-parse", "HEAD")
         r["pushed"] = o.git("--git-dir", bare, "rev-parse", "refs/heads/%s" % o.branch)
-        # RC2.1: the record folder is temper/ in the git dir, where git also looks up short ref names.
+        # RC2.1: the record folder is temper-records/ in the git dir, not temper/, so it does not
+        # share a name with the temper/... branch prefix and the short branch name still resolves.
         folder = os.path.join(root, ".git", "temper-records")
         r["record_folder_top"] = sorted((n, os.path.isdir(os.path.join(folder, n)) and
                                          not os.path.islink(os.path.join(folder, n))) for n in os.listdir(folder))

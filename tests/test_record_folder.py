@@ -403,6 +403,74 @@ class MoveTest(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(base, rid, "live.jsonl")))
             self.assertEqual(os.listdir(base), [rid])
 
+    def test_a_delete_of_the_old_folder_interrupted_after_its_start_went_is_finished(self):
+        with temp_git_repo() as repo:
+            rid, src = self.old_run(repo)
+            dst = os.path.join(common_dir(repo), "temper-records", "runs", rid)
+            real_rmtree = shutil.rmtree
+
+            def half_delete(path, *a, **kw):
+                start = os.path.join(path, "start")
+                if os.path.isfile(start):  # only the old run folder has one when it is deleted
+                    os.unlink(start)
+                    raise OSError(5, "Input/output error", path)
+                return real_rmtree(path, *a, **kw)
+            with mock.patch.object(temper_record.shutil, "rmtree", side_effect=half_delete):
+                with self.assertRaises(temper_record.RecordError):
+                    temper_record.move_run(rid, repo)
+            self.assertTrue(os.path.isfile(os.path.join(dst, "start")))
+            proc = cli(repo, "move", rid)  # the next resume finishes it
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertFalse(os.path.exists(src))
+            self.assertEqual(os.listdir(os.path.dirname(src)), [])  # nothing half-deleted left
+            for name in ("start", "live.jsonl", os.path.join("salvage", "p.patch")):
+                self.assertTrue(os.path.isfile(os.path.join(dst, name)), name)
+            self.assertEqual(temper_record.find_run(rid, repo), dst)
+
+    def test_a_half_deleted_old_folder_under_its_hidden_name_is_removed_by_the_next_move(self):
+        with temp_git_repo() as repo:
+            rid, src, old = self.old_run_with_briefs(repo)
+            dst = os.path.join(common_dir(repo), "temper-records", "runs", rid)
+            self.assertEqual(cli(repo, "move", rid).returncode, 0)
+            hidden = [os.path.join(old, "runs", "." + rid + temper_record.MOVING + "old"),
+                      os.path.join(old, "briefs", "." + rid + temper_record.MOVING + "old")]
+            for h in hidden:  # what an interrupted delete leaves: never a run
+                os.makedirs(h)
+                with open(os.path.join(h, "live.jsonl"), "w") as fh:
+                    fh.write("{}\n")
+            with open(os.path.join(old, "pr", "." + rid + ".md" + temper_record.MOVING + "old"), "w") as fh:
+                fh.write("body\n")
+            self.assertEqual(temper_record.list_runs(repo), {rid: dst})
+            proc = cli(repo, "move", rid)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            for entry in ("runs", "briefs", "pr"):
+                self.assertEqual(os.listdir(os.path.join(old, entry)), [], entry)
+            self.assertTrue(os.path.isfile(os.path.join(dst, "live.jsonl")))
+
+    def test_a_symlink_as_the_old_briefs_folder_is_never_followed(self):
+        with temp_git_repo() as repo:
+            rid, src = self.old_run(repo)
+            old = os.path.join(os.path.realpath(repo), ".temper")
+            elsewhere = tempfile.mkdtemp(prefix="temper-elsewhere-")
+            self.addCleanup(shutil.rmtree, elsewhere, True)
+            with open(os.path.join(elsewhere, "secret.txt"), "w") as fh:
+                fh.write("outside-content-1f3a\n")
+            os.makedirs(os.path.join(old, "briefs"))
+            os.symlink(elsewhere, os.path.join(old, "briefs", rid))
+            proc = cli(repo, "move", rid)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("symlink", proc.stderr)
+            self.assertIn("temper_record.py move %s" % rid, proc.stderr)
+            folder = os.path.join(common_dir(repo), "temper-records")
+            for dp, dn, fns in os.walk(folder):
+                for fn in fns:
+                    with open(os.path.join(dp, fn), errors="replace") as fh:
+                        self.assertNotIn("outside-content-1f3a", fh.read(), os.path.join(dp, fn))
+            self.assertEqual(os.listdir(elsewhere), ["secret.txt"])
+            self.assertTrue(os.path.islink(os.path.join(old, "briefs", rid)))
+            self.assertTrue(os.path.isfile(os.path.join(src, "live.jsonl")))  # nothing moved or deleted
+            self.assertEqual(temper_record.find_run(rid, repo), src)
+
 
 class UnnamedRunsTest(unittest.TestCase):
     def test_an_earlier_run_on_the_branch_is_found_in_either_folder(self):
